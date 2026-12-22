@@ -14,6 +14,7 @@ publish = false
 rgit-core = { path = "crates/rgit-core" }
 rgit-hosting = { path = "crates/rgit-hosting" }
 rgit-graph = { path = "crates/rgit-graph" }
+rgit-update = { path = "crates/rgit-update" }
 
 async-channel = "2.5"
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "revision", "max-performance"] }
@@ -26,6 +27,11 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # GitHub, GitLab and Gitea. Blocking and small; uses the certificates of the system.
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+# The signature of an update. Checked before anything is installed, so it has to be a library that many
+# others rely on.
+ring = "0.17"
+# Which of two versions is newer. In the tree already, for the build.
+semver = { version = "1", features = ["serde"] }
 # Letters as shapes, for names that lean in the overview. In the tree already, through GPUI.
 skrifa = "0.50"
 # Compares lines in memory: the two versions of a file in conflict with their merge. Small, without

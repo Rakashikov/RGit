@@ -49,6 +49,7 @@ fn dependencies(name: &str) -> String {
 #[test]
 fn the_engine_does_not_know_the_interface() {
     assert!(!dependencies("rgit-core").contains("gpui"));
+    assert!(!dependencies("rgit-update").contains("gpui"));
 }
 
 #[test]

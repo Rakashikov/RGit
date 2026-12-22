@@ -235,6 +235,13 @@ impl SettingsView {
                 cx,
             ),
             toggle(
+                "Keep RGit up to date",
+                "New versions load in the background and are installed when you close RGit",
+                settings.updates,
+                |settings, value| settings.updates = value,
+                cx,
+            ),
+            toggle(
                 "Animations",
                 "Branches glide, and commits that wait for a push run along their line",
                 settings.motion,

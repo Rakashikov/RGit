@@ -13,11 +13,11 @@ use rgit_core::Operation;
 
 use crate::{
     actions::{
-        AddRemote, CloneRepository, Commit, CommitAndPush, FindInHistory, ForcePush, GoToChanges,
-        GoToHead, NewBranchHere, NewRepository, NewTagHere, OpenPath, OpenRepository, Perform,
-        Pull, Push, PushOptions, PushWithTags, Redo, Refresh, ShowLog, ShowSettings, ShowShortcuts,
-        StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        Undo,
+        AddRemote, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
+        ForcePush, GoToChanges, GoToHead, NewBranchHere, NewRepository, NewTagHere, OpenPath,
+        OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh, ShowLog,
+        ShowSettings, ShowShortcuts, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
+        ToggleSidebar, ToggleSplit, Undo,
     },
     project::Project,
     repository::folder_name,
@@ -79,6 +79,7 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
         entry("Clone repository", IconName::Copy, CloneRepository),
         entry("New repository", IconName::Plus, NewRepository),
         entry("Settings", IconName::Settings, ShowSettings),
+        entry("Check for updates", IconName::Download, CheckForUpdates),
         entry("Keyboard shortcuts", IconName::Keyboard, ShowShortcuts),
     ];
     general.extend(recent);

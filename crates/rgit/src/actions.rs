@@ -230,6 +230,9 @@ gpui_kit::actions!(
         ShowSettings,
         ShowShortcuts,
         ShowAbout,
+        CheckForUpdates,
+        /// Puts the new version in place and starts it.
+        RestartToUpdate,
         ConnectAccount,
         /// Opens the repository on the service that hosts it.
         OpenOnline,
@@ -420,6 +423,8 @@ fn menus() -> [Menu; 7] {
         ]),
         Menu::new("Help").items([
             MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            line(),
             MenuItem::action("About RGit", ShowAbout),
         ]),
     ]

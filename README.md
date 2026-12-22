@@ -7,8 +7,18 @@ with [GPUI](https://gpui-kit.com).
 
 ![The main window: branch graph, changed files and a diff](docs/images/window.png)
 
-> RGit is young. It works on local repositories and is developed on Windows. There are no
-> ready-made builds yet.
+> RGit is young. It works on local repositories and is developed on Windows.
+
+## Install
+
+Download `RGit-Setup-x64.exe` from the [latest release](https://github.com/Rakashikov/RGit/releases/latest).
+You need Windows 10 or 11 and [Git](https://git-scm.com), but no administrator.
+
+The program carries no certificate yet, so Windows may warn about an unknown publisher: "More info", then
+"Run anyway".
+
+RGit keeps itself up to date. A new version loads in the background, its signature is checked, and it is
+installed when you close RGit. You can switch this off in the settings.
 
 ## What it does
 
@@ -85,8 +95,10 @@ just test    # only the tests
 | `crates/rgit-core` | Reads repositories, changes them and takes changes back |
 | `crates/rgit-graph` | Turns commits into lanes and lines |
 | `crates/rgit-hosting` | GitHub, GitLab and other services |
+| `crates/rgit-update` | Finds, checks and installs new versions |
 
-Start with [the architecture](docs/architecture.md). [Design rules](docs/design.md) and
+Start with [the architecture](docs/architecture.md). [Releasing](docs/releasing.md) tells how a version
+gets to the users. [Design rules](docs/design.md) and
 [decisions](docs/decisions) explain the rest.
 
 ## Licence

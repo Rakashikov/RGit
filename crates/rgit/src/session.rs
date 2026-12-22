@@ -26,6 +26,8 @@ pub struct Session {
     pub open: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub settings: Settings,
+    /// The version that ran the last time.
+    pub version: Option<String>,
     /// Connected accounts. Their tokens stay with Git.
     pub accounts: Vec<Account>,
     /// Where to save. `None` in tests: they must not touch the real file.
@@ -65,6 +67,8 @@ pub struct Settings {
     pub clone_into: Option<PathBuf>,
     /// Start with the repositories that were open the last time.
     pub reopens: bool,
+    /// Look for new versions, and install them when RGit is closed.
+    pub updates: bool,
     pub look: Look,
 }
 
@@ -79,6 +83,7 @@ impl Default for Settings {
             fetch_minutes: 0,
             clone_into: None,
             reopens: true,
+            updates: true,
             look: Look::default(),
         }
     }

@@ -738,6 +738,12 @@ impl FilePanel {
         }
     }
 
+    /// The user has begun a message that is not in any commit yet.
+    pub fn has_draft(&self, cx: &App) -> bool {
+        let message = self.message(cx);
+        !message.is_empty() && !self.amend && self.prepared.as_ref() != Some(&message)
+    }
+
     fn message(&self, cx: &App) -> String {
         let subject = self.subject.read(cx).value();
         let body = self.body.read(cx).value();

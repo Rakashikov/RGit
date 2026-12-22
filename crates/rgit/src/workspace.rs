@@ -31,14 +31,15 @@ use rgit_hosting::Service;
 use crate::{
     about,
     actions::{
-        self, AddRemote, Ask, CONTEXT, CloneFrom, CloneRepository, CloseTab, Commit, CommitAndPush,
-        ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory, ForcePush, GoToChanges,
-        GoToHead, GoToTab, NewBranchHere, NewRepository, NewTagHere, NextChange, NextTab,
-        OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange,
-        PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo, Refresh, ReopenTab,
-        ShowAbout, ShowBlame, ShowDiff, ShowHistory, ShowLog, ShowOnly, ShowPalette, ShowSettings,
-        ShowShortcuts, ShowStart, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSplit, TrustFolder, Undo,
+        self, AddRemote, Ask, CONTEXT, CheckForUpdates, CloneFrom, CloneRepository, CloseTab,
+        Commit, CommitAndPush, ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory,
+        ForcePush, GoToChanges, GoToHead, GoToTab, NewBranchHere, NewRepository, NewTagHere,
+        NextChange, NextTab, OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page,
+        Perform, PreviousChange, PreviousTab, Pull, Push, PushOptions, PushWithTags, Question,
+        Redo, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory,
+        ShowLog, ShowOnly, ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll,
+        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
+        TrustFolder, Undo,
     },
     controls,
     dialogs::{self, Field, Questions},
@@ -50,7 +51,7 @@ use crate::{
     repository::{self, folder_name},
     session, settings,
     start::{Start, commits},
-    theme, time,
+    theme, time, update,
 };
 
 pub struct Workspace {
@@ -142,6 +143,19 @@ impl Workspace {
         };
         for path in paths {
             this.open(path, window, cx);
+        }
+        if let Some((version, page)) = update::news(cx) {
+            window.defer(cx, move |window, cx| {
+                let note = Notification::success(format!("RGit is now {version}"));
+                let note = note.action(move |_, _, _| {
+                    let page = page.clone();
+                    Button::new("what is new")
+                        .link()
+                        .label("What is new")
+                        .on_click(move |_, _, cx| cx.open_url(&page))
+                });
+                window.push_notification(note, cx);
+            });
         }
         this
     }
@@ -575,6 +589,44 @@ impl Workspace {
         }
     }
 
+    fn check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        update::look(cx);
+        self.show_about(&ShowAbout, window, cx);
+    }
+
+    /// Not in the middle of a change, and not over something that is only on the screen.
+    fn restart_to_update(
+        &mut self,
+        _: &RestartToUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let projects = || self.tabs.iter().map(|tab| tab.project.read(cx));
+        let running = projects().find_map(|project| project.repository().read(cx).running());
+        if let Some(title) = running {
+            let note = Notification::warning(format!("Wait until this is done: {title}"));
+            return window.push_notification(note, cx);
+        }
+        let messages = projects().any(|project| project.files().read(cx).has_draft(cx));
+        let choices = projects().any(|project| {
+            let choices = project.merge().read(cx).choices();
+            choices.iter().any(Option::is_some)
+        });
+        let lost = match (messages, choices) {
+            (false, false) => return restart(window, cx),
+            (true, false) => "The commit message you have begun will be lost.",
+            (false, true) => "The decisions in the open conflict will be lost.",
+            (true, true) => "The commit message and the decisions in the conflict will be lost.",
+        };
+        let title = "Restart RGit".to_owned();
+        dialogs::confirm_text(title, lost.into(), true, restart, window, cx);
+    }
+
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let slider = self.slider.clone();
@@ -723,7 +775,9 @@ impl Workspace {
             } else {
                 "repositories"
             };
-            return bar.left(note(format!("{count} {text}").into()));
+            return bar
+                .left(note(format!("{count} {text}").into()))
+                .when_some(update::button(cx), StatusBar::right);
         };
         let repository = project.read(cx).repository().read(cx);
         // Stashes have rows, but are no commits. One branch alone is shown without them.
@@ -749,6 +803,7 @@ impl Workspace {
                 let waiting = note(format!("{ahead} to push").into());
                 bar.left(waiting.text_color(cx.theme().link))
             })
+            .when_some(update::button(cx), StatusBar::right)
             .right(
                 Button::new("log")
                     .ghost()
@@ -929,6 +984,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(Self::check_for_updates))
+            .on_action(cx.listener(Self::restart_to_update))
             .on_action(cx.listener(|this, OpenPath(path): &OpenPath, window, cx| {
                 this.open(path.clone(), window, cx);
             }))
@@ -1103,5 +1160,11 @@ impl Render for Workspace {
                 .child(self.render_page(cx)),
         )
         .child(self.render_status(cx))
+    }
+}
+
+fn restart(window: &mut Window, cx: &mut App) {
+    if let Some(problem) = update::restart(cx) {
+        window.push_notification(Notification::error(problem).autohide(false), cx);
     }
 }

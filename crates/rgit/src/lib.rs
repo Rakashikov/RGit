@@ -32,4 +32,5 @@ mod start;
 mod syntax;
 pub mod theme;
 mod time;
+pub mod update;
 pub mod workspace;

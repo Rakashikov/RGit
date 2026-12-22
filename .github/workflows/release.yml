@@ -1,0 +1,70 @@
+# A tag like v0.2.0 becomes a release that every installed RGit finds. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'rgit' }).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        env:
+          # Only these programs look for updates. Whoever builds RGit keeps their own.
+          RGIT_RELEASE: "1"
+        run: |
+          cargo build --release --locked -p rgit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/rgit.exe dist/rgit-x64.exe
+
+      - name: Installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc "/DVersion=$env:VERSION" "/DProgram=$PWD\dist\rgit-x64.exe" "/O$PWD\dist" tools\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build the signing tool
+        run: cargo build --locked -p rgit-update --example release
+
+      # The key is known to this step alone, and nothing is compiled in it.
+      - name: Sign
+        env:
+          RGIT_RELEASE_KEY: ${{ secrets.RGIT_RELEASE_KEY }}
+        run: target/debug/examples/release.exe sign $env:VERSION dist/rgit-x64.exe dist/update.signed
+
+      # A draft until all files are there: an RGit that looks right now must not find half a release.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $files = 'dist/RGit-Setup-x64.exe', 'dist/rgit-x64.exe', 'dist/update.signed'
+          gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft --generate-notes --title "RGit $env:VERSION"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $env:GITHUB_REF_NAME --draft=false --latest

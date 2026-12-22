@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
-use rgit::{actions, session, theme, workspace::Workspace};
+use rgit::{actions, session, theme, update, workspace::Workspace};
+use rgit_update::Updater;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -23,6 +24,7 @@ fn main() {
             theme::init(cx);
             actions::init(cx);
             session::init(session::default_file(), cx);
+            update::init(Updater::of_this_program(), cx);
             // A repository named on the command line, or the tabs of the last time.
             let paths = match path {
                 Some(path) => vec![path],

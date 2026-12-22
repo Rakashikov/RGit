@@ -13,8 +13,8 @@ use gpui_kit::{
 };
 use rgit::{
     actions::{
-        self, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext, SelectPrevious,
-        ToggleFile, ToggleSeparateChanges, Undo,
+        self, CheckForUpdates, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext,
+        SelectPrevious, ToggleFile, ToggleSeparateChanges, Undo,
     },
     diff::FileView,
     files::{Part, Showing},
@@ -22,6 +22,7 @@ use rgit::{
     project::Project,
     repository::{LabelKind, Repository},
     session, theme,
+    update::{self, State},
     workspace::Workspace,
 };
 use rgit_core::{Choice, GitCommand, Operation, ResetMode, Side};
@@ -773,4 +774,74 @@ async fn the_look_changes_at_once_and_can_be_reset(cx: &mut TestAppContext) {
         session::update(cx, |session| session.settings.look = theme::Look::default());
         assert_eq!((cx.theme().primary, theme::row_height()), usual);
     });
+}
+
+/// A release 9.0.0 on a small server, for a program in `dir`.
+fn release(dir: &Path) -> rgit_update::Updater {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let secret = rgit_update::secret_key().unwrap();
+    let version = rgit_update::Version::new(9, 0, 0);
+    let note = rgit_update::Note::new(version, "rgit-x64.exe", b"new");
+    let note = rgit_update::sign(&note, &secret).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let is_note = first.contains(rgit_update::NOTE);
+            let body = if is_note { note.as_slice() } else { b"new" };
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            let stream = reader.get_mut();
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    let exe = dir.join("rgit.exe");
+    std::fs::write(&exe, "old").unwrap();
+    let text = rgit_update::public_key(&secret).unwrap();
+    let key = (0..text.len()).step_by(2);
+    let key = key.map(|ix| u8::from_str_radix(&text[ix..ix + 2], 16).unwrap());
+    let old = rgit_update::Version::new(0, 1, 0);
+    rgit_update::Updater::at(base, key.collect(), exe, old)
+}
+
+#[gpui_kit::test]
+async fn a_new_version_waits_until_the_user_has_time(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let folder = tempfile::tempdir().unwrap();
+    let updater = release(folder.path());
+    // Nothing is looked for when the user does not want it.
+    cx.update(|cx| {
+        session::update(cx, |session| session.settings.updates = false);
+        update::init(Some(updater), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert!(matches!(update::state(cx), Some(State::Idle))));
+
+    f.dispatch(CheckForUpdates, cx);
+    cx.update(|cx| {
+        let Some(State::Ready(ready)) = update::state(cx) else {
+            panic!("the update is not ready");
+        };
+        assert_eq!(ready.version().to_string(), "9.0.0");
+    });
+    f.in_window(cx, |window, cx| window.close_dialog(cx));
+
+    // A message that was begun is not thrown away without a question.
+    let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
+    f.in_window(cx, |window, cx| {
+        subject.update(cx, |subject, cx| subject.set_value("half a", window, cx));
+    });
+    f.in_window(cx, |window, cx| window.click("restart to update", cx));
+    f.in_window(cx, |window, cx| assert!(window.has_active_dialog(cx)));
+    let exe = folder.path().join("rgit.exe");
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
 }

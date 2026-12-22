@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use rgit_core::GitCommand;
 
-use crate::{controls, graph, logo::logo, motion, session, theme};
+use crate::{controls, graph, logo::logo, motion, session, theme, update};
 
 /// How long the sign draws itself.
 const DRAWING: Duration = Duration::from_millis(1100);
@@ -127,6 +127,7 @@ impl Render for About {
                             .child(div().flex_1().min_w_0().truncate().child(value))
                     })),
             )
+            .child(update::line(window, cx))
             .child(
                 h_flex()
                     .gap_2()

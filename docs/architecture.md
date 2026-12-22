@@ -12,6 +12,7 @@ rgit-core    Repo, Operation, Risk, Step, Journal  what can be done to a reposit
 rgit-graph   Layout, Rows                          where commits and lines are
 
 rgit-hosting Service, Client                       GitHub, GitLab and others; only rgit uses it
+rgit-update  Updater, Note, Ready                  new versions of RGit itself; only rgit uses it
 ```
 
 Dependencies point down only. `rgit-core` runs without a window, `rgit-graph` without Git.
@@ -84,6 +85,7 @@ Decisions of a file wait while another one is on the screen, for as long as the 
 4. A background status never takes Git's locks away from the user's terminal.
 5. Rows are identified by commit id. Positions are only a hint where to look.
 6. Raw colours and pixels exist only in `rgit/src/theme.rs`.
+7. A program is installed only with a good signature, and only if it is newer.
 
 ## Where new code goes
 

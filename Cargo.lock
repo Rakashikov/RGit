@@ -7068,6 +7068,7 @@ dependencies = [
  "rgit-core",
  "rgit-graph",
  "rgit-hosting",
+ "rgit-update",
  "serde",
  "serde_json",
  "skrifa 0.50.0",
@@ -7098,6 +7099,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "rgit-update"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "ureq",
 ]
