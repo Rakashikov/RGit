@@ -1,0 +1,21 @@
+[package]
+name = "rgit-core"
+description = "The engine: reads repositories, changes them, and takes changes back. Knows nothing about the UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gix.workspace = true
+rgit-graph.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

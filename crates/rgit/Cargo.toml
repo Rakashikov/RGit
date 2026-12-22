@@ -1,0 +1,32 @@
+[package]
+name = "rgit"
+description = "Fast Git client built around the branch graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+rgit-core.workspace = true
+rgit-graph.workspace = true
+rgit-hosting.workspace = true
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+skrifa.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[features]
+# Lets a script click through the real window: see `just look`.
+driver = ["gpui-kit/driver"]
+
+[lints]
+workspace = true

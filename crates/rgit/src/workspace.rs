@@ -1,0 +1,1164 @@
+//! The window: its title bar, one tab for every open repository, and the start page.
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        kbd::Kbd,
+        menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
+        notification::Notification,
+        status_bar::StatusBar,
+        switch::Switch,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+};
+use rgit_core::Operation;
+use rgit_hosting::Service;
+
+use crate::{
+    actions::{
+        self, AddRemote, Ask, CONTEXT, CloneFrom, CloneRepository, CloseTab, Commit, CommitAndPush,
+        ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory, ForcePush, GoToChanges,
+        GoToHead, GoToTab, NewBranchHere, NewRepository, NewTagHere, NextChange, NextTab,
+        OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange,
+        PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo, Refresh, ReopenTab,
+        ShowAbout, ShowBlame, ShowDiff, ShowHistory, ShowLog, ShowOnly, ShowPalette, ShowSettings,
+        ShowShortcuts, ShowStart, StashAll, ToggleLayers, ToggleOverview, ToggleSidebar,
+        ToggleSplit, TrustFolder, Undo,
+    },
+    controls,
+    dialogs::{self, Field, Questions},
+    diff::FileView,
+    hosting, motion, palette,
+    project::Project,
+    repository::{self, folder_name},
+    session,
+    start::{Start, commits},
+    theme, time,
+};
+
+pub struct Workspace {
+    tabs: Vec<Tab>,
+    /// `None` is the start page.
+    active: Option<usize>,
+    closed: Vec<PathBuf>,
+    shows_panels: bool,
+    start: Entity<Start>,
+    menu_bar: Entity<AppMenuBar>,
+    focus: FocusHandle,
+    _fetching: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct Tab {
+    path: PathBuf,
+    project: Entity<Project>,
+    _subscription: Subscription,
+}
+
+/// A tab on its way to another place.
+#[derive(Clone)]
+struct DraggedTab(usize, SharedString);
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(theme::CHIP_RADIUS)
+            .border_1()
+            .border_color(cx.theme().input)
+            .bg(cx.theme().popover)
+            .text_sm()
+            .child(self.1.clone())
+    }
+}
+
+impl Workspace {
+    /// Opens these repositories, and shows the last one. None of them is the start page.
+    pub fn new(
+        paths: impl IntoIterator<Item = PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscriptions = vec![
+            // The user comes back from an editor or a terminal: files and names may have changed.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    motion::touch(cx);
+                    this.look_around(cx);
+                }
+            }),
+            cx.observe_keystrokes(|_, _, _, cx| motion::touch(cx)),
+        ];
+        let fetching = cx.spawn(async move |this, cx| {
+            let minute = std::time::Duration::from_secs(60);
+            loop {
+                cx.background_executor().timer(minute).await;
+                if this.update(cx, |this, cx| this.fetch_if_due(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            tabs: Vec::new(),
+            active: None,
+            closed: Vec::new(),
+            shows_panels: false,
+            start: cx.new(|cx| Start::new(window, cx)),
+            menu_bar: AppMenuBar::new(cx),
+            focus,
+            _fetching: fetching,
+            _subscriptions: subscriptions,
+        };
+        for path in paths {
+            this.open(path, window, cx);
+        }
+        this
+    }
+
+    /// The repository on the screen.
+    pub fn project(&self) -> Option<&Entity<Project>> {
+        self.active
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|tab| &tab.project)
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    fn look_around(&mut self, cx: &mut Context<Self>) {
+        match self.project().cloned() {
+            Some(project) => project.update(cx, |project, cx| project.look_around(cx)),
+            None => self.start.update(cx, |start, cx| start.refresh(cx)),
+        }
+    }
+
+    fn fetch_if_due(&mut self, cx: &mut Context<Self>) {
+        let minutes = i64::from(session::settings(cx).fetch_minutes);
+        if minutes == 0 {
+            return;
+        }
+        for tab in &self.tabs {
+            let repository = tab.project.read(cx).repository().clone();
+            repository.update(cx, |repository, cx| {
+                let is_due = repository
+                    .fetched()
+                    .is_none_or(|fetched| time::now() - fetched >= minutes * 60);
+                let is_free = repository.running().is_none() && repository.progress().is_none();
+                if is_due && is_free && !repository.remotes().is_empty() {
+                    repository.perform(Operation::Fetch, cx);
+                }
+            });
+        }
+    }
+
+    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.path == path) {
+            return self.activate(Some(ix), window, cx);
+        }
+        let project = cx.new(|cx| Project::new(path.clone(), window, cx));
+        self.tabs.push(Tab {
+            _subscription: cx.observe(&project, |_, _, cx| cx.notify()),
+            path,
+            project,
+        });
+        self.activate(Some(self.tabs.len() - 1), window, cx);
+    }
+
+    fn activate(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = ix.filter(|ix| *ix < self.tabs.len());
+        match self.active.and_then(|ix| self.tabs.get(ix)) {
+            Some(tab) => {
+                let project = tab.project.clone();
+                self.focus.focus(window, cx);
+                self.shows_panels = false;
+                window.set_window_title(&format!("{} - RGit", folder_name(&tab.path)));
+                let path = tab.path.clone();
+                project.update(cx, |project, cx| project.look_around(cx));
+                session::update(cx, |session| session.remember(&path, time::now()));
+            }
+            None => {
+                self.focus.focus(window, cx);
+                window.set_window_title("RGit");
+                self.start.update(cx, |start, cx| start.refresh(cx));
+            }
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// Remembers the tabs for the next start.
+    fn save(&self, cx: &mut Context<Self>) {
+        let open: Vec<_> = self.tabs.iter().map(|tab| tab.path.clone()).collect();
+        let active = self.active.and_then(|ix| open.get(ix)).cloned();
+        session::update(cx, |session| {
+            session.open = open;
+            session.active = active;
+        });
+    }
+
+    fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.closed.push(self.tabs.remove(ix).path);
+        let active = match self.active {
+            Some(active) if active > ix => Some(active - 1),
+            Some(active) if active == ix => {
+                (!self.tabs.is_empty()).then(|| active.min(self.tabs.len() - 1))
+            }
+            active => active,
+        };
+        self.activate(active, window, cx);
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if from < self.tabs.len() && to < self.tabs.len() {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+            self.activate(Some(to), window, cx);
+        }
+    }
+
+    fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        if count == 0 {
+            return;
+        }
+        let next = match self.active {
+            Some(ix) if forward => (ix + 1) % count,
+            Some(ix) => (ix + count - 1) % count,
+            None if forward => 0,
+            None => count - 1,
+        };
+        self.activate(Some(next), window, cx);
+    }
+
+    /// Asks for a folder and hands it to `then`.
+    fn choose_folder(
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = chosen.await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update_in(cx, |this, window, cx| then(this, path, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn clone_repository(&mut self, url: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let into = session::settings(cx).clone_into.clone();
+        let into = into.or_else(|| {
+            let recent = session::session(cx).recent.first()?;
+            recent.path.parent().map(Path::to_owned)
+        });
+        let into = into.map_or_else(String::new, |path| path.display().to_string());
+        let view = cx.entity();
+        let questions = Questions {
+            fields: vec![
+                Field::new("Address", "https://github.com/name/project.git", url),
+                Field::new("Into folder", "C:\\Projects", into),
+            ],
+            ..Questions::default()
+        };
+        dialogs::ask(
+            "Clone repository",
+            "Clone",
+            questions,
+            move |answers, window, cx| {
+                let url = answers.required(0, "Enter the address of a repository.")?;
+                let into = answers.required(1, "Enter a folder.")?;
+                let name = url
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .rsplit(['/', ':', '\\'])
+                    .next()
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return Err("Enter the address of a repository.".into());
+                }
+                if !Path::new(&into).is_absolute() {
+                    return Err("Enter the full path of a folder, like C:\\Projects.".into());
+                }
+                let (url, into) = (url.clone(), PathBuf::from(into));
+                let path = into.join(name);
+                view.update(cx, |this, cx| this.start_clone(url, into, path, window, cx));
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn connect_account(&mut self, _: &ConnectAccount, window: &mut Window, cx: &mut Context<Self>) {
+        let services = Service::ALL.map(|service| (service, service.has_api()));
+        let services: Vec<_> = services
+            .into_iter()
+            .filter_map(|(service, has_api)| has_api.then_some(service))
+            .collect();
+        let questions = Questions {
+            choices: services
+                .iter()
+                .map(|service| service.name().into())
+                .collect(),
+            fields: vec![Field::new(
+                "Server, if it is your own",
+                "github.com, gitlab.com or codeberg.org",
+                "",
+            )],
+            option: None,
+        };
+        let view = cx.entity();
+        dialogs::ask(
+            "Connect account",
+            "Connect",
+            questions,
+            move |answers, window, cx| {
+                let service = services.get(answers.choice).copied();
+                let service = service.ok_or("Choose a service.")?;
+                let host = answers.text(0).trim_start_matches("https://");
+                let host = match (host.trim_end_matches('/'), service) {
+                    ("", Service::GitLab) => "gitlab.com",
+                    ("", Service::Gitea) => "codeberg.org",
+                    ("", _) => "github.com",
+                    (host, _) => host,
+                };
+                let connecting = hosting::connect(service, host.to_owned(), cx);
+                window.push_notification(
+                    Notification::info("Git asks for your sign-in. It may open a window.")
+                        .title("Connecting…"),
+                    cx,
+                );
+                view.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = connecting.await;
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            let note = match result {
+                                Ok(account) => {
+                                    let text =
+                                        format!("Connected {} on {}", account.name, account.host);
+                                    session::update(cx, |session| {
+                                        session.accounts.retain(|old| old.host != account.host);
+                                        session.accounts.push(account);
+                                    });
+                                    Notification::success(text)
+                                }
+                                Err(problem) => Notification::error(problem)
+                                    .title("Could not connect")
+                                    .autohide(false),
+                            };
+                            window.push_notification(note, cx);
+                        });
+                    })
+                    .detach();
+                });
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_clone(
+        &mut self,
+        url: String,
+        into: PathBuf,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        struct Cloning;
+        session::update(cx, |session| session.settings.clone_into = Some(into));
+        window.push_notification(
+            Notification::info(format!("Cloning {}…", folder_name(&path)))
+                .id::<Cloning>()
+                .autohide(false),
+            cx,
+        );
+        let cloning = cx.background_spawn({
+            let path = path.clone();
+            async move { repository::clone_into(&url, &path) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cloning.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                window.remove_notification::<Cloning>(cx);
+                match result {
+                    Ok(()) => this.open(path, window, cx),
+                    Err(error) => window.push_notification(
+                        Notification::error(error.to_string())
+                            .title("Could not clone")
+                            .autohide(false),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn new_repository(&mut self, _: &NewRepository, window: &mut Window, cx: &mut Context<Self>) {
+        Self::choose_folder("Create Here", window, cx, |_, path, window, cx| {
+            let created = cx.background_spawn({
+                let path = path.clone();
+                async move { repository::create(&path) }
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = created.await;
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(()) => this.open(path, window, cx),
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.to_string()), cx);
+                    }
+                });
+            })
+            .detach();
+        });
+    }
+
+    /// Lets the active repository do something. Without one there is nothing to do.
+    fn with_project(
+        &self,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(&mut Project, &mut Context<Project>),
+    ) {
+        if let Some(project) = self.project() {
+            project.clone().update(cx, act);
+        }
+    }
+
+    fn show_log(&mut self, _: &ShowLog, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project() else {
+            return;
+        };
+        let repository = project.read(cx).repository().clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let colors = cx.theme();
+            let now = time::now();
+            let entries: Vec<_> = repository
+                .read(cx)
+                .log()
+                .map(|entry| {
+                    let color = match entry.succeeded {
+                        Some(true) => colors.success,
+                        Some(false) => colors.danger,
+                        None => colors.muted_foreground,
+                    };
+                    v_flex()
+                        .py_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_none().size_1p5().rounded_full().bg(color))
+                                .child(div().flex_1().min_w_0().child(entry.command.clone()))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(colors.muted_foreground)
+                                        .child(time::age(entry.time, now)),
+                                ),
+                        )
+                        .when(!entry.said.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .pl_4()
+                                    .text_color(colors.muted_foreground)
+                                    .child(entry.said.clone()),
+                            )
+                        })
+                })
+                .collect();
+            let is_empty = entries.is_empty();
+            dialog
+                .title("Command log")
+                .w(theme::WIDE_DIALOG_WIDTH)
+                .child(
+                    v_flex()
+                        .id("log")
+                        .max_h(theme::LIST_HEIGHT)
+                        .overflow_y_scroll()
+                        .font_family(colors.mono_font_family.clone())
+                        .text_size(theme::SMALL_TEXT)
+                        .children(entries)
+                        .when(is_empty, |list| {
+                            list.child("Commands that change the repository will be listed here.")
+                        }),
+                )
+        });
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, cx| {
+            let settings = session::settings(cx).clone();
+            let toggle = |id: &'static str,
+                          label: &'static str,
+                          value: bool,
+                          set: fn(&mut session::Settings, bool)| {
+                Switch::new(id)
+                    .label(label)
+                    .checked(value)
+                    .on_click(move |checked, _, cx| {
+                        let checked = *checked;
+                        session::update(cx, |session| set(&mut session.settings, checked));
+                    })
+            };
+            let accounts = session::session(cx).accounts.clone();
+            let accounts: Vec<_> = accounts
+                .into_iter()
+                .map(|account| {
+                    let host = account.host.clone();
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("{} on {}", account.name, account.host)),
+                        )
+                        .child(
+                            controls::action(SharedString::from(format!("disconnect {host}")))
+                                .label("Disconnect")
+                                .on_click(move |_, _, cx| {
+                                    session::update(cx, |session| {
+                                        session.accounts.retain(|account| account.host != host);
+                                    });
+                                }),
+                        )
+                })
+                .collect();
+            let minutes = settings.fetch_minutes;
+            let intervals = [(0, "Never"), (5, "5 min"), (15, "15 min"), (60, "1 h")];
+            dialog.title("Settings").w(theme::DIALOG_WIDTH).child(
+                v_flex()
+                    .gap_4()
+                    .child(toggle(
+                        "motion",
+                        "Animate the graph",
+                        settings.motion,
+                        |settings, value| settings.motion = value,
+                    ))
+                    .child(toggle(
+                        "split",
+                        "Show diffs in two columns",
+                        settings.split_diff,
+                        |settings, value| settings.split_diff = value,
+                    ))
+                    .child(toggle(
+                        "rebase",
+                        "Pull with rebase instead of merge",
+                        settings.pull_with_rebase,
+                        |settings, value| settings.pull_with_rebase = value,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().text_sm().child("Fetch in the background"))
+                            .children(intervals.map(|(value, label)| {
+                                controls::action(label)
+                                    .when(value == minutes, |button| {
+                                        button.bg(cx.theme().list_active)
+                                    })
+                                    .label(label)
+                                    .on_click(move |_, _, cx| {
+                                        session::update(cx, |session| {
+                                            session.settings.fetch_minutes = value;
+                                        });
+                                    })
+                            })),
+                    )
+                    .children(accounts)
+                    .child(
+                        h_flex().child(
+                            controls::action("connect")
+                                .label("Connect account")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                    window.dispatch_action(Box::new(ConnectAccount), cx);
+                                }),
+                        ),
+                    ),
+            )
+        });
+    }
+
+    fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, window, cx| {
+            let rows: Vec<_> = actions::shortcuts()
+                .into_iter()
+                .filter_map(|(label, action, context)| {
+                    let binding = Kbd::binding_for_action(&*action, context, window)?;
+                    Some(
+                        h_flex()
+                            .py_1()
+                            .text_sm()
+                            .child(div().flex_1().child(label))
+                            .child(binding),
+                    )
+                })
+                .collect();
+            dialog
+                .title("Keyboard shortcuts")
+                .w(theme::DIALOG_WIDTH)
+                .child(
+                    v_flex()
+                        .id("shortcuts")
+                        .max_h(theme::LIST_HEIGHT)
+                        .overflow_y_scroll()
+                        .text_color(cx.theme().foreground)
+                        .children(rows),
+                )
+        });
+    }
+
+    fn show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, _| {
+            dialog
+                .title("About RGit")
+                .w(theme::DIALOG_WIDTH)
+                .child(format!(
+                    "RGit {}. A fast Git client built around the branch graph.",
+                    env!("CARGO_PKG_VERSION")
+                ))
+        });
+    }
+
+    fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
+            let repository = tab.project.read(cx).repository().read(cx);
+            let name = folder_name(&tab.path);
+            let is_active = self.active == Some(ix);
+            let is_dirty = !repository.status().is_clean();
+            let is_busy = repository.busy().is_some();
+            let highlight = colors.list_active;
+            let view = cx.entity();
+            let path = tab.path.clone();
+            h_flex()
+                .id(SharedString::from(format!("tab {}", tab.path.display())))
+                .test_support()
+                // The title bar moves the window. A tab must not.
+                .occlude()
+                .h_full()
+                .relative()
+                .group("tab")
+                .w(theme::TAB_WIDTH)
+                .pl_3()
+                .pr_1p5()
+                .gap_2()
+                .border_r_1()
+                .border_color(colors.border)
+                .text_sm()
+                .map(|row| {
+                    if is_active {
+                        row.bg(colors.list_active)
+                    } else {
+                        row.text_color(colors.muted_foreground)
+                            .hover(|row| row.bg(colors.list_hover))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate(Some(ix), window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| this.close(ix, window, cx)),
+                )
+                .on_drag(DraggedTab(ix, name.clone()), |dragged, _, _, cx| {
+                    cx.new(|_| dragged.clone())
+                })
+                .drag_over::<DraggedTab>(move |row, _, _, _| row.bg(highlight))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                    this.move_tab(dragged.0, ix, window, cx);
+                }))
+                .child(if is_busy {
+                    Icon::new(IconName::RefreshCw)
+                        .xsmall()
+                        .text_color(colors.link)
+                        .with_animation(
+                            "busy",
+                            Animation::new(Duration::from_millis(700)).repeat(),
+                            |icon, part| icon.rotate(gpui_kit::percentage(part)),
+                        )
+                        .into_any_element()
+                } else {
+                    Icon::new(if is_dirty {
+                        IconName::CircleDashed
+                    } else {
+                        IconName::GitBranch
+                    })
+                    .xsmall()
+                    .text_color(if is_dirty {
+                        colors.link
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .into_any_element()
+                })
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .when(is_active, |tab| {
+                    tab.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h_0p5()
+                            .bg(colors.list_active_border),
+                    )
+                })
+                .child(
+                    controls::icon(SharedString::from(format!("close {ix}")))
+                        .size(theme::SEGMENT_HEIGHT)
+                        .icon(IconName::X)
+                        .tooltip("Close tab")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close(ix, window, cx);
+                        })),
+                )
+                .context_menu(move |menu, _, _| {
+                    let (one, others) = (view.clone(), view.clone());
+                    let kept = path.clone();
+                    menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+                        one.update(cx, |this, cx| this.close(ix, window, cx));
+                    }))
+                    .item(
+                        PopupMenuItem::new("Close Others").on_click(move |_, window, cx| {
+                            others.update(cx, |this, cx| {
+                                while let Some(ix) =
+                                    this.tabs.iter().position(|tab| tab.path != kept)
+                                {
+                                    this.close(ix, window, cx);
+                                }
+                            });
+                        }),
+                    )
+                    .separator()
+                    .menu("Copy Path", Box::new(Copy::new(path.display().to_string())))
+                })
+        });
+        let tabs: Vec<_> = tabs.collect();
+        h_flex()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(colors.border)
+            .children(tabs)
+            .child(
+                div().occlude().px_1().child(
+                    controls::icon("new tab")
+                        .icon(IconName::Plus)
+                        .tooltip("Open another repository")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowStart), cx)),
+                ),
+            )
+    }
+
+    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let note = |text: SharedString| {
+            div()
+                .flex_none()
+                .max_w(theme::STATUS_NOTE_WIDTH)
+                .truncate()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        let bar = StatusBar::new();
+        let Some(project) = self.project() else {
+            let count = session::session(cx).recent.len();
+            let text = if count == 1 {
+                "repository"
+            } else {
+                "repositories"
+            };
+            return bar.left(note(format!("{count} {text}").into()));
+        };
+        let repository = project.read(cx).repository().read(cx);
+        // Stashes have rows, but are no commits. One branch alone is shown without them.
+        let stashes = match repository.scope() {
+            actions::Scope::All => repository.stashes().len(),
+            _ => 0,
+        };
+        let count = repository.history().len().saturating_sub(stashes);
+        let state = if let Some(title) = repository.busy() {
+            format!("{title}…")
+        } else if !repository.history().is_complete() {
+            format!("Reading history, {}", commits(count))
+        } else {
+            match repository.fetched() {
+                Some(fetched) => format!("Fetched {}", time::ago(fetched)),
+                None => commits(count),
+            }
+        };
+        let ahead = repository.divergence().unwrap_or_default().ahead;
+        let command = repository.log().next().map(|entry| entry.command.clone());
+        bar.left(note(state.into()))
+            .when(ahead > 0, |bar| {
+                bar.left(note(format!("{ahead} to push").into()))
+            })
+            .right(
+                Button::new("log")
+                    .ghost()
+                    .xsmall()
+                    .max_w(theme::DIALOG_WIDTH)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .label(command.unwrap_or_else(|| "Command log".into()))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowLog), cx)),
+            )
+            .right(note(repository.path().display().to_string().into()))
+    }
+
+    /// A page with a question replaces the panels. An action starts at the focus, so it would be
+    /// lost in a panel that is not on the screen.
+    fn keep_focus_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shows_panels = self.project().is_some_and(|project| {
+            let repository = project.read(cx).repository().read(cx);
+            repository.distrusted().is_none() && repository.failure().is_none()
+        });
+        if self.shows_panels == shows_panels {
+            return;
+        }
+        self.shows_panels = shows_panels;
+        match self.project().filter(|_| shows_panels) {
+            Some(project) => project.focus_handle(cx).focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
+    fn render_trust(command: String, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(theme::DIALOG_WIDTH)
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .child("Do you trust this folder?"),
+                    )
+                    .child(div().text_color(colors.muted_foreground).child(
+                        "It belongs to another user, so Git refuses to work in it. A repository \
+                         can contain programs that Git starts by itself. Trust the folder only \
+                         if you know where it comes from.",
+                    ))
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(colors.radius)
+                            .bg(colors.muted)
+                            .font_family(colors.mono_font_family.clone())
+                            .text_size(theme::SMALL_TEXT)
+                            .child(command),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                controls::main_action("trust")
+                                    .label("Trust this folder")
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(TrustFolder), cx);
+                                    }),
+                            )
+                            .child(controls::action("leave").label("Close tab").on_click(
+                                |_, window, cx| {
+                                    window.dispatch_action(Box::new(CloseTab), cx);
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_page(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(project) = self.project() else {
+            return self.start.clone().into_any_element();
+        };
+        if let Some(command) = project.read(cx).repository().read(cx).trust_command() {
+            return Self::render_trust(command, cx);
+        }
+        let Some(failure) = project.read(cx).repository().read(cx).failure().cloned() else {
+            return project.clone().into_any_element();
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(failure),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        controls::action("retry")
+                            .label("Try again")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(Refresh), cx)
+                            }),
+                    )
+                    .child(controls::action("open").label("Open repository").on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(Box::new(OpenRepository), cx);
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+/// Registers actions that only the active repository can answer.
+macro_rules! forward {
+    ($root:expr, $cx:expr, { $($action:ty => $act:expr),+ $(,)? }) => {
+        $root$(.on_action($cx.listener(|this: &mut Workspace, action: &$action, window, cx| {
+            this.with_project(cx, |project, cx| {
+                #[allow(clippy::redundant_closure_call, reason = "gives the closure its types")]
+                let act: fn(&mut Project, &$action, &mut Window, &mut Context<Project>) = $act;
+                act(project, action, window, cx);
+            });
+        })))+
+    };
+}
+
+fn show_view(project: &mut Project, view: FileView, cx: &mut Context<Project>) {
+    let diff = project.diff().clone();
+    diff.update(cx, |diff, cx| diff.show_view(view, cx));
+}
+
+fn ask_here(
+    project: &mut Project,
+    question: fn(rgit_core::ObjectId) -> Question,
+    window: &mut Window,
+    cx: &mut Context<Project>,
+) {
+    if let Some(at) = project.here(cx) {
+        project.ask(&Ask(question(at)), window, cx);
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_focus_on_screen(window, cx);
+        let root = v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .track_focus(&self.focus)
+            // `--` and `->` stay what was typed.
+            .font_features(theme::plain_letters())
+            .key_context(CONTEXT)
+            .on_mouse_move(|_, _, cx| motion::touch(cx))
+            .on_action(cx.listener(|_, _: &OpenRepository, window, cx| {
+                Self::choose_folder("Open", window, cx, |this, path, window, cx| {
+                    this.open(path, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CloneRepository, window, cx| {
+                this.clone_repository(SharedString::default(), window, cx);
+            }))
+            .on_action(cx.listener(|this, CloneFrom(url): &CloneFrom, window, cx| {
+                this.clone_repository(url.clone(), window, cx);
+            }))
+            .on_action(cx.listener(Self::connect_account))
+            .on_action(cx.listener(Self::new_repository))
+            .on_action(cx.listener(Self::show_log))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(|this, OpenPath(path): &OpenPath, window, cx| {
+                this.open(path.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowStart, window, cx| {
+                this.activate(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(ix) = this.active {
+                    this.close(ix, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenTab, window, cx| {
+                if let Some(path) = this.closed.pop() {
+                    this.open(path, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.cycle(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, GoToTab(number): &GoToTab, window, cx| {
+                let ix = number.saturating_sub(1);
+                if ix < this.tabs.len() {
+                    this.activate(Some(ix), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
+                let project = this.project().cloned();
+                match project {
+                    Some(project) => {
+                        project.update(cx, |project, cx| palette::open(Some(project), window, cx));
+                    }
+                    None => palette::open(None, window, cx),
+                }
+            }))
+            .on_action(cx.listener(|_, _: &ToggleSplit, _, cx| {
+                session::update(cx, |session| {
+                    session.settings.split_diff = !session.settings.split_diff;
+                });
+            }))
+            .on_action(|copy: &Copy, _, cx: &mut App| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.text().to_string()));
+            });
+        let root = forward!(root, cx, {
+            Perform => |project, action, window, cx| project.perform(action, window, cx),
+            Ask => |project, action, window, cx| project.ask(action, window, cx),
+            actions::Compare => |project, action, window, cx| project.compare(action, window, cx),
+            actions::ShowFile => |project, action, window, cx| project.show_file(action, window, cx),
+            actions::OpenFile => |project, action, window, cx| project.open_file(action, window, cx),
+            OnRequest => |project, action, window, cx| project.on_request(action, window, cx),
+            OpenPage => |project, action, window, cx| project.open_page(action, window, cx),
+            OpenOnline => |project, _, window, cx| {
+                project.open_page(&OpenPage(Page::Repository), window, cx);
+            },
+            CopyFullPath => |project, path, _, cx| project.copy_full_path(&path.0, cx),
+            ShowOnly => |project, scope, _, cx| {
+                let repository = project.repository().clone();
+                repository.update(cx, |repository, cx| repository.set_scope(scope.0.clone(), cx));
+            },
+            Refresh => |project, _, _, cx| {
+                let repository = project.repository().clone();
+                repository.update(cx, |repository, cx| repository.refresh(cx));
+            },
+            TrustFolder => |project, _, _, cx| {
+                let repository = project.repository().clone();
+                repository.update(cx, |repository, cx| repository.trust(cx));
+            },
+            Undo => |project, _, _, cx| project.undo(cx),
+            Redo => |project, _, _, cx| project.redo(cx),
+            Pull => |project, action, window, cx| project.pull(action, window, cx),
+            Push => |project, _, window, cx| project.push(false, window, cx),
+            PushWithTags => |project, _, window, cx| project.push_with_tags(window, cx),
+            PushOptions => |project, _, window, cx| {
+                project.ask(&Ask(Question::Push { branch: None }), window, cx);
+            },
+            ForcePush => |project, _, window, cx| project.push(true, window, cx),
+            Commit => |project, _, window, cx| {
+                let files = project.files().clone();
+                files.update(cx, |files, cx| files.commit(false, window, cx));
+            },
+            CommitAndPush => |project, _, window, cx| {
+                let files = project.files().clone();
+                files.update(cx, |files, cx| files.commit(true, window, cx));
+            },
+            NewBranchHere => |project, _, window, cx| {
+                ask_here(project, |at| Question::NewBranch { at }, window, cx);
+            },
+            NewTagHere => |project, _, window, cx| {
+                ask_here(project, |at| Question::NewTag { at }, window, cx);
+            },
+            StashAll => |project, _, window, cx| project.ask(&Ask(Question::Stash), window, cx),
+            AddRemote => |project, _, window, cx| {
+                project.ask(&Ask(Question::AddRemote), window, cx);
+            },
+            FindInHistory => |project, _, window, cx| {
+                let filter = project.history().read(cx).filter().clone();
+                filter.update(cx, |filter, cx| filter.focus(window, cx));
+            },
+            GoToChanges => |project, _, _, cx| {
+                let history = project.history().clone();
+                history.update(cx, |history, cx| history.go_to_changes(cx));
+            },
+            GoToHead => |project, _, window, cx| {
+                let refs = project.repository().read(cx).refs();
+                if let Some(head) = refs.and_then(|refs| refs.head.id()) {
+                    let history = project.history().clone();
+                    history.update(cx, |history, cx| history.reveal(head, window, cx));
+                }
+            },
+            NextChange => |project, _, _, cx| {
+                let diff = project.diff().clone();
+                diff.update(cx, |diff, cx| diff.go_to_change(true, cx));
+            },
+            PreviousChange => |project, _, _, cx| {
+                let diff = project.diff().clone();
+                diff.update(cx, |diff, cx| diff.go_to_change(false, cx));
+            },
+            ShowDiff => |project, _, _, cx| show_view(project, FileView::Diff, cx),
+            ShowBlame => |project, _, _, cx| show_view(project, FileView::Blame, cx),
+            ShowHistory => |project, _, _, cx| show_view(project, FileView::History, cx),
+            ToggleOverview => |project, action, window, cx| {
+                project.toggle_overview(action, window, cx);
+            },
+            ToggleSidebar => |project, _, _, cx| project.toggle_sidebar(cx),
+            ToggleLayers => |project, _, _, cx| project.toggle_layers(cx),
+            // Escape leads back to the list, from wherever the focus is.
+            Dismiss => |project, _, window, cx| {
+                if project.has_overview(cx) {
+                    project.toggle_overview(&ToggleOverview, window, cx);
+                } else {
+                    project.focus_handle(cx).focus(window, cx);
+                }
+            },
+        });
+        root.child(
+            TitleBar::new().h(theme::TITLE_BAR_HEIGHT).child(
+                h_flex()
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(theme::MENU_BAR_WIDTH)
+                            .child(self.menu_bar.clone()),
+                    )
+                    .child(self.render_tabs(cx)),
+            ),
+        )
+        .child(div().flex_1().min_h_0().child(self.render_page(cx)))
+        .child(self.render_status(cx))
+    }
+}

@@ -1,0 +1,549 @@
+use gix::ObjectId;
+
+use crate::{Choice, Error, GitCommand, Result, Seen, Side};
+
+/// A change the user can ask for, as plain data.
+///
+/// This is the only list of what RGit can do to a repository. Menus, shortcuts and drag and drop
+/// all produce one of these values, and everything else is derived from it: the command, its
+/// title, what it would destroy and how to take it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Switch {
+        branch: String,
+    },
+    /// Creates a local branch that follows a remote one, like `origin/topic`, and switches to it.
+    Track {
+        remote_branch: String,
+    },
+    Checkout {
+        commit: ObjectId,
+    },
+    CreateBranch {
+        name: String,
+        at: ObjectId,
+        switch: bool,
+    },
+    RenameBranch {
+        from: String,
+        to: String,
+    },
+    DeleteBranch {
+        name: String,
+    },
+    CreateTag {
+        name: String,
+        at: ObjectId,
+        /// Makes it an annotated tag.
+        message: Option<String>,
+    },
+    DeleteTag {
+        name: String,
+    },
+    /// The whole change of these files goes into the next commit.
+    Stage {
+        paths: Vec<String>,
+    },
+    Unstage {
+        paths: Vec<String>,
+    },
+    /// Single lines go into the next commit or leave it.
+    StageLines(StageLines),
+    /// Back to the last commit. New files are deleted.
+    Discard {
+        paths: Vec<String>,
+    },
+    /// One file as it was in `commit`.
+    RestoreFile {
+        path: String,
+        commit: ObjectId,
+    },
+    Commit {
+        message: String,
+        amend: bool,
+        /// Includes everything that has changed, also what is not staged.
+        all: bool,
+    },
+    Merge {
+        branch: String,
+    },
+    Rebase {
+        onto: String,
+    },
+    /// Rewrites the commits after `base`, or all of them.
+    Rearrange {
+        base: Option<ObjectId>,
+        plan: Vec<Planned>,
+    },
+    CherryPick {
+        commit: ObjectId,
+        /// Merges need a side to compare with. It is always the first parent.
+        is_merge: bool,
+    },
+    Revert {
+        commit: ObjectId,
+        is_merge: bool,
+    },
+    Reset {
+        to: ObjectId,
+        mode: ResetMode,
+    },
+    /// Takes one version of a file in conflict.
+    TakeSide {
+        path: String,
+        side: Side,
+        /// This side has deleted the file.
+        is_deleted: bool,
+    },
+    /// Settles the conflicts of one file, one by one.
+    Settle {
+        path: String,
+        seen: Seen,
+        choices: Vec<Choice>,
+    },
+    /// Brings the conflicts of a resolved file back, as long as the merge goes on.
+    Reopen {
+        path: String,
+    },
+    Continue(Progress),
+    Skip(Progress),
+    Abort(Progress),
+    Stash {
+        message: String,
+    },
+    ApplyStash {
+        index: usize,
+        id: ObjectId,
+        /// Removes it from the list when everything went well.
+        drop: bool,
+    },
+    DropStash {
+        index: usize,
+        id: ObjectId,
+    },
+    Fetch,
+    Pull {
+        rebase: bool,
+    },
+    Push {
+        remote: String,
+        branch: String,
+        /// Its name on the server. Nearly always the same.
+        to: String,
+        force: bool,
+        /// Also every tag the server does not have.
+        tags: bool,
+    },
+    PushTag {
+        remote: String,
+        name: String,
+    },
+    DeleteRemoteBranch {
+        remote: String,
+        branch: String,
+    },
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    RemoveRemote {
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageLines {
+    pub path: String,
+    pub include: bool,
+    /// Line numbers in the file on disk.
+    pub added: Vec<u32>,
+    /// Line numbers in the last commit.
+    pub removed: Vec<u32>,
+    /// [`crate::FileDiff::seen`] of the picture these numbers come from.
+    pub seen: u64,
+}
+
+/// One commit of a rearranged branch, in the order from old to new.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    pub commit: ObjectId,
+    pub action: PlannedAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlannedAction {
+    Keep,
+    Reword(String),
+    /// Becomes a part of the commit before it, with both messages.
+    Squash,
+    /// Becomes a part of the commit before it. Its message is dropped.
+    Fixup,
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetMode {
+    /// Keep all changes staged.
+    Soft,
+    /// Keep all changes, not staged.
+    Mixed,
+    /// Throw the changes away.
+    Hard,
+}
+
+/// Something Git has begun and not finished, because it waits for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Progress {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl Progress {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge",
+            Self::Rebase => "Rebase",
+            Self::CherryPick => "Cherry-pick",
+            Self::Revert => "Revert",
+        }
+    }
+
+    fn command(self, how: &str) -> GitCommand {
+        let name = match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        };
+        GitCommand::new([name, how])
+    }
+}
+
+/// Where [`crate::Repo::perform`] leaves the plan for `git rebase --interactive`, in the Git
+/// directory. Git runs the editor through a shell, so nothing from the repository is in there.
+pub(crate) const PLAN: &str = "rgit/plan";
+const TAKE_PLAN: &str = r#"sequence.editor=cp "$(git rev-parse --git-path rgit/plan)""#;
+
+impl Operation {
+    /// A plain push to the branch of the same name.
+    pub fn push(remote: impl Into<String>, branch: impl Into<String>) -> Self {
+        let branch = branch.into();
+        Self::Push {
+            remote: remote.into(),
+            to: branch.clone(),
+            branch,
+            force: false,
+            tags: false,
+        }
+    }
+
+    /// What the user reads in menus, in the journal and on the undo button.
+    pub fn title(&self) -> String {
+        let short = |id: &ObjectId| id.to_hex_with_len(7).to_string();
+        let files = |paths: &[String]| match paths {
+            [path] => path.rsplit('/').next().unwrap_or(path).to_owned(),
+            paths => format!("{} files", paths.len()),
+        };
+        match self {
+            Self::Switch { branch } => format!("Switch to {branch}"),
+            Self::Track { remote_branch } => format!("Check out {remote_branch}"),
+            Self::Checkout { commit } => format!("Check out {}", short(commit)),
+            Self::CreateBranch { name, .. } => format!("Create {name}"),
+            Self::RenameBranch { from, to } => format!("Rename {from} to {to}"),
+            Self::DeleteBranch { name } => format!("Delete {name}"),
+            Self::CreateTag { name, .. } => format!("Create tag {name}"),
+            Self::DeleteTag { name } => format!("Delete tag {name}"),
+            Self::Stage { paths } => format!("Include {}", files(paths)),
+            Self::Unstage { paths } => format!("Exclude {}", files(paths)),
+            Self::StageLines(lines) => {
+                let verb = if lines.include { "Include" } else { "Exclude" };
+                match lines.added.len() + lines.removed.len() {
+                    1 => format!("{verb} 1 line"),
+                    count => format!("{verb} {count} lines"),
+                }
+            }
+            Self::Discard { paths } => format!("Discard {}", files(paths)),
+            Self::RestoreFile { path, commit } => {
+                let name = files(std::slice::from_ref(path));
+                format!("Restore {name} from {}", short(commit))
+            }
+            Self::Commit { amend: false, .. } => "Commit".into(),
+            Self::Commit { amend: true, .. } => "Amend commit".into(),
+            Self::Merge { branch } => format!("Merge {branch}"),
+            Self::Rebase { onto } => format!("Rebase onto {onto}"),
+            Self::Rearrange { .. } => "Rearrange commits".into(),
+            Self::CherryPick { commit, .. } => format!("Cherry-pick {}", short(commit)),
+            Self::Revert { commit, .. } => format!("Revert {}", short(commit)),
+            Self::Reset { to, .. } => format!("Reset to {}", short(to)),
+            Self::TakeSide { path, .. } | Self::Settle { path, .. } => {
+                format!("Resolve {}", files(std::slice::from_ref(path)))
+            }
+            Self::Reopen { path } => {
+                format!("Start {} over", files(std::slice::from_ref(path)))
+            }
+            Self::Continue(progress) => format!("Continue {}", progress.title().to_lowercase()),
+            Self::Skip(_) => "Skip commit".into(),
+            Self::Abort(progress) => format!("Abort {}", progress.title().to_lowercase()),
+            Self::Stash { .. } => "Stash changes".into(),
+            Self::ApplyStash { drop: false, .. } => "Apply stash".into(),
+            Self::ApplyStash { drop: true, .. } => "Pop stash".into(),
+            Self::DropStash { .. } => "Delete stash".into(),
+            Self::Fetch => "Fetch".into(),
+            Self::Pull { .. } => "Pull".into(),
+            Self::Push {
+                branch, to, force, ..
+            } => {
+                let verb = if *force { "Force push" } else { "Push" };
+                if branch == to {
+                    format!("{verb} {branch}")
+                } else {
+                    format!("{verb} {branch} to {to}")
+                }
+            }
+            Self::PushTag { name, .. } => format!("Push tag {name}"),
+            Self::DeleteRemoteBranch { remote, branch } => format!("Delete {remote}/{branch}"),
+            Self::AddRemote { name, .. } => format!("Add remote {name}"),
+            Self::RemoveRemote { name } => format!("Remove remote {name}"),
+        }
+    }
+
+    /// What runs, as it would be typed. For the command log.
+    pub fn describe(&self) -> String {
+        match self.commands() {
+            Ok(commands) => {
+                let commands: Vec<_> = commands.iter().map(ToString::to_string).collect();
+                commands.join(" && ")
+            }
+            Err(error) => error.to_string(),
+        }
+    }
+
+    pub fn commands(&self) -> Result<Vec<GitCommand>> {
+        let command = match self {
+            Self::Switch { branch } => GitCommand::new(["switch", "--no-guess", name(branch)?]),
+            Self::Track { remote_branch } => {
+                let (_, local) = remote_branch
+                    .split_once('/')
+                    .ok_or_else(|| Error::UnsafeName(remote_branch.clone()))?;
+                GitCommand::new([
+                    "switch",
+                    "-c",
+                    name(local)?,
+                    "--track",
+                    name(remote_branch)?,
+                ])
+            }
+            Self::Checkout { commit } => {
+                GitCommand::new(["switch", "--detach"]).arg(commit.to_string())
+            }
+            Self::CreateBranch {
+                name: branch,
+                at,
+                switch,
+            } => {
+                let command = if *switch {
+                    GitCommand::new(["switch", "--no-track", "-c", name(branch)?])
+                } else {
+                    GitCommand::new(["branch", "--no-track", name(branch)?])
+                };
+                command.arg(at.to_string())
+            }
+            Self::RenameBranch { from, to } => {
+                GitCommand::new(["branch", "-m", name(from)?, name(to)?])
+            }
+            // `-D`: whether commits get lost was already asked through `Repo::risks`.
+            Self::DeleteBranch { name: branch } => GitCommand::new(["branch", "-D", name(branch)?]),
+            Self::CreateTag {
+                name: tag,
+                at,
+                message,
+            } => {
+                let command = GitCommand::new(["tag"]);
+                let command = match message {
+                    Some(message) => command.args(["--annotate", "--file=-"]).input(&**message),
+                    None => command,
+                };
+                command.arg(name(tag)?).arg(at.to_string())
+            }
+            Self::DeleteTag { name: tag } => GitCommand::new(["tag", "-d", name(tag)?]),
+            Self::Stage { paths } => GitCommand::literal(["add", "--all"]).paths(paths),
+            Self::Unstage { paths } => GitCommand::literal(["reset", "--quiet"]).paths(paths),
+            Self::StageLines(lines) => {
+                GitCommand::literal(["update-index", "--cacheinfo", &lines.path])
+            }
+            Self::Discard { paths } => {
+                return Ok(vec![
+                    // First into the index: this way `restore` also removes files Git did not
+                    // know, and their content stays in the repository for the undo.
+                    GitCommand::literal(["add", "--all"]).paths(paths),
+                    restore("HEAD", paths),
+                ]);
+            }
+            Self::RestoreFile { path, commit } => {
+                restore(&commit.to_string(), std::slice::from_ref(path))
+            }
+            Self::Commit {
+                message,
+                amend,
+                all,
+            } => {
+                let command = GitCommand::new(["commit", "--file=-"]).input(&**message);
+                let command = if *amend {
+                    command.arg("--amend")
+                } else {
+                    command
+                };
+                if *all {
+                    return Ok(vec![GitCommand::new(["add", "--all"]), command]);
+                }
+                command
+            }
+            Self::Merge { branch } => GitCommand::new(["merge", "--no-edit", name(branch)?]),
+            Self::Rebase { onto } => GitCommand::new(["rebase", "--autostash", name(onto)?]),
+            Self::Rearrange { base, .. } => {
+                let command = GitCommand::new(["-c", TAKE_PLAN, "rebase", "--interactive"]).args([
+                    "--autostash",
+                    "--no-autosquash",
+                    "--keep-empty",
+                ]);
+                match base {
+                    Some(base) => command.arg(base.to_string()),
+                    None => command.arg("--root"),
+                }
+            }
+            Self::CherryPick { commit, is_merge } => {
+                let command = GitCommand::new(["cherry-pick"]);
+                first_parent(command, *is_merge).arg(commit.to_string())
+            }
+            Self::Revert { commit, is_merge } => {
+                let command = GitCommand::new(["revert", "--no-edit"]);
+                first_parent(command, *is_merge).arg(commit.to_string())
+            }
+            Self::Reset { to, mode } => {
+                let mode = match mode {
+                    ResetMode::Soft => "--soft",
+                    ResetMode::Mixed => "--mixed",
+                    ResetMode::Hard => "--hard",
+                };
+                GitCommand::new(["reset", "--quiet", mode]).arg(to.to_string())
+            }
+            Self::TakeSide {
+                path,
+                is_deleted: true,
+                ..
+            } => GitCommand::literal(["rm", "--quiet", "--force", "--"]).arg(path),
+            Self::TakeSide { path, side, .. } => {
+                let side = match side {
+                    Side::Ours => "--ours",
+                    Side::Theirs => "--theirs",
+                };
+                return Ok(vec![
+                    GitCommand::literal(["checkout", side, "--"]).arg(path),
+                    GitCommand::literal(["add", "--"]).arg(path),
+                ]);
+            }
+            Self::Settle { path, .. } => GitCommand::literal(["add", "--"]).arg(path),
+            Self::Reopen { path } => GitCommand::literal(["checkout", "--merge", "--"]).arg(path),
+            Self::Continue(progress) => progress.command("--continue"),
+            Self::Skip(progress) => progress.command("--skip"),
+            Self::Abort(progress) => progress.command("--abort"),
+            Self::Stash { message } => {
+                let command = GitCommand::new(["stash", "push", "--include-untracked"]);
+                if message.is_empty() {
+                    command
+                } else {
+                    command.arg(format!("--message={message}"))
+                }
+            }
+            Self::ApplyStash { index, drop, .. } => {
+                let verb = if *drop { "pop" } else { "apply" };
+                // With `--index` it is staged again exactly as it was.
+                GitCommand::new(["stash", verb, "--index"]).arg(format!("stash@{{{index}}}"))
+            }
+            Self::DropStash { index, .. } => {
+                GitCommand::new(["stash", "drop"]).arg(format!("stash@{{{index}}}"))
+            }
+            Self::Fetch => GitCommand::new(["fetch", "--all", "--prune"]),
+            Self::Pull { rebase } => {
+                let how = if *rebase { "--rebase" } else { "--no-rebase" };
+                GitCommand::new(["pull", "--no-edit", "--autostash", how])
+            }
+            Self::Push {
+                remote,
+                branch,
+                to,
+                force,
+                tags,
+            } => {
+                let command = GitCommand::new(["push", "--set-upstream"]);
+                // The lease refuses to overwrite commits that were never fetched, so never seen.
+                let command = if *force {
+                    command.arg("--force-with-lease")
+                } else {
+                    command
+                };
+                let branch = if branch == to {
+                    name(branch)?.to_owned()
+                } else {
+                    format!("{}:refs/heads/{}", name(branch)?, name(to)?)
+                };
+                let mut commands = vec![command.arg(name(remote)?).arg(branch)];
+                if *tags {
+                    // On its own: a tag is never forced, whatever happens to the branch.
+                    commands.push(GitCommand::new(["push", "--tags", name(remote)?]));
+                }
+                return Ok(commands);
+            }
+            Self::PushTag { remote, name: tag } => {
+                GitCommand::new(["push", name(remote)?]).arg(format!("refs/tags/{tag}"))
+            }
+            Self::DeleteRemoteBranch { remote, branch } => {
+                GitCommand::new(["push", "--delete", name(remote)?, name(branch)?])
+            }
+            Self::AddRemote { name: remote, url } => {
+                GitCommand::new(["remote", "add", "-f", name(remote)?, name(url)?])
+            }
+            Self::RemoveRemote { name: remote } => {
+                GitCommand::new(["remote", "remove", name(remote)?])
+            }
+        };
+        Ok(vec![command])
+    }
+
+    /// Changes only what the next commit contains, or files. No name moves.
+    pub(crate) fn is_about_files(&self) -> bool {
+        matches!(
+            self,
+            Self::Stage { .. }
+                | Self::Unstage { .. }
+                | Self::StageLines(_)
+                | Self::Discard { .. }
+                | Self::RestoreFile { .. }
+        )
+    }
+}
+
+/// The files as they were in `source`, in the index and on disk.
+pub(crate) fn restore(source: &str, paths: &[String]) -> GitCommand {
+    GitCommand::literal(["restore", "--staged", "--worktree"])
+        .arg(format!("--source={source}"))
+        .paths(paths)
+}
+
+fn first_parent(command: GitCommand, is_merge: bool) -> GitCommand {
+    if is_merge {
+        command.arg("--mainline=1")
+    } else {
+        command
+    }
+}
+
+/// Git reads a leading dash as an option. Names come from the repository, which may be hostile.
+fn name(name: &str) -> Result<&str> {
+    if name.starts_with('-') {
+        return Err(Error::UnsafeName(name.to_owned()));
+    }
+    Ok(name)
+}

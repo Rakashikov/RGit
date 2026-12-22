@@ -1,0 +1,1346 @@
+//! One file: its changes, its conflicts, who wrote it, and how it got here.
+
+use std::{
+    cell::Cell as Shared,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    assets::IconName,
+    combine_highlights,
+    component::{
+        ActiveTheme as _, Sizable as _, StyledExt as _,
+        checkbox::Checkbox,
+        h_flex,
+        menu::ContextMenuExt as _,
+        scroll::{ScrollableElement as _, Scrollbar, ScrollbarHandle, ScrollbarMode},
+        v_flex,
+    },
+    div, point,
+    prelude::FluentBuilder as _,
+    uniform_list,
+};
+use rgit_core::{
+    BlameLine, Comparison, FileDiff, FileVersion, Line, LineKind, ObjectId, Operation, StageLines,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    actions::{
+        CopySelection, LIST, NextChange, Perform, PreviousChange, SelectNext, SelectPrevious,
+        ToggleFile,
+    },
+    controls::{self, OnPick},
+    files::{header, render_counts, selected},
+    graph, motion,
+    repository::Repository,
+    session,
+    syntax::{self, Language},
+    theme, time,
+};
+
+/// Unchanged lines around a change.
+const CONTEXT_LINES: u32 = 3;
+
+/// Lines that come in one after another when a file is opened. The rest is just there.
+const ENTERING: usize = 34;
+const LINE_DELAY: Duration = Duration::from_millis(5);
+const LINE_ENTRY: Duration = Duration::from_millis(180);
+
+pub struct DiffView {
+    repository: Entity<Repository>,
+    target: Option<Target>,
+    /// The file whose lines are on the screen: the next one may still be on its way.
+    drawn: Option<String>,
+    view: FileView,
+    /// The view comes from the file before, nobody has asked for it here.
+    is_carried: bool,
+    content: Content,
+    /// Why the content could not be read.
+    failure: Option<SharedString>,
+    marked: Option<Marked>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    aside: Aside,
+    reading: Option<Task<()>>,
+    /// When another file came in. Its lines follow one another.
+    appeared: Option<Instant>,
+    /// The next content belongs to another file.
+    is_new: bool,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub comparison: Comparison,
+    pub path: String,
+    pub from: Option<String>,
+    pub is_conflicted: bool,
+    /// Never committed: it has no authors and no history.
+    pub is_new: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileView {
+    Diff,
+    Blame,
+    History,
+}
+
+pub enum DiffEvent {
+    Reveal(ObjectId),
+}
+
+impl EventEmitter<DiffEvent> for DiffView {}
+
+enum Content {
+    Empty,
+    Diff(Rc<Prepared>),
+    Blame(Rc<Vec<BlameLine>>),
+    History(Rc<Vec<FileVersion>>),
+}
+
+/// How far the code in two columns is scrolled to the side. Both columns share it, so the same
+/// place of a line stays opposite itself.
+#[derive(Clone)]
+struct Aside {
+    list: UniformListScrollHandle,
+    /// The length of the longest line.
+    text: Rc<Shared<Pixels>>,
+    /// Zero or less, as everywhere in the framework.
+    at: Rc<Shared<Pixels>>,
+}
+
+impl Aside {
+    /// What does not fit into a column.
+    fn hidden(&self) -> Pixels {
+        let column = self.list.viewport_bounds().size.width / 2.;
+        let fixed = theme::LINE_NUMBER_WIDTH + theme::SIGN_WIDTH + theme::CODE_END;
+        (self.text.get() + fixed - column).max(Pixels::ZERO)
+    }
+
+    fn at(&self) -> Pixels {
+        self.at.get().clamp(-self.hidden(), Pixels::ZERO)
+    }
+}
+
+impl ScrollbarHandle for Aside {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        point(self.at(), Pixels::ZERO)
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.at.set(offset.x.clamp(-self.hidden(), Pixels::ZERO));
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        let mut size = self.viewport_bounds().size;
+        size.width += self.hidden();
+        size
+    }
+}
+
+/// A diff as a flat list of rows.
+struct Prepared {
+    diff: FileDiff,
+    rows: Vec<Row>,
+    /// The row with the longest text, which decides how far one can scroll to the side.
+    widest: usize,
+    is_split: bool,
+    /// How long that text is, once it was measured.
+    length: Shared<Option<Pixels>>,
+    language: Option<Language>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    Hunk(usize),
+    One(Cell),
+    Two(Option<Cell>, Option<Cell>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Cell {
+    hunk: usize,
+    line: usize,
+    /// The part that differs from the line it replaces.
+    changed: Option<Range<usize>>,
+}
+
+/// Rows under the mouse, from where the button went down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Marked {
+    from: usize,
+    to: usize,
+    /// Drawn over the line numbers: these lines go into the next commit, or leave it.
+    stage: Option<bool>,
+    is_held: bool,
+}
+
+impl Marked {
+    fn contains(&self, ix: usize) -> bool {
+        (self.from.min(self.to)..=self.from.max(self.to)).contains(&ix)
+    }
+}
+
+impl Prepared {
+    fn new(diff: FileDiff, path: &str, is_split: bool) -> Self {
+        let mut rows = Vec::new();
+        for (hunk, lines) in diff.hunks.iter().map(|hunk| &hunk.lines).enumerate() {
+            rows.push(Row::Hunk(hunk));
+            let mut at = 0;
+            while let Some(line) = lines.get(at) {
+                if line.kind == LineKind::Context {
+                    let cell = |line| Cell {
+                        hunk,
+                        line,
+                        changed: None,
+                    };
+                    rows.push(if is_split {
+                        Row::Two(Some(cell(at)), Some(cell(at)))
+                    } else {
+                        Row::One(cell(at))
+                    });
+                    at += 1;
+                    continue;
+                }
+                let run = |from: usize, kind| {
+                    let lines = lines[from..].iter();
+                    from..from + lines.take_while(|line| line.kind == kind).count()
+                };
+                let removed = run(at, LineKind::Removed);
+                let added = run(removed.end, LineKind::Added);
+                let mut old: Vec<_> = removed
+                    .clone()
+                    .map(|line| Cell {
+                        hunk,
+                        line,
+                        changed: None,
+                    })
+                    .collect();
+                let mut new: Vec<_> = added
+                    .clone()
+                    .map(|line| Cell {
+                        hunk,
+                        line,
+                        changed: None,
+                    })
+                    .collect();
+                for (old, new) in old.iter_mut().zip(&mut new) {
+                    let texts = (&*lines[old.line].text, &*lines[new.line].text);
+                    if let Some((before, after)) = syntax::difference(texts.0, texts.1) {
+                        old.changed = Some(before);
+                        new.changed = Some(after);
+                    }
+                }
+                if is_split {
+                    let (mut old, mut new) = (old.into_iter(), new.into_iter());
+                    loop {
+                        match (old.next(), new.next()) {
+                            (None, None) => break,
+                            (old, new) => rows.push(Row::Two(old, new)),
+                        }
+                    }
+                } else {
+                    rows.extend(old.into_iter().chain(new).map(Row::One));
+                }
+                at = added.end;
+            }
+        }
+        let mut this = Self {
+            language: Language::of(path),
+            widest: 0,
+            is_split,
+            length: Shared::new(None),
+            rows,
+            diff,
+        };
+        this.widest = (0..this.rows.len())
+            .max_by_key(|ix| {
+                let cells = this.cells(*ix);
+                cells
+                    .map(|cell| this.line(cell).map_or(0, |line| line.text.chars().count()))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        this
+    }
+
+    fn length(&self, window: &Window, cx: &App) -> Pixels {
+        if let Some(length) = self.length.get() {
+            return length;
+        }
+        let lines = self.cells(self.widest).filter_map(|cell| self.line(cell));
+        let longest = lines.max_by_key(|line| line.text.chars().count());
+        let length = longest.map_or(Pixels::ZERO, |line| {
+            theme::code_width(&line.text, window, cx)
+        });
+        self.length.set(Some(length));
+        length
+    }
+
+    fn line(&self, cell: &Cell) -> Option<&Line> {
+        self.diff.hunks.get(cell.hunk)?.lines.get(cell.line)
+    }
+
+    fn cells(&self, ix: usize) -> impl Iterator<Item = &Cell> {
+        let (one, two) = match self.rows.get(ix) {
+            Some(Row::One(cell)) => (Some(cell), None),
+            // The same line on both sides counts once.
+            Some(Row::Two(old, new)) if old == new => (old.as_ref(), None),
+            Some(Row::Two(old, new)) => (old.as_ref(), new.as_ref()),
+            _ => (None, None),
+        };
+        one.into_iter().chain(two)
+    }
+
+    fn changed_lines(&self, rows: impl Iterator<Item = usize>) -> Vec<&Line> {
+        rows.flat_map(|ix| self.cells(ix))
+            .filter_map(|cell| self.line(cell))
+            .filter(|line| line.kind != LineKind::Context)
+            .collect()
+    }
+
+    fn stage(&self, path: &str, lines: &[&Line], include: bool) -> Option<Operation> {
+        let lines = lines.iter().filter(|line| line.is_staged != include);
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        for line in lines {
+            match line.kind {
+                LineKind::Added => added.extend(line.new),
+                LineKind::Removed => removed.extend(line.old),
+                LineKind::Context => {}
+            }
+        }
+        (!added.is_empty() || !removed.is_empty()).then(|| {
+            Operation::StageLines(StageLines {
+                path: path.to_owned(),
+                include,
+                added,
+                removed,
+                seen: self.diff.seen,
+            })
+        })
+    }
+}
+
+impl DiffView {
+    pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe_global::<session::Session>(|this, cx| {
+            if !session::settings(cx).motion {
+                this.appeared = None;
+            }
+            // The setting for two columns may have changed.
+            if let Content::Diff(old) = &this.content {
+                let path = this.target.as_ref().map_or("", |target| &target.path);
+                let is_split = session::settings(cx).split_diff;
+                if is_split != old.is_split {
+                    this.to_line_start();
+                }
+                this.content =
+                    Content::Diff(Rc::new(Prepared::new(old.diff.clone(), path, is_split)));
+            }
+            cx.notify();
+        });
+        let scroll = UniformListScrollHandle::new();
+        Self {
+            repository,
+            target: None,
+            drawn: None,
+            view: FileView::Diff,
+            is_carried: false,
+            content: Content::Empty,
+            failure: None,
+            marked: None,
+            focus: cx.focus_handle(),
+            aside: Aside {
+                list: scroll.clone(),
+                text: Rc::default(),
+                at: Rc::default(),
+            },
+            scroll,
+            reading: None,
+            appeared: None,
+            is_new: false,
+            _subscription: subscription,
+        }
+    }
+
+    pub fn view(&self) -> FileView {
+        self.view
+    }
+
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+
+    /// The changes on the screen, or nothing while something else is shown.
+    pub fn diff(&self) -> Option<&FileDiff> {
+        match &self.content {
+            Content::Diff(prepared) => Some(&prepared.diff),
+            _ => None,
+        }
+    }
+
+    fn to_line_start(&self) {
+        self.aside.at.set(Pixels::ZERO);
+        let at = point(Pixels::ZERO, self.scroll.offset().y);
+        self.scroll.set_offset(at);
+    }
+
+    /// Also called when the file may have changed: then the place in it stays.
+    pub fn show(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        let is_same = match (&self.target, &target) {
+            (Some(old), Some(new)) => old.path == new.path && old.comparison == new.comparison,
+            (None, None) => return,
+            _ => false,
+        };
+        if !is_same {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.to_line_start();
+            self.is_carried = true;
+            self.view = match &target {
+                Some(target) if !target.is_new => session::settings(cx).file_view,
+                _ => FileView::Diff,
+            };
+        }
+        let comparison = |target: &Option<Target>| target.as_ref().map(|target| target.comparison);
+        // Only another commit makes an entrance. Going through its files stays quiet.
+        self.is_new |= comparison(&self.target) != comparison(&target);
+        self.target = target;
+        if !is_same {
+            self.marked = None;
+        }
+        self.read(cx);
+    }
+
+    /// The working tree may have changed under the same list of files.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let target = self.target.as_ref();
+        let is_working = target.is_some_and(|target| target.comparison == Comparison::Working);
+        if is_working && self.view == FileView::Diff {
+            self.read(cx);
+        }
+    }
+
+    pub fn show_view(&mut self, view: FileView, cx: &mut Context<Self>) {
+        session::update(cx, |session| session.settings.file_view = view);
+        if self.view != view {
+            self.view = view;
+            self.is_carried = false;
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.to_line_start();
+            self.read(cx);
+        }
+    }
+
+    fn read(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.target.clone() else {
+            self.content = Content::Empty;
+            self.reading = None;
+            cx.notify();
+            return;
+        };
+        let view = self.view;
+        let at = match target.comparison {
+            Comparison::Working => None,
+            Comparison::Commit(id) | Comparison::Between(_, id) => Some(id),
+        };
+        let path = target.path.clone();
+        let read = self.repository.read(cx).read(
+            move |repo| {
+                Ok(match view {
+                    FileView::Diff => Read::Diff(repo.diff(
+                        target.comparison,
+                        &target.path,
+                        target.from.as_deref(),
+                        CONTEXT_LINES,
+                    )?),
+                    FileView::Blame => Read::Blame(repo.blame(&target.path, at)?),
+                    FileView::History => Read::History(repo.file_history(&target.path, at)?),
+                })
+            },
+            cx,
+        );
+        // The old content stays until the new one is there: no flicker between two files.
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reading = None;
+                this.failure = None;
+                let is_nothing = match &result {
+                    Ok(Read::History(versions)) => versions.is_empty(),
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+                // A deleted file has no authors, for example. Its changes are always there.
+                if is_nothing && this.is_carried && view != FileView::Diff {
+                    this.view = FileView::Diff;
+                    return this.read(cx);
+                }
+                if std::mem::take(&mut this.is_new) && session::settings(cx).motion {
+                    this.appeared = Some(Instant::now());
+                }
+                this.content = match result {
+                    // The same lines: what is marked in them stays marked.
+                    Ok(Read::Diff(diff))
+                        if this.drawn.as_ref() == Some(&path) && this.diff() == Some(&diff) =>
+                    {
+                        return cx.notify();
+                    }
+                    Ok(Read::Diff(diff)) => {
+                        this.marked = None;
+                        this.drawn = Some(path.clone());
+                        let is_split = session::settings(cx).split_diff;
+                        Content::Diff(Rc::new(Prepared::new(diff, &path, is_split)))
+                    }
+                    Ok(Read::Blame(lines)) => Content::Blame(Rc::new(lines)),
+                    Ok(Read::History(versions)) => Content::History(Rc::new(versions)),
+                    Err(error) => {
+                        this.failure = Some(error.to_string().into());
+                        Content::Empty
+                    }
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn is_working(&self) -> bool {
+        let target = self.target.as_ref();
+        target.is_some_and(|target| target.comparison == Comparison::Working)
+    }
+
+    /// Jumps to the next or the previous group of changes.
+    pub fn go_to_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Content::Diff(prepared) = &self.content else {
+            return;
+        };
+        let top = graph::first_visible(&self.scroll, theme::CODE_ROW_HEIGHT);
+        let is_hunk = |ix: &usize| matches!(prepared.rows.get(*ix), Some(Row::Hunk(_)));
+        let next = if forward {
+            (top + 1..prepared.rows.len()).find(is_hunk)
+        } else {
+            (0..top).rev().find(is_hunk)
+        };
+        if let Some(ix) = next {
+            self.scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+
+    fn mark(&mut self, ix: usize, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Diff(prepared) = &self.content else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        let lines = prepared.changed_lines(std::iter::once(ix));
+        let stage = (stage && self.is_working() && !lines.is_empty())
+            .then(|| lines.iter().any(|line| !line.is_staged));
+        self.marked = Some(Marked {
+            from: ix,
+            to: ix,
+            stage,
+            is_held: true,
+        });
+        cx.notify();
+    }
+
+    fn drag(&mut self, ix: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button == Some(MouseButton::Left)
+            && let Some(marked) = &mut self.marked
+            && marked.is_held
+            && marked.to != ix
+        {
+            marked.to = ix;
+            cx.notify();
+        }
+    }
+
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(marked) = &mut self.marked else {
+            return;
+        };
+        marked.is_held = false;
+        if let Some(include) = marked.stage {
+            self.stage_marked(include, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn stage_marked(&mut self, include: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Content::Diff(prepared), Some(marked), Some(target)) =
+            (&self.content, self.marked, &self.target)
+        {
+            let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
+            let lines = prepared.changed_lines(rows);
+            if let Some(operation) = prepared.stage(&target.path, &lines, include) {
+                window.dispatch_action(Box::new(Perform(operation)), cx);
+            }
+        }
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn toggle_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Content::Diff(prepared), Some(marked), true) =
+            (&self.content, self.marked, self.is_working())
+        {
+            let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
+            let include = prepared
+                .changed_lines(rows)
+                .iter()
+                .any(|line| !line.is_staged);
+            self.stage_marked(include, window, cx);
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let (Content::Diff(prepared), Some(marked)) = (&self.content, self.marked) {
+            let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
+            let lines = rows
+                .flat_map(|ix| prepared.cells(ix))
+                .filter_map(|cell| prepared.line(cell))
+                .map(|line| &*line.text)
+                .collect::<Vec<_>>();
+            cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        }
+    }
+
+    fn render_header(&self, target: &Target, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (folder, name) = target.path.rsplit_once('/').unwrap_or(("", &target.path));
+        let is_split = session::settings(cx).split_diff;
+        let is_diff = matches!(self.content, Content::Diff(_));
+        let view = |label: &'static str, view| -> (SharedString, bool, OnPick) {
+            let pick =
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| this.show_view(view, cx));
+            (label.into(), self.view == view, Box::new(pick))
+        };
+        let columns = |label: &'static str, split| -> (SharedString, bool, OnPick) {
+            let pick = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                session::update(cx, |session| session.settings.split_diff = split);
+            };
+            (label.into(), is_split == split, Box::new(pick))
+        };
+        header(cx)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w_full()
+                            .truncate()
+                            .font_semibold()
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(match &target.from {
+                                Some(from) => format!("{folder}, was {from}"),
+                                None => folder.to_owned(),
+                            }),
+                    )
+                    .children(self.diff().map(|diff| render_counts(diff.counts(), cx))),
+            )
+            .when(!target.is_conflicted, |header| {
+                header.child(controls::segments(
+                    [
+                        view("Diff", FileView::Diff),
+                        view("Blame", FileView::Blame),
+                        view("History", FileView::History),
+                    ],
+                    cx,
+                ))
+            })
+            .when(!target.is_conflicted, |header| {
+                // Out of sight in the other views, but in place: the buttons beside must not move.
+                let tools = h_flex()
+                    .gap_2()
+                    .when(!is_diff, gpui_kit::Styled::invisible)
+                    .child(
+                        controls::icon("previous change")
+                            .icon(IconName::ArrowUp)
+                            .tooltip_with_action("Previous change", &PreviousChange, Some(LIST))
+                            .on_click(cx.listener(|this, _, _, cx| this.go_to_change(false, cx))),
+                    )
+                    .child(
+                        controls::icon("next change")
+                            .icon(IconName::ArrowDown)
+                            .tooltip_with_action("Next change", &NextChange, Some(LIST))
+                            .on_click(cx.listener(|this, _, _, cx| this.go_to_change(true, cx))),
+                    )
+                    .child(controls::segments(
+                        [columns("Unified", false), columns("Split", true)],
+                        cx,
+                    ));
+                header.child(tools)
+            })
+    }
+
+    fn render_rows(
+        &self,
+        prepared: &Rc<Prepared>,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        range
+            .filter_map(|ix| {
+                let row = prepared.rows.get(ix)?;
+                let is_marked = self.marked.is_some_and(|marked| marked.contains(ix));
+                let element = match row {
+                    Row::Hunk(hunk) => {
+                        return Some(self.render_hunk(prepared, ix, *hunk, cx).into_any_element());
+                    }
+                    Row::One(cell) => h_flex()
+                        .child(self.render_gutter(prepared, ix, [Some(cell), Some(cell)], cx))
+                        .child(render_code(prepared, Some(cell), None, cx)),
+                    Row::Two(old, new) => {
+                        let aside_at = self.aside.at();
+                        // Half each, whatever is written in them.
+                        let side = || h_flex().flex_none().w_1_2().h_full().overflow_hidden();
+                        h_flex()
+                            .w_full()
+                            .child(
+                                side()
+                                    .child(self.render_gutter(
+                                        prepared,
+                                        ix,
+                                        [old.as_ref(), None],
+                                        cx,
+                                    ))
+                                    .child(render_code(
+                                        prepared,
+                                        old.as_ref(),
+                                        Some((format!("code old {ix}"), aside_at)),
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                side()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .child(self.render_gutter(
+                                        prepared,
+                                        ix,
+                                        [None, new.as_ref()],
+                                        cx,
+                                    ))
+                                    .child(render_code(
+                                        prepared,
+                                        new.as_ref(),
+                                        Some((format!("code new {ix}"), aside_at)),
+                                        cx,
+                                    )),
+                            )
+                    }
+                };
+                let is_working = self.is_working();
+                let (light, aside) = self.entry(ix);
+                let element = element
+                    .relative()
+                    .left(aside)
+                    .opacity(light)
+                    .id(ix)
+                    .min_w_full()
+                    .h(theme::CODE_ROW_HEIGHT)
+                    .when(is_marked, |row| row.bg(cx.theme().list_active))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.mark(ix, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            if !this.marked.is_some_and(|marked| marked.contains(ix)) {
+                                this.mark(ix, false, window, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                        this.drag(ix, event, cx);
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        menu.when(is_working, |menu| {
+                            menu.menu("Include or Exclude Lines", Box::new(ToggleFile))
+                                .separator()
+                        })
+                        .menu("Copy Lines", Box::new(CopySelection))
+                    });
+                Some(element.into_any_element())
+            })
+            .collect()
+    }
+
+    /// How visible line `ix` is, and how far it still has to come from the side.
+    fn entry(&self, ix: usize) -> (f32, Pixels) {
+        let Some(appeared) = self.appeared.filter(|_| ix < ENTERING) else {
+            return (1., Pixels::ZERO);
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "below ENTERING")]
+        let late = LINE_DELAY * ix as u32;
+        let passed = appeared.elapsed().saturating_sub(late);
+        let part = motion::settle(motion::part(passed, LINE_ENTRY));
+        (part, theme::ENTRY * (1. - part))
+    }
+
+    fn render_hunk(
+        &self,
+        prepared: &Rc<Prepared>,
+        ix: usize,
+        hunk: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let lines = prepared.diff.hunks.get(hunk);
+        let first = lines.and_then(|hunk| {
+            let line = hunk
+                .lines
+                .iter()
+                .find(|line| line.kind != LineKind::Context);
+            line.and_then(|line| line.new.or(line.old))
+        });
+        let place = lines.map(|hunk| hunk.place.to_string()).unwrap_or_default();
+        let changed = lines.map(|hunk| {
+            let changed = hunk
+                .lines
+                .iter()
+                .filter(|line| line.kind != LineKind::Context);
+            (
+                changed.clone().filter(|line| line.is_staged).count(),
+                changed.count(),
+            )
+        });
+        let (staged, count) = changed.unwrap_or_default();
+        let path = self.target.as_ref().map(|target| target.path.clone());
+        h_flex()
+            .id(ix)
+            .h(theme::CODE_ROW_HEIGHT)
+            .min_w_full()
+            .px_3()
+            .gap_2()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(colors.muted_foreground)
+            .when_some(path.filter(|_| self.is_working()), |row, path| {
+                let prepared = prepared.clone();
+                row.child(
+                    Checkbox::new(SharedString::from(format!("hunk {hunk}")))
+                        .xsmall()
+                        .checked(staged == count)
+                        .indeterminate(staged > 0 && staged < count)
+                        .on_click(move |_, window, cx| {
+                            let Some(hunk) = prepared.diff.hunks.get(hunk) else {
+                                return;
+                            };
+                            let lines: Vec<_> = hunk.lines.iter().collect();
+                            let operation = prepared.stage(&path, &lines, staged < count);
+                            if let Some(operation) = operation {
+                                window.dispatch_action(Box::new(Perform(operation)), cx);
+                            }
+                        }),
+                )
+            })
+            .children(first.map(|line| format!("Line {line}")))
+            .child(
+                div()
+                    .font_family(colors.mono_font_family.clone())
+                    .child(place),
+            )
+    }
+
+    fn render_gutter(
+        &self,
+        prepared: &Prepared,
+        ix: usize,
+        cells: [Option<&Cell>; 2],
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let lines = cells.map(|cell| cell.and_then(|cell| prepared.line(cell)));
+        let line = lines[0].or(lines[1]);
+        let kind = line.map_or(LineKind::Context, |line| line.kind);
+        let is_unified = cells[0].is_some() && cells[1].is_some();
+        let is_split_new = !is_unified && cells[0].is_none();
+        let is_working = self.is_working();
+        let is_changed = kind != LineKind::Context;
+        let will_stage = self
+            .marked
+            .filter(|marked| is_changed && marked.contains(ix))
+            .and_then(|marked| marked.stage);
+        let is_staged = will_stage.unwrap_or(line.is_some_and(|line| line.is_staged));
+        let number = |number: Option<u32>| {
+            div()
+                .w(theme::LINE_NUMBER_WIDTH)
+                .pr_2()
+                .text_right()
+                .children(number.map(|number| number.to_string()))
+        };
+        let id = if is_split_new { "new" } else { "old" };
+        h_flex()
+            .id(SharedString::from(format!("gutter {id} {ix}")))
+            .test_support()
+            .flex_none()
+            .h_full()
+            .font_family(colors.mono_font_family.clone())
+            .text_size(theme::SMALL_TEXT)
+            .text_color(colors.muted_foreground)
+            .border_l_2()
+            .border_color(if is_working && is_changed && is_staged {
+                colors.primary
+            } else {
+                colors.transparent
+            })
+            .when(is_changed, |gutter| {
+                gutter.bg(theme::changed(kind == LineKind::Added, false))
+            })
+            .when(is_working && is_changed, |gutter| {
+                gutter
+                    .cursor_pointer()
+                    .hover(|gutter| gutter.text_color(colors.foreground))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.mark(ix, true, window, cx);
+                        }),
+                    )
+            })
+            .when(is_unified || !is_split_new, |gutter| {
+                gutter.child(number(line.and_then(|line| line.old)))
+            })
+            .when(is_unified || is_split_new, |gutter| {
+                gutter.child(number(line.and_then(|line| line.new)))
+            })
+    }
+
+    fn render_blame(
+        &self,
+        lines: &[BlameLine],
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = cx.theme();
+        let language = self
+            .target
+            .as_ref()
+            .and_then(|target| Language::of(&target.path));
+        let now = time::now();
+        let first = range.start;
+        range
+            .filter_map(|ix| {
+                let line = lines.get(ix)?;
+                let before = ix.checked_sub(1).and_then(|ix| lines.get(ix));
+                let begins = before.is_none_or(|before| before.id != line.id);
+                let id = line.id;
+                let about = h_flex()
+                    .id(ix)
+                    .flex_none()
+                    .w(theme::BLAME_WIDTH)
+                    .h_full()
+                    .px_3()
+                    .gap_2()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(colors.muted_foreground)
+                    // Also at the top of the screen, or a long block would be without a name.
+                    .when(begins || ix == first, |about| match id {
+                        Some(_) => about
+                            .child(div().w_16().flex_none().child(time::age(line.time, now)))
+                            .child(
+                                div()
+                                    .w_24()
+                                    .flex_none()
+                                    .truncate()
+                                    .child(line.author.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(colors.foreground)
+                                    .child(line.summary.clone()),
+                            ),
+                        None => about.child("Not committed yet"),
+                    })
+                    .when_some(id, |about, id| {
+                        about
+                            .cursor_pointer()
+                            .hover(|about| about.bg(colors.list_hover))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(DiffEvent::Reveal(id));
+                            }))
+                    });
+                let row = h_flex()
+                    .min_w_full()
+                    .h(theme::CODE_ROW_HEIGHT)
+                    .when(begins && ix > 0, |row| {
+                        row.border_t_1().border_color(colors.border)
+                    })
+                    .child(about)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(theme::LINE_NUMBER_WIDTH)
+                            .pr_3()
+                            .text_right()
+                            .font_family(colors.mono_font_family.clone())
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .child((ix + 1).to_string()),
+                    )
+                    .child(
+                        div()
+                            .font_family(colors.mono_font_family.clone())
+                            .text_size(colors.mono_font_size)
+                            .whitespace_nowrap()
+                            .child(colored(&line.text, language, None, false)),
+                    );
+                Some(row.into_any_element())
+            })
+            .collect()
+    }
+
+    fn render_versions(
+        &self,
+        versions: &[FileVersion],
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = cx.theme();
+        let now = time::now();
+        range
+            .filter_map(|ix| {
+                let version = versions.get(ix)?;
+                let id = version.id;
+                let dim = || {
+                    div()
+                        .flex_none()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                };
+                let row = h_flex()
+                    .id(ix)
+                    .w_full()
+                    .h(theme::FILE_ROW_HEIGHT)
+                    .px_3()
+                    .gap_3()
+                    .text_sm()
+                    .border_l_2()
+                    .border_color(colors.transparent)
+                    .map(|row| selected(row, false, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiffEvent::Reveal(id))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(version.summary.clone()),
+                    )
+                    .child(dim().w_32().truncate().child(version.author.clone()))
+                    .child(dim().w_20().child(time::age(version.time, now)))
+                    .child(
+                        dim()
+                            .font_family(colors.mono_font_family.clone())
+                            .child(id.to_hex_with_len(7).to_string()),
+                    );
+                Some(row.into_any_element())
+            })
+            .collect()
+    }
+
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let note = |text: SharedString| {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(failure) = &self.failure {
+            return note(failure.clone());
+        }
+        match &self.content {
+            Content::Empty => note("Select a file to see its changes".into()),
+            Content::Diff(prepared) if prepared.diff.is_binary => {
+                note("This file is not text, so there are no lines to compare".into())
+            }
+            Content::Diff(prepared) if prepared.rows.is_empty() => {
+                note("The content is the same. Only the name or the mode has changed".into())
+            }
+            Content::Diff(prepared) => {
+                let prepared = prepared.clone();
+                let widest = prepared.widest;
+                let is_split = prepared.is_split;
+                uniform_list(
+                    "diff",
+                    prepared.rows.len(),
+                    cx.processor(move |this, range, _, cx| this.render_rows(&prepared, range, cx)),
+                )
+                .when(!is_split, |list| {
+                    list.with_width_from_item(Some(widest))
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                })
+                // Sideways the columns are moved by hand, all rows alike.
+                .when(is_split, |mut list| {
+                    list.style().restrict_scroll_to_axis = Some(true);
+                    list
+                })
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
+            Content::Blame(lines) => {
+                let lines = lines.clone();
+                let widest = (0..lines.len()).max_by_key(|ix| lines[*ix].text.len());
+                uniform_list(
+                    "blame",
+                    lines.len(),
+                    cx.processor(move |this, range, _, cx| this.render_blame(&lines, range, cx)),
+                )
+                .with_width_from_item(widest)
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
+            Content::History(versions) => {
+                let versions = versions.clone();
+                uniform_list(
+                    "versions",
+                    versions.len(),
+                    cx.processor(move |this, range, _, cx| {
+                        this.render_versions(&versions, range, cx)
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
+        }
+    }
+}
+
+enum Read {
+    Diff(FileDiff),
+    Blame(Vec<BlameLine>),
+    History(Vec<FileVersion>),
+}
+
+fn render_code(
+    prepared: &Prepared,
+    cell: Option<&Cell>,
+    // In two columns: a name for the text, and how far it is moved to the side.
+    column: Option<(String, Pixels)>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let line = cell.and_then(|cell| prepared.line(cell));
+    let kind = line.map_or(LineKind::Context, |line| line.kind);
+    let (sign, color) = match kind {
+        LineKind::Context => ("", colors.muted_foreground),
+        LineKind::Added => ("+", colors.success),
+        LineKind::Removed => ("−", colors.danger),
+    };
+    let marked = cell.and_then(|cell| cell.changed.clone());
+    h_flex()
+        .flex_1()
+        .h_full()
+        .when(column.is_none(), |code| code.pr(theme::CODE_END))
+        .when(column.is_some(), |code| code.min_w_0())
+        .font_family(colors.mono_font_family.clone())
+        .text_size(colors.mono_font_size)
+        .whitespace_nowrap()
+        .when(kind != LineKind::Context, |code| {
+            code.bg(theme::changed(kind == LineKind::Added, false))
+        })
+        .when(line.is_none(), |code| code.bg(colors.muted))
+        .child(
+            div()
+                .flex_none()
+                .w(theme::SIGN_WIDTH)
+                .pl_1()
+                .text_color(color)
+                .child(sign),
+        )
+        .children(line.map(|line| {
+            let text = colored(
+                &line.text,
+                prepared.language,
+                marked,
+                kind == LineKind::Added,
+            );
+            match column {
+                None => text.into_any_element(),
+                Some((id, at)) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(id))
+                            .test_support()
+                            .relative()
+                            .left(at)
+                            .child(text),
+                    )
+                    .into_any_element(),
+            }
+        }))
+}
+
+/// A line of code in its colours. `marked` is the part that has changed.
+pub fn colored(
+    text: &str,
+    language: Option<Language>,
+    marked: Option<Range<usize>>,
+    is_added: bool,
+) -> StyledText {
+    let tokens = language.map(|language| language.tokens(text));
+    let tokens = tokens
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(range, token)| {
+            let color = Some(theme::code(token));
+            (
+                range,
+                HighlightStyle {
+                    color,
+                    ..HighlightStyle::default()
+                },
+            )
+        });
+    let marked = marked
+        .filter(|range| !range.is_empty())
+        .into_iter()
+        .map(|range| {
+            let background_color = Some(theme::changed(is_added, true));
+            (
+                range,
+                HighlightStyle {
+                    background_color,
+                    ..HighlightStyle::default()
+                },
+            )
+        });
+    let text = SharedString::from(Arc::<str>::from(text));
+    StyledText::new(text).with_highlights(combine_highlights(tokens, marked))
+}
+
+impl Focusable for DiffView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let target = self.target.clone();
+        if let Some(appeared) = self.appeared {
+            #[expect(clippy::cast_possible_truncation, reason = "a small constant")]
+            let length = LINE_ENTRY + LINE_DELAY * ENTERING as u32;
+            if appeared.elapsed() < length {
+                window.request_animation_frame();
+            } else {
+                self.appeared = None;
+            }
+        }
+        let is_split = match &self.content {
+            Content::Diff(prepared) if prepared.is_split => {
+                self.aside.text.set(prepared.length(window, cx));
+                true
+            }
+            _ => false,
+        };
+        let has_code = matches!(self.content, Content::Diff(_) | Content::Blame(_));
+        // It has a place of its own and never covers a line.
+        let bar = |scrollbar: Scrollbar| {
+            div()
+                .relative()
+                .flex_none()
+                .h(theme::SIDE_BAR_HEIGHT)
+                .child(scrollbar.mode(ScrollbarMode::Always).viewport_from_layout())
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .key_context(LIST)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| this.go_to_change(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
+                this.go_to_change(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.go_to_change(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+                this.go_to_change(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFile, window, cx| {
+                this.toggle_marked(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release(window, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.marked.is_some_and(|marked| marked.is_held) {
+                        this.release(window, cx);
+                    }
+                }),
+            )
+            .children(target.as_ref().map(|target| self.render_header(target, cx)))
+            .child(
+                div()
+                    .id("code")
+                    .test_support()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .when(is_split, |code| {
+                        code.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            let by = event.delta.pixel_delta(window.line_height()).x;
+                            if by != Pixels::ZERO {
+                                let at = this.aside.offset();
+                                this.aside.set_offset(point(at.x + by, at.y));
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(self.render_content(cx))
+                    .vertical_scrollbar(&self.scroll),
+            )
+            .when(has_code, |view| {
+                view.child(if is_split {
+                    bar(Scrollbar::horizontal(&self.aside))
+                } else {
+                    bar(Scrollbar::horizontal(&self.scroll))
+                })
+            })
+    }
+}

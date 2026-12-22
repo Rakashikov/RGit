@@ -1,0 +1,818 @@
+//! The state of one open repository, shared by all views that show it.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use async_channel::{Receiver, Sender};
+use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
+use rgit_core::{
+    Commit, Divergence, Error, Head, Journal, ObjectId, Operation, Outcome, PAGE_ROWS, Page,
+    Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
+};
+
+use crate::actions::Scope;
+
+/// Pages in flight. A slow window makes the reader wait instead of filling the memory.
+const READ_AHEAD: usize = 8;
+/// Reading how many files a commit has changed takes time, so only the newest are asked.
+const SIZED_COMMITS: usize = 5000;
+/// Entries of the command log. Older ones are forgotten.
+/// Work that is done sooner is not shown as running.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+const LOG_ENTRIES: usize = 200;
+
+type Known = Option<(Arc<Refs>, Scope)>;
+
+/// Everything here is a finished answer. Reading and changing happen in the background, and the
+/// previous answer stays visible until the next one is ready.
+pub struct Repository {
+    path: PathBuf,
+    refs: Option<Arc<Refs>>,
+    scope: Scope,
+    /// What the rows were read for.
+    shown: Known,
+    labels: HashMap<ObjectId, Vec<Label>>,
+    divergence: Option<Divergence>,
+    status: Status,
+    side: Side,
+    history: History,
+    /// How many files the newest commits have changed.
+    sizes: Arc<HashMap<ObjectId, u16>>,
+    /// The names the sizes were read for.
+    sized: Option<Arc<Refs>>,
+    journal: Journal,
+    /// Set while Git waits for the user in the middle of an operation RGit has started.
+    unfinished: Option<Unfinished>,
+    running: Option<SharedString>,
+    /// Files go into the commit right now. What is asked for meanwhile waits in `queue`.
+    is_staging: bool,
+    queue: VecDeque<Operation>,
+    /// Files that were just put into the commit or taken out, until Git has confirmed it.
+    pending: HashMap<String, bool>,
+    /// The running work takes long enough to be shown.
+    is_slow: bool,
+    patience: Option<Task<()>>,
+    log: VecDeque<LogEntry>,
+    fetched: Option<i64>,
+    failure: Option<SharedString>,
+    /// Git refuses to work here until the user trusts the folder. Written as Git wants it.
+    distrusted: Option<String>,
+    /// The last trouble that was reported. Reading is repeated, the message is not.
+    reported: Option<SharedString>,
+    /// Dropping it closes the channel, and the reader behind it stops within one page.
+    reading: Option<Task<()>>,
+    working: Option<Task<()>>,
+}
+
+/// What stands beside the history: small lists that are always read together.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Side {
+    remotes: Vec<(String, String)>,
+    progress: Option<Progress>,
+    /// Ahead and behind for every branch with an upstream.
+    divergence: HashMap<String, Divergence>,
+}
+
+/// A command that has changed the repository, as it would be typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    pub command: SharedString,
+    pub time: i64,
+    /// `None` while it runs.
+    pub succeeded: Option<bool>,
+    pub said: SharedString,
+}
+
+/// Things that happen once, as opposed to state that can be read at any time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepositoryEvent {
+    /// Rows have moved: the names in the repository have changed.
+    HistoryReplaced,
+    /// The working tree was looked at. Files can differ even when the list of them does not.
+    StatusRead,
+    /// The change was made. `undoable` is false for what only the server knows, like a push.
+    Performed {
+        operation: Box<Operation>,
+        undoable: bool,
+    },
+    /// Git waits for the user, usually with conflicts.
+    Paused {
+        title: SharedString,
+        said: SharedString,
+    },
+    Failed {
+        title: SharedString,
+        said: SharedString,
+    },
+}
+
+impl EventEmitter<RepositoryEvent> for Repository {}
+
+/// A name shown next to a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub name: SharedString,
+    pub kind: LabelKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelKind {
+    Current,
+    Branch,
+    Remote,
+    Tag,
+    Stash,
+}
+
+/// The rows read so far.
+#[derive(Default)]
+pub struct History {
+    pages: Vec<Arc<Page>>,
+    len: usize,
+    is_complete: bool,
+    /// The old rows are still shown, and the next page starts anew.
+    is_outdated: bool,
+}
+
+impl History {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.is_complete
+    }
+
+    pub fn pages(&self) -> &[Arc<Page>] {
+        &self.pages
+    }
+
+    /// The page with row `ix`, and the place of the row in it.
+    pub fn locate(&self, ix: usize) -> Option<(&Arc<Page>, usize)> {
+        let page = self.pages.get(ix / PAGE_ROWS)?;
+        (ix % PAGE_ROWS < page.commits.len()).then_some((page, ix % PAGE_ROWS))
+    }
+
+    pub fn commit(&self, ix: usize) -> Option<&Commit> {
+        let (page, ix) = self.locate(ix)?;
+        page.commits.get(ix)
+    }
+
+    pub fn row_of(&self, id: ObjectId) -> Option<usize> {
+        self.pages
+            .iter()
+            .flat_map(|page| &page.commits)
+            .position(|commit| commit.id == id)
+    }
+
+    /// Lanes of the widest page so far.
+    pub fn width(&self) -> u16 {
+        self.pages
+            .iter()
+            .map(|page| page.graph.width())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn push(&mut self, page: Page) {
+        if self.is_outdated {
+            *self = Self::default();
+        }
+        self.len += page.commits.len();
+        self.pages.push(Arc::new(page));
+    }
+
+    fn finish(&mut self) {
+        if self.is_outdated {
+            *self = Self::default();
+        }
+        self.is_complete = true;
+    }
+}
+
+enum Update {
+    Refs(Arc<Refs>, Option<Divergence>, Scope),
+    Status(Status),
+    Side(Side),
+    Page(Page),
+    HistoryComplete,
+    Failed(Error),
+}
+
+impl Repository {
+    pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            path,
+            refs: None,
+            scope: Scope::All,
+            shown: None,
+            labels: HashMap::new(),
+            divergence: None,
+            status: Status::default(),
+            side: Side::default(),
+            unfinished: None,
+            fetched: None,
+            history: History::default(),
+            sizes: Arc::default(),
+            sized: None,
+            journal: Journal::default(),
+            running: None,
+            is_staging: false,
+            queue: VecDeque::new(),
+            pending: HashMap::new(),
+            is_slow: false,
+            patience: None,
+            log: VecDeque::new(),
+            failure: None,
+            distrusted: None,
+            reported: None,
+            reading: None,
+            working: None,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `None` until the repository was read for the first time.
+    pub fn refs(&self) -> Option<&Refs> {
+        self.refs.as_deref()
+    }
+
+    pub fn labels(&self, id: ObjectId) -> &[Label] {
+        self.labels.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many files a commit has changed. 0 while it is unknown, and for very old commits.
+    pub fn size_of(&self, id: ObjectId) -> u16 {
+        self.sizes.get(&id).copied().unwrap_or_default()
+    }
+
+    fn read_sizes(&mut self, cx: &mut Context<Self>) {
+        if self.sized == self.refs {
+            return;
+        }
+        self.sized.clone_from(&self.refs);
+        let read = self.read(|repo| repo.sizes(SIZED_COMMITS), cx);
+        cx.spawn(async move |this, cx| {
+            // Without sizes all commits look the same, which is no reason to disturb anybody.
+            if let Ok(sizes) = read.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sizes = Arc::new(sizes);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.refresh(cx);
+        }
+    }
+
+    /// How far the current branch is from its upstream.
+    pub fn divergence(&self) -> Option<Divergence> {
+        self.divergence
+    }
+
+    pub fn divergence_of(&self, branch: &str) -> Option<Divergence> {
+        self.side.divergence.get(branch).copied()
+    }
+
+    pub fn stashes(&self) -> &[Stash] {
+        self.refs().map_or(&[], |refs| &refs.stashes)
+    }
+
+    /// Names and addresses of the servers.
+    pub fn remotes(&self) -> &[(String, String)] {
+        &self.side.remotes
+    }
+
+    /// What Git has begun and not finished.
+    pub fn progress(&self) -> Option<Progress> {
+        self.side.progress
+    }
+
+    pub fn unfinished_title(&self) -> Option<&str> {
+        self.unfinished
+            .as_ref()
+            .map(|unfinished| &*unfinished.title)
+    }
+
+    /// When it was last fetched from here, in seconds since the Unix epoch.
+    pub fn fetched(&self) -> Option<i64> {
+        self.fetched
+    }
+
+    /// The name of the folder.
+    pub fn name(&self) -> SharedString {
+        folder_name(&self.path)
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// The title of the operation that runs now.
+    /// What is running, once it is worth showing. Most work is done before anybody could read it,
+    /// and buttons that go grey and come back at once look like a flicker.
+    pub fn busy(&self) -> Option<&SharedString> {
+        self.running.as_ref().filter(|_| self.is_slow)
+    }
+
+    pub fn running(&self) -> Option<&SharedString> {
+        self.running.as_ref()
+    }
+
+    /// Every command that has changed the repository, newest first.
+    pub fn log(&self) -> impl ExactSizeIterator<Item = &LogEntry> {
+        self.log.iter()
+    }
+
+    /// Reads something that is not kept here. Drop the task when nobody waits for it any more.
+    pub fn read<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Repo) -> rgit_core::Result<T> + Send + 'static,
+        cx: &App,
+    ) -> Task<rgit_core::Result<T>> {
+        let path = self.path.clone();
+        cx.background_spawn(async move { job(&Repo::discover(path)?) })
+    }
+
+    /// Why the repository could not be opened.
+    pub fn failure(&self) -> Option<&SharedString> {
+        self.failure.as_ref()
+    }
+
+    /// The folder that has to be trusted first, see [`Repository::trust`].
+    pub fn distrusted(&self) -> Option<&str> {
+        self.distrusted.as_deref()
+    }
+
+    /// What `trust` will run, for people who want to know.
+    pub fn trust_command(&self) -> Option<String> {
+        self.distrusted()
+            .map(|path| Repo::trust_command(path).to_string())
+    }
+
+    /// Tells Git that this folder is safe. Only after the user has said so.
+    pub fn trust(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.distrusted.clone() else {
+            return;
+        };
+        let trusting = cx.background_spawn(async move { Repo::trust(&path) });
+        cx.spawn(async move |this, cx| {
+            let result = trusting.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.refresh(cx),
+                Err(error) => cx.emit(RepositoryEvent::Failed {
+                    title: "Could not trust the folder".into(),
+                    said: error.to_string().into(),
+                }),
+            });
+        })
+        .detach();
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Reads what is on disk now. An unfinished reading is dropped.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        // The same names mean the same graph, but only when all of it was read.
+        let known = self.shown.clone().filter(|_| self.history.is_complete);
+        let scope = self.scope.clone();
+        let (sender, receiver) = async_channel::bounded(READ_AHEAD);
+        for part in [read_status, read_side, read_history] {
+            let (path, known, sender) = (self.path.clone(), known.clone(), sender.clone());
+            let scope = scope.clone();
+            cx.background_spawn(async move {
+                if let Err(error) = part(&path, &scope, known, &sender) {
+                    // The receiver is gone when nobody waits for the answer.
+                    let _ = sender.send_blocking(Update::Failed(error));
+                }
+            })
+            .detach();
+        }
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            while let Some(updates) = next_batch(&receiver).await {
+                if this.update(cx, |this, cx| this.apply(updates, cx)).is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.reading = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply(&mut self, updates: Vec<Update>, cx: &mut Context<Self>) {
+        for update in updates {
+            match update {
+                Update::Refs(refs, divergence, scope) => {
+                    self.failure = None;
+                    self.divergence = divergence;
+                    if self.refs.as_ref() != Some(&refs) {
+                        self.labels = labels(&refs);
+                        self.refs = Some(refs.clone());
+                    }
+                    let shown = Some((refs, scope));
+                    if !self.history.is_complete || self.shown != shown {
+                        self.history.is_outdated = true;
+                    }
+                    self.shown = shown;
+                }
+                Update::Status(status) => {
+                    self.status = status;
+                    if self.running.is_none() {
+                        self.pending.clear();
+                    }
+                    self.distrusted = None;
+                    self.reported = None;
+                    cx.emit(RepositoryEvent::StatusRead);
+                }
+                Update::Side(side) => {
+                    if side.progress.is_none() {
+                        self.unfinished = None;
+                    }
+                    self.side = side;
+                }
+                Update::Page(page) => {
+                    let is_first = self.history.is_outdated || self.history.is_empty();
+                    self.history.push(page);
+                    if is_first {
+                        cx.emit(RepositoryEvent::HistoryReplaced);
+                    }
+                }
+                Update::HistoryComplete => {
+                    self.history.finish();
+                    self.read_sizes(cx);
+                }
+                Update::Failed(Error::NotTrusted { path }) => self.distrusted = Some(path),
+                Update::Failed(error) if self.refs.is_none() => {
+                    self.failure = Some(error.to_string().into());
+                }
+                Update::Failed(error) => {
+                    let said = SharedString::from(error.to_string());
+                    if self.reported.as_ref() != Some(&said) {
+                        self.reported = Some(said.clone());
+                        cx.emit(RepositoryEvent::Failed {
+                            title: "Could not read the repository".into(),
+                            said,
+                        });
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// What `operation` would destroy. Ask before [`Repository::perform`].
+    pub fn risks(&self, operation: Operation, cx: &App) -> Task<rgit_core::Result<Vec<Risk>>> {
+        self.read(move |repo| repo.risks(&operation), cx)
+    }
+
+    /// Whether the file is on its way into the commit, or out of it.
+    pub fn pending(&self, path: &str) -> Option<bool> {
+        self.pending.get(path).copied()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Runs `operation` in the background. It waits for files that are being staged, so quick
+    /// clicks are not lost, and is ignored while anything else runs.
+    pub fn perform(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        if self.running.is_some() && !self.is_staging {
+            return;
+        }
+        let whole_files = match &operation {
+            Operation::Stage { paths } => Some((paths, true)),
+            Operation::Unstage { paths } => Some((paths, false)),
+            _ => None,
+        };
+        if let Some((paths, is_staged)) = whole_files {
+            let paths = paths.iter().cloned();
+            self.pending.extend(paths.map(|path| (path, is_staged)));
+        }
+        if self.running.is_some() {
+            self.queue.push_back(operation);
+            return cx.notify();
+        }
+        let is_staging = whole_files.is_some() || matches!(operation, Operation::StageLines(_));
+        let command = operation.describe().into();
+        let unfinished = self.unfinished.clone();
+        let running = operation.clone();
+        self.work(
+            operation.title().into(),
+            command,
+            move |repo| repo.resume(&running, unfinished),
+            |this, title, outcome, cx| match outcome {
+                Outcome::Done(step) => {
+                    if operation == Operation::Fetch {
+                        this.fetched = Some(crate::time::now());
+                    }
+                    let undoable = step.is_some();
+                    if let Some(step) = step {
+                        this.journal.record(*step);
+                        this.unfinished = None;
+                    }
+                    cx.emit(RepositoryEvent::Performed {
+                        operation: Box::new(operation),
+                        undoable,
+                    });
+                }
+                Outcome::Paused { said, unfinished } => {
+                    this.unfinished = Some(unfinished);
+                    cx.emit(RepositoryEvent::Paused {
+                        title,
+                        said: said.into(),
+                    });
+                }
+            },
+            cx,
+        );
+        self.is_staging = is_staging;
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(step) = self.journal.next_undo().cloned() {
+            self.revert("Undo", step, |journal| journal.undone(), cx);
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(step) = self.journal.next_redo().cloned() {
+            self.revert("Redo", step, |journal| journal.redone(), cx);
+        }
+    }
+
+    fn revert(
+        &mut self,
+        verb: &str,
+        step: Step,
+        then: impl FnOnce(&mut Journal) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.work(
+            format!("{verb}: {}", step.title()).into(),
+            format!("# {verb}: {}", step.title()).into(),
+            move |repo| repo.revert(&step),
+            |this, _, (), _| then(&mut this.journal),
+            cx,
+        );
+    }
+
+    /// The one place where the repository is changed, so two changes never overlap.
+    fn work<T: Send + 'static>(
+        &mut self,
+        title: SharedString,
+        command: SharedString,
+        change: impl FnOnce(Repo) -> rgit_core::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut Self, SharedString, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running.is_some() {
+            return;
+        }
+        self.running = Some(title.clone());
+        self.is_slow = false;
+        self.patience = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_slow = this.running.is_some();
+                cx.notify();
+            });
+        }));
+        self.log.push_front(LogEntry {
+            command,
+            time: crate::time::now(),
+            succeeded: None,
+            said: SharedString::default(),
+        });
+        self.log.truncate(LOG_ENTRIES);
+        let path = self.path.clone();
+        let change = cx.background_spawn(async move { change(Repo::discover(path)?) });
+        self.working = Some(cx.spawn(async move |this, cx| {
+            let result = change.await;
+            let _ = this.update(cx, |this, cx| {
+                this.running = None;
+                this.is_slow = false;
+                this.patience = None;
+                this.is_staging = false;
+                let is_done = result.is_ok();
+                if let Some(entry) = this.log.front_mut() {
+                    entry.succeeded = Some(result.is_ok());
+                    if let Err(error) = &result {
+                        entry.said = error.to_string().into();
+                    }
+                }
+                match result {
+                    Ok(result) => then(this, title, result, cx),
+                    Err(error) => cx.emit(RepositoryEvent::Failed {
+                        title: format!("{title} failed").into(),
+                        said: error.to_string().into(),
+                    }),
+                }
+                if !is_done {
+                    this.queue.clear();
+                    this.pending.clear();
+                }
+                match this.queue.pop_front() {
+                    Some(next) => this.perform(next, cx),
+                    // Also after a failure: Git may have done a part of the work.
+                    None => this.refresh(cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+}
+
+/// Everything that has arrived, so a burst of pages costs one frame and not one frame each.
+async fn next_batch(receiver: &Receiver<Update>) -> Option<Vec<Update>> {
+    let mut updates = vec![receiver.recv().await.ok()?];
+    while let Ok(update) = receiver.try_recv() {
+        updates.push(update);
+    }
+    Some(updates)
+}
+
+fn read_status(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_core::Result<()> {
+    let Ok(repo) = Repo::discover(path) else {
+        return Ok(()); // `read_history` reports it.
+    };
+    let _ = sender.send_blocking(Update::Status(repo.status()?));
+    Ok(())
+}
+
+fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_core::Result<()> {
+    let Ok(repo) = Repo::discover(path) else {
+        return Ok(());
+    };
+    let mut divergence = HashMap::new();
+    for branch in repo.refs()?.branches {
+        if let Some(distance) = repo.divergence(&branch)? {
+            divergence.insert(branch.name, distance);
+        }
+    }
+    let _ = sender.send_blocking(Update::Side(Side {
+        remotes: repo.remotes()?,
+        progress: repo.progress(),
+        divergence,
+    }));
+    Ok(())
+}
+
+/// The last part of the path, which people know a repository by.
+/// What the start page says about a repository that is not open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub branch: String,
+    pub changes: usize,
+    pub divergence: Divergence,
+}
+
+/// Blocks: for the background only. So do the two functions below.
+pub fn summary(path: &Path) -> rgit_core::Result<Summary> {
+    let repo = Repo::discover(path)?;
+    let refs = repo.refs()?;
+    let divergence = match refs.current() {
+        Some(branch) => repo.divergence(branch)?,
+        None => None,
+    };
+    Ok(Summary {
+        branch: refs.head.branch().unwrap_or("Detached HEAD").to_owned(),
+        changes: repo.status()?.files.len(),
+        divergence: divergence.unwrap_or_default(),
+    })
+}
+
+pub fn create(path: &Path) -> rgit_core::Result<()> {
+    Repo::init(path).map(drop)
+}
+
+pub fn clone_into(url: &str, path: &Path) -> rgit_core::Result<()> {
+    Repo::clone_from(url, path).map(drop)
+}
+
+pub fn folder_name(path: &Path) -> SharedString {
+    std::path::absolute(path)
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| path.display().to_string())
+        .into()
+}
+
+fn read_history(
+    path: &Path,
+    scope: &Scope,
+    known: Known,
+    sender: &Sender<Update>,
+) -> rgit_core::Result<()> {
+    let repo = Repo::discover(path)?;
+    let refs = Arc::new(repo.refs()?);
+    let divergence = match refs.current() {
+        Some(branch) => repo.divergence(branch)?,
+        None => None,
+    };
+    let is_known = known == Some((refs.clone(), scope.clone()));
+    if sender
+        .send_blocking(Update::Refs(refs.clone(), divergence, scope.clone()))
+        .is_err()
+        || is_known
+    {
+        return Ok(());
+    }
+    repo.read_history(&refs, tips(&refs, scope), |page| {
+        match sender.send_blocking(Update::Page(page)) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        }
+    })?;
+    let _ = sender.send_blocking(Update::HistoryComplete);
+    Ok(())
+}
+
+/// Where the graph starts. A branch that is gone shows everything instead of nothing.
+fn tips(refs: &Refs, scope: &Scope) -> Vec<ObjectId> {
+    let branch = match scope {
+        Scope::All => None,
+        Scope::Current => refs.current(),
+        Scope::Branch(name) => {
+            if let Some(remote) = refs.remotes.iter().find(|branch| branch.name == *name) {
+                return vec![remote.id];
+            }
+            refs.branch(name)
+        }
+    };
+    match branch {
+        Some(branch) => {
+            let upstream = branch.upstream.as_ref().and_then(|upstream| upstream.id);
+            std::iter::once(branch.id).chain(upstream).collect()
+        }
+        None => refs.tips(),
+    }
+}
+
+fn labels(refs: &Refs) -> HashMap<ObjectId, Vec<Label>> {
+    let mut labels: HashMap<_, Vec<_>> = HashMap::new();
+    let mut add = |id, name: &str, kind| {
+        labels.entry(id).or_default().push(Label {
+            name: SharedString::from(name.to_owned()),
+            kind,
+        });
+    };
+    if let Head::Detached { id } = refs.head {
+        add(id, "HEAD", LabelKind::Current);
+    }
+    // The current branch first: it is the one that must stay visible in a narrow window.
+    if let Some(branch) = refs.current() {
+        add(branch.id, &branch.name, LabelKind::Current);
+    }
+    for branch in &refs.branches {
+        if refs.head.branch() != Some(&branch.name) {
+            add(branch.id, &branch.name, LabelKind::Branch);
+        }
+    }
+    for branch in &refs.remotes {
+        add(branch.id, &branch.name, LabelKind::Remote);
+    }
+    for tag in &refs.tags {
+        add(tag.id, &tag.name, LabelKind::Tag);
+    }
+    for stash in &refs.stashes {
+        add(stash.id, "stash", LabelKind::Stash);
+    }
+    labels
+}

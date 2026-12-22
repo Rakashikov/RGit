@@ -1,0 +1,41 @@
+//! The engine of RGit: everything that can be done to a repository, without a window.
+//!
+//! - [`Repo`] reads: [`Refs`], [`Status`] and history, in pages that are already laid out.
+//! - [`Operation`] describes a change as plain data. [`Repo::risks`] says what it would destroy,
+//!   [`Repo::perform`] runs it, and the returned [`Step`] takes it back.
+//! - [`Journal`] is the undo and redo history made of those steps.
+//!
+//! Every function that takes a [`Repo`] may block: call it from a background task.
+//! The reasoning is in `docs/architecture.md`.
+
+mod command;
+mod conflict;
+mod credential;
+mod details;
+mod diff;
+mod error;
+mod history;
+mod index;
+mod journal;
+mod operation;
+mod refs;
+mod repo;
+mod risk;
+mod stash;
+mod status;
+
+pub use command::GitCommand;
+pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};
+pub use credential::credential;
+pub use details::{BlameLine, Details, FileVersion};
+pub use diff::{Comparison, FileChange, FileDiff, Hunk, Line, LineKind};
+pub use error::{Error, Result};
+pub use gix::ObjectId;
+pub use history::{Commit, PAGE_ROWS, Page};
+pub use journal::{Journal, Step, Unfinished};
+pub use operation::{Operation, Planned, PlannedAction, Progress, ResetMode, StageLines};
+pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream};
+pub use repo::{Divergence, Outcome, Repo};
+pub use risk::Risk;
+pub use stash::Stash;
+pub use status::{Change, Counts, FileStatus, Status};

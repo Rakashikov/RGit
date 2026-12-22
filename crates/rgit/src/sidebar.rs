@@ -1,0 +1,880 @@
+//! Branches, stashes and tags, in sections and folders that can be collapsed.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    UniformListScrollHandle, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
+        input::{Input, InputEvent, InputState},
+        menu::ContextMenuExt,
+        scroll::ScrollableElement as _,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    uniform_list,
+};
+use rgit_core::{Divergence, ObjectId, Operation};
+use rgit_hosting::{Checks, Service};
+
+use crate::{
+    actions::{
+        Ask, Compare, Copy, NewBranchHere, OnRequest, OpenPage, Page, Perform, Question,
+        RequestStep, Scope, ShowOnly,
+    },
+    controls,
+    files::header,
+    hosting::Requests,
+    motion,
+    repository::Repository,
+    session, theme,
+};
+
+const TURN: Duration = Duration::from_millis(140);
+
+pub struct Sidebar {
+    repository: Entity<Repository>,
+    requests: Entity<Requests>,
+    collapsed: HashSet<SharedString>,
+    /// The heading that was clicked last: its arrow still turns.
+    turning: Option<(SharedString, Instant)>,
+    filter: Entity<InputState>,
+    items: Vec<Item>,
+    scroll: UniformListScrollHandle,
+    _subscriptions: [Subscription; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarEvent {
+    /// Show this commit in the history.
+    Reveal(ObjectId),
+    /// Show what is in this stash. It has no row when only one branch is shown.
+    ShowStash(ObjectId),
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Section {
+    Branches,
+    Requests,
+    Remotes,
+    Stashes,
+    Tags,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::Branches,
+        Self::Requests,
+        Self::Remotes,
+        Self::Stashes,
+        Self::Tags,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Branches => "Branches",
+            Self::Requests => "Pull requests",
+            Self::Remotes => "Remote only",
+            Self::Stashes => "Stashes",
+            Self::Tags => "Tags",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Branches => IconName::GitBranch,
+            Self::Requests => IconName::GitPullRequest,
+            Self::Remotes => IconName::Cloud,
+            Self::Stashes => IconName::Archive,
+            Self::Tags => IconName::Tag,
+        }
+    }
+}
+
+/// One line of the list. Everything shares it, so it stays a single virtual list.
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    /// A section, or a folder in it.
+    Group {
+        /// `Branches`, or `Branches/feature`.
+        key: SharedString,
+        title: SharedString,
+        count: usize,
+        is_folder: bool,
+        is_collapsed: bool,
+        /// The current branch is in there, and cannot be seen.
+        hides_current: bool,
+    },
+    Name(Name),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Name {
+    section: Section,
+    name: SharedString,
+    /// Without the folder.
+    label: SharedString,
+    id: ObjectId,
+    is_current: bool,
+    is_nested: bool,
+    /// Its place in the list of stashes.
+    stash: Option<usize>,
+    /// Its number, and how its checks went.
+    request: Option<(u64, Checks)>,
+    upstream: Upstream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Upstream {
+    /// Nothing to say about it.
+    Same,
+    None,
+    Apart(Divergence),
+}
+
+/// A branch on its way to another one.
+#[derive(Clone)]
+struct Dragged {
+    name: SharedString,
+    is_current: bool,
+}
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(theme::CHIP_RADIUS)
+            .border_1()
+            .border_color(colors.input)
+            .bg(colors.popover)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
+
+impl Sidebar {
+    pub fn new(
+        repository: Entity<Repository>,
+        requests: Entity<Requests>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a branch"));
+        let subscriptions = [
+            cx.observe(&repository, |this, _, cx| this.rebuild(cx)),
+            cx.observe(&requests, |this, _, cx| this.rebuild(cx)),
+            cx.subscribe(&filter, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rebuild(cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            repository,
+            requests,
+            collapsed: HashSet::new(),
+            turning: None,
+            filter,
+            items: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        this.rebuild(cx);
+        this
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let filter = self.filter.read(cx).value().trim().to_lowercase();
+        let repository = self.repository.read(cx);
+        let mut items = Vec::new();
+        for section in Section::ALL {
+            let mut names = match section {
+                Section::Requests => self.request_names(cx),
+                section => names(section, repository),
+            };
+            names.retain(|name| name.name.to_lowercase().contains(&filter));
+            if names.is_empty() {
+                continue;
+            }
+            // What was searched for must be visible, whatever is collapsed.
+            let is_collapsed = |key: &str| filter.is_empty() && self.collapsed.contains(key);
+            let key = SharedString::from(section.title());
+            let is_closed = is_collapsed(&key);
+            items.push(Item::Group {
+                title: match self.requests.read(cx).project() {
+                    Some(project)
+                        if section == Section::Requests && project.service == Service::GitLab =>
+                    {
+                        "Merge requests".into()
+                    }
+                    _ => key.clone(),
+                },
+                count: names.len(),
+                is_folder: false,
+                is_collapsed: is_closed,
+                hides_current: is_closed && names.iter().any(|name| name.is_current),
+                key,
+            });
+            if is_closed {
+                continue;
+            }
+            if matches!(section, Section::Stashes | Section::Requests) {
+                items.extend(names.into_iter().map(Item::Name));
+                continue;
+            }
+            let mut folders: BTreeMap<SharedString, Vec<Name>> = BTreeMap::new();
+            let mut loose = Vec::new();
+            for mut name in names {
+                match name.name.split_once('/') {
+                    Some((folder, label)) if !label.is_empty() => {
+                        name.label = SharedString::from(label.to_owned());
+                        name.is_nested = true;
+                        folders
+                            .entry(SharedString::from(folder.to_owned()))
+                            .or_default()
+                            .push(name);
+                    }
+                    _ => loose.push(name),
+                }
+            }
+            items.extend(loose.into_iter().map(Item::Name));
+            for (folder, names) in folders {
+                let key = SharedString::from(format!("{}/{folder}", section.title()));
+                let is_closed = is_collapsed(&key);
+                items.push(Item::Group {
+                    title: folder,
+                    count: names.len(),
+                    is_folder: true,
+                    is_collapsed: is_closed,
+                    hides_current: is_closed && names.iter().any(|name| name.is_current),
+                    key,
+                });
+                if !is_closed {
+                    items.extend(names.into_iter().map(Item::Name));
+                }
+            }
+        }
+        if self.items != items {
+            self.items = items;
+            cx.notify();
+        }
+    }
+
+    fn request_names(&self, cx: &App) -> Vec<Name> {
+        let requests = self.requests.read(cx);
+        let current = self.repository.read(cx).refs();
+        let current = current.and_then(|refs| refs.head.branch());
+        requests
+            .list()
+            .iter()
+            .filter_map(|request| {
+                let title = SharedString::from(request.title.clone());
+                Some(Name {
+                    section: Section::Requests,
+                    name: title.clone(),
+                    label: title,
+                    id: request.head.parse().ok()?,
+                    is_current: current == Some(&request.from),
+                    is_nested: false,
+                    stash: None,
+                    request: Some((request.number, requests.checks(request))),
+                    upstream: Upstream::Same,
+                })
+            })
+            .collect()
+    }
+
+    fn toggle(&mut self, key: &SharedString, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.clone());
+        }
+        if session::settings(cx).motion {
+            self.turning = Some((key.clone(), Instant::now()));
+        }
+        self.rebuild(cx);
+    }
+
+    fn collapse_all(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        if collapse {
+            self.collapsed
+                .extend(Section::ALL.map(|section| SharedString::from(section.title())));
+        }
+        self.rebuild(cx);
+    }
+
+    fn render_items(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let repository = self.repository.read(cx);
+        let refs = repository.refs();
+        let current = refs
+            .and_then(|refs| refs.head.branch())
+            .map(SharedString::new);
+        let head = refs.and_then(|refs| refs.head.id());
+        let remote = repository.remotes().first().map(|(name, _)| name.clone());
+        let is_paused = repository.progress().is_some();
+        let service = self
+            .requests
+            .read(cx)
+            .project()
+            .map(|project| project.service);
+        self.items
+            .get(range)
+            .unwrap_or_default()
+            .iter()
+            .map(|item| match item {
+                Item::Group { .. } => self.render_group(item, cx),
+                Item::Name(name) => {
+                    let row = self.render_name(name, cx);
+                    let context = MenuContext {
+                        name: name.clone(),
+                        current: current.clone(),
+                        head,
+                        remote: remote.clone(),
+                        is_paused,
+                        service,
+                    };
+                    row.context_menu(move |menu, _, _| match context.name.section {
+                        Section::Branches => context.branch(menu),
+                        Section::Requests => context.request(menu),
+                        Section::Remotes => context.remote(menu),
+                        Section::Stashes => stash_menu(
+                            menu,
+                            context.name.id,
+                            context.name.stash.unwrap_or_default(),
+                        ),
+                        Section::Tags => context.tag(menu),
+                    })
+                    .into_any_element()
+                }
+            })
+            .collect()
+    }
+
+    fn render_group(&self, item: &Item, cx: &Context<Self>) -> AnyElement {
+        let Item::Group {
+            key,
+            title,
+            count,
+            is_folder,
+            is_collapsed,
+            hides_current,
+        } = item
+        else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme();
+        let turned = match &self.turning {
+            Some((turning, since)) if turning == key => motion::part(since.elapsed(), TURN),
+            _ => 1.,
+        };
+        // A quarter to the left of "down" is "right".
+        let turn = if *is_collapsed { turned } else { 1. - turned };
+        let toggled = key.clone();
+        let view = cx.entity();
+        h_flex()
+            .id(key.clone())
+            .test_support()
+            .w_full()
+            .h(theme::SIDEBAR_ROW_HEIGHT)
+            .px_2()
+            .gap_1p5()
+            .text_color(if *hides_current {
+                colors.link
+            } else {
+                colors.muted_foreground
+            })
+            .map(|row| {
+                if *is_folder {
+                    row.pl_3().text_sm()
+                } else {
+                    row.text_size(theme::SMALL_TEXT).font_semibold()
+                }
+            })
+            .hover(|row| row.bg(colors.list_hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggled, cx)))
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .rotate(gpui_kit::percentage(1. - turn / 4.)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .when(*is_collapsed, |row| {
+                row.child(div().text_size(theme::SMALL_TEXT).child(count.to_string()))
+            })
+            .context_menu(move |menu, _, _| {
+                let item = |label: &'static str, collapse| {
+                    let view = view.clone();
+                    gpui_kit::component::menu::PopupMenuItem::new(label).on_click(
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| this.collapse_all(collapse, cx));
+                        },
+                    )
+                };
+                menu.item(item("Collapse All Sections", true))
+                    .item(item("Expand All Sections", false))
+            })
+            .into_any_element()
+    }
+
+    fn render_name(
+        &self,
+        name: &Name,
+        cx: &Context<Self>,
+    ) -> impl ContextMenuExt + IntoElement + use<> {
+        let colors = cx.theme();
+        let section = name.section;
+        let (is_current, id, request) = (name.is_current, name.id, name.request);
+        let clicked = name.name.clone();
+        let onto = name.name.clone();
+        let dragged = Dragged {
+            name: name.name.clone(),
+            is_current,
+        };
+        let note = |text: String| {
+            div()
+                .flex_none()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.link)
+                .child(text)
+        };
+        h_flex()
+            .id(SharedString::from(format!(
+                "{}:{}{}",
+                section.title(),
+                name.name,
+                match (name.stash, name.request) {
+                    (Some(ix), _) => ix.to_string(),
+                    (_, Some((number, _))) => number.to_string(),
+                    _ => String::new(),
+                }
+            )))
+            .test_support()
+            .w_full()
+            .h(theme::SIDEBAR_ROW_HEIGHT)
+            .pl_3()
+            .when(name.is_nested, gpui_kit::Styled::pl_6)
+            .pr_3()
+            .gap_2()
+            .text_sm()
+            .hover(|row| row.bg(colors.list_hover))
+            .when(is_current, |row| row.font_semibold())
+            .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    let operation = match section {
+                        Section::Branches if !is_current => Operation::Switch {
+                            branch: clicked.to_string(),
+                        },
+                        Section::Remotes => Operation::Track {
+                            remote_branch: clicked.to_string(),
+                        },
+                        _ => return,
+                    };
+                    window.dispatch_action(Box::new(Perform(operation)), cx);
+                } else if let Some((number, _)) = request {
+                    let show = OnRequest(number, RequestStep::Show);
+                    window.dispatch_action(Box::new(show), cx);
+                } else if section == Section::Stashes {
+                    cx.emit(SidebarEvent::ShowStash(id));
+                } else {
+                    cx.emit(SidebarEvent::Reveal(id));
+                }
+            }))
+            .when(section == Section::Branches, |row| {
+                row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    // One of the two has to be the current branch: Git changes only that one.
+                    .can_drop(move |dragged, _, _| {
+                        dragged
+                            .downcast_ref::<Dragged>()
+                            .is_some_and(|dragged| dragged.is_current != is_current)
+                    })
+                    .drag_over::<Dragged>({
+                        let color = colors.list_active;
+                        move |row, _, _, _| row.bg(color)
+                    })
+                    .on_drop(move |dragged: &Dragged, window, cx| {
+                        let operation = if dragged.is_current {
+                            Operation::Rebase {
+                                onto: onto.to_string(),
+                            }
+                        } else {
+                            Operation::Merge {
+                                branch: dragged.name.to_string(),
+                            }
+                        };
+                        window.dispatch_action(Box::new(Ask(Question::Confirm(operation))), cx);
+                    })
+            })
+            .child(Icon::new(section.icon()).small().text_color(match request {
+                Some((_, Checks::Passed)) => colors.success,
+                Some((_, Checks::Failed)) => colors.danger,
+                Some((_, Checks::Running)) => colors.link,
+                _ if is_current => colors.link,
+                _ => colors.muted_foreground,
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(name.label.clone()),
+            )
+            .when_some(request, |row, (number, _)| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(format!("#{number}")),
+                )
+            })
+            .map(|row| match name.upstream {
+                Upstream::Same => row,
+                Upstream::None => row.child(note("not on remote".into())),
+                Upstream::Apart(Divergence { ahead, behind }) => row
+                    .when(ahead > 0, |row| row.child(note(format!("↑{ahead}"))))
+                    .when(behind > 0, |row| row.child(note(format!("↓{behind}")))),
+            })
+    }
+}
+
+fn names(section: Section, repository: &Repository) -> Vec<Name> {
+    let Some(refs) = repository.refs() else {
+        return Vec::new();
+    };
+    let new = |name: &str, id| Name {
+        section,
+        name: SharedString::from(name.to_owned()),
+        label: SharedString::from(name.to_owned()),
+        id,
+        is_current: false,
+        is_nested: false,
+        stash: None,
+        request: None,
+        upstream: Upstream::Same,
+    };
+    match section {
+        Section::Branches => {
+            let has_remotes = !repository.remotes().is_empty();
+            let branches = refs.branches.iter().map(|branch| Name {
+                is_current: refs.head.branch() == Some(&branch.name),
+                upstream: match repository.divergence_of(&branch.name) {
+                    Some(divergence) if divergence != Divergence::default() => {
+                        Upstream::Apart(divergence)
+                    }
+                    Some(_) => Upstream::Same,
+                    None if has_remotes => Upstream::None,
+                    None => Upstream::Same,
+                },
+                ..new(&branch.name, branch.id)
+            });
+            branches.collect()
+        }
+        // They come from the service and not from the repository.
+        Section::Requests => Vec::new(),
+        Section::Remotes => {
+            let is_followed = |name: &str| {
+                let mut upstreams = refs.branches.iter().filter_map(|b| b.upstream.as_ref());
+                upstreams.any(|upstream| upstream.name == name)
+            };
+            refs.remotes
+                .iter()
+                .filter(|branch| !is_followed(&branch.name))
+                .map(|branch| new(&branch.name, branch.id))
+                .collect()
+        }
+        Section::Stashes => repository
+            .stashes()
+            .iter()
+            .map(|stash| Name {
+                label: stash.title().to_owned().into(),
+                stash: Some(stash.index),
+                ..new(&stash.message, stash.id)
+            })
+            .collect(),
+        // Newest versions first: they are what people look for.
+        Section::Tags => refs
+            .tags
+            .iter()
+            .rev()
+            .map(|tag| new(&tag.name, tag.id))
+            .collect(),
+    }
+}
+
+/// What a context menu has to know. Menus are built when they open.
+struct MenuContext {
+    name: Name,
+    current: Option<SharedString>,
+    head: Option<ObjectId>,
+    remote: Option<String>,
+    is_paused: bool,
+    service: Option<Service>,
+}
+
+type Menu = gpui_kit::component::menu::PopupMenu;
+
+/// What can be done with a stash, here and in the history.
+pub fn stash_menu(menu: Menu, id: ObjectId, index: usize) -> Menu {
+    let apply = |drop| Box::new(Perform(Operation::ApplyStash { index, id, drop }));
+    menu.menu("Pop: Apply and Delete", apply(true))
+        .menu("Apply", apply(false))
+        .menu(
+            "New Branch from Here…",
+            Box::new(Ask(Question::NewBranch { at: id })),
+        )
+        .separator()
+        .menu(
+            "Delete…",
+            Box::new(Perform(Operation::DropStash { index, id })),
+        )
+}
+
+impl MenuContext {
+    fn merge_and_rebase(&self, menu: Menu) -> Menu {
+        let name = self.name.name.to_string();
+        let Some(current) = self.current.clone().filter(|_| !self.name.is_current) else {
+            return menu;
+        };
+        menu.menu_with_enable(
+            format!("Merge into {current}"),
+            Box::new(Perform(Operation::Merge {
+                branch: name.clone(),
+            })),
+            !self.is_paused,
+        )
+        .menu_with_enable(
+            format!("Rebase {current} onto {name}"),
+            Box::new(Perform(Operation::Rebase { onto: name })),
+            !self.is_paused,
+        )
+    }
+
+    fn compare(&self, menu: Menu) -> Menu {
+        match self.head.filter(|_| !self.name.is_current) {
+            Some(head) => {
+                let current = self.current.clone().unwrap_or_else(|| "HEAD".into());
+                menu.menu(
+                    format!("Compare with {current}"),
+                    Box::new(Compare {
+                        from: (head, current),
+                        to: (self.name.id, self.name.name.clone()),
+                    }),
+                )
+            }
+            None => menu,
+        }
+    }
+
+    fn new_here(&self, menu: Menu) -> Menu {
+        let at = self.name.id;
+        menu.menu(
+            "New Branch from Here…",
+            Box::new(Ask(Question::NewBranch { at })),
+        )
+        .menu("New Tag Here…", Box::new(Ask(Question::NewTag { at })))
+    }
+
+    fn branch(&self, menu: Menu) -> Menu {
+        let name = self.name.name.to_string();
+        let menu = menu.menu_with_enable(
+            format!("Switch to {name}"),
+            Box::new(Perform(Operation::Switch {
+                branch: name.clone(),
+            })),
+            !self.name.is_current,
+        );
+        let menu = self.merge_and_rebase(menu).separator();
+        let menu = match &self.remote {
+            Some(remote) => menu.menu(
+                format!("Push to {remote}…"),
+                Box::new(Ask(Question::Push {
+                    branch: Some(name.clone()),
+                })),
+            ),
+            None => menu,
+        };
+        let menu = self.new_here(menu).separator();
+        let menu = self.online(menu, &name);
+        self.compare(menu)
+            .menu(
+                "Show Only This Branch",
+                Box::new(ShowOnly(Scope::Branch(name.clone()))),
+            )
+            .menu("Show All Branches", Box::new(ShowOnly(Scope::All)))
+            .separator()
+            .menu("Copy Name", Box::new(Copy::new(name.clone())))
+            .menu(
+                "Rename…",
+                Box::new(Ask(Question::RenameBranch { name: name.clone() })),
+            )
+            .menu_with_enable(
+                "Delete…",
+                Box::new(Perform(Operation::DeleteBranch { name })),
+                !self.name.is_current,
+            )
+    }
+
+    fn remote(&self, menu: Menu) -> Menu {
+        let name = self.name.name.to_string();
+        let menu = menu.menu(
+            "Check Out as Local Branch",
+            Box::new(Perform(Operation::Track {
+                remote_branch: name.clone(),
+            })),
+        );
+        let menu = self.merge_and_rebase(menu).separator();
+        let menu = self.new_here(menu).separator();
+        let menu = match name.split_once('/') {
+            Some((_, branch)) => self.online(menu, branch),
+            None => menu,
+        };
+        let menu = self
+            .compare(menu)
+            .menu(
+                "Show Only This Branch",
+                Box::new(ShowOnly(Scope::Branch(name.clone()))),
+            )
+            .separator()
+            .menu("Copy Name", Box::new(Copy::new(name.clone())));
+        match name.split_once('/') {
+            Some((remote, branch)) => menu.menu(
+                format!("Delete on {remote}…"),
+                Box::new(Perform(Operation::DeleteRemoteBranch {
+                    remote: remote.to_owned(),
+                    branch: branch.to_owned(),
+                })),
+            ),
+            None => menu,
+        }
+    }
+
+    /// The page on the service, and a pull request, for branches the service has or can have.
+    fn online(&self, menu: Menu, branch: &str) -> Menu {
+        let Some(service) = self.service else {
+            return menu;
+        };
+        menu.menu(
+            format!("Create {}…", title_case(service.request())),
+            Box::new(Ask(Question::NewRequest {
+                branch: branch.to_owned(),
+            })),
+        )
+        .menu(
+            format!("Open on {}", service.name()),
+            Box::new(OpenPage(Page::Branch(branch.to_owned()))),
+        )
+        .separator()
+    }
+
+    fn request(&self, menu: Menu) -> Menu {
+        let Some((number, _)) = self.name.request else {
+            return menu;
+        };
+        let step = |step| Box::new(OnRequest(number, step));
+        let menu = menu
+            .menu("Show Changes", step(RequestStep::Show))
+            .menu("Check Out Branch", step(RequestStep::CheckOut))
+            .separator()
+            .menu("Merge…", step(RequestStep::Merge))
+            .menu("Close…", step(RequestStep::Close));
+        match self.service {
+            Some(service) => menu.separator().menu(
+                format!("Open on {}", service.name()),
+                Box::new(OpenPage(Page::Request(number))),
+            ),
+            None => menu,
+        }
+    }
+
+    fn tag(&self, menu: Menu) -> Menu {
+        let name = self.name.name.to_string();
+        let menu = menu.menu(
+            "Check Out",
+            Box::new(Perform(Operation::Checkout {
+                commit: self.name.id,
+            })),
+        );
+        let menu = self.compare(self.new_here(menu)).separator();
+        let menu = match &self.remote {
+            Some(remote) => menu.menu(
+                format!("Push to {remote}"),
+                Box::new(Perform(Operation::PushTag {
+                    remote: remote.clone(),
+                    name: name.clone(),
+                })),
+            ),
+            None => menu,
+        };
+        menu.menu("Copy Name", Box::new(Copy::new(name.clone())))
+            .menu("Delete…", Box::new(Perform(Operation::DeleteTag { name })))
+    }
+}
+
+/// `Pull Request`, the way menus are written.
+fn title_case(words: &str) -> String {
+    let words = words.split(' ').map(|word| {
+        let mut letters = word.chars();
+        let first = letters.next().map(|first| first.to_ascii_uppercase());
+        first.into_iter().chain(letters).collect::<String>()
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.turning {
+            Some((_, since)) if since.elapsed() < TURN => window.request_animation_frame(),
+            _ => self.turning = None,
+        }
+        v_flex()
+            .size_full()
+            .child(
+                header(cx)
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.filter)
+                                .h(theme::FILTER_HEIGHT)
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        controls::icon("new branch")
+                            .icon(IconName::Plus)
+                            .tooltip("New branch")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewBranchHere), cx);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "sidebar",
+                            self.items.len(),
+                            cx.processor(|this, range, _, cx| this.render_items(range, cx)),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full()
+                        .py_1(),
+                    )
+                    .vertical_scrollbar(&self.scroll),
+            )
+    }
+}

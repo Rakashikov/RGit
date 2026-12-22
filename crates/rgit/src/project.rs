@@ -1,0 +1,1380 @@
+//! One open repository: its panels, and the one place where its actions are decided.
+
+use std::{path::PathBuf, time::Duration};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariants as _, DropdownButton},
+        h_flex,
+        menu::DropdownMenu as _,
+        notification::Notification,
+        resizable::{h_resizable, resizable_panel, v_resizable},
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+};
+use rgit_core::{Branch, Choice, Error, Head, ObjectId, Operation, Planned, PlannedAction, Side};
+use rgit_hosting::Request;
+
+use crate::{
+    actions::{
+        Ask, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform, Pull, Push,
+        PushOptions, PushWithTags, Question, RequestStep, ShowFile, ShowPalette, StashAll,
+        TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
+    },
+    controls,
+    dialogs::{self, Answers, Field, Questions},
+    diff::{DiffEvent, DiffView, Target},
+    files::{FilePanel, FilesEvent, Showing},
+    history::{HistoryEvent, HistoryList, Selection},
+    hosting::{self, Requests, RequestsEvent},
+    merge::{MergeEvent, MergeView},
+    overview::{Overview, OverviewEvent},
+    push,
+    repository::{Repository, RepositoryEvent},
+    session,
+    sidebar::{Sidebar, SidebarEvent},
+    stage::{Stage, StageEvent},
+    theme,
+};
+
+/// How often an open repository looks for changes made elsewhere, while its window is in front.
+const LOOK_AROUND: Duration = Duration::from_secs(4);
+
+pub struct Project {
+    repository: Entity<Repository>,
+    history: Entity<HistoryList>,
+    sidebar: Entity<Sidebar>,
+    files: Entity<FilePanel>,
+    diff: Entity<DiffView>,
+    merge: Entity<MergeView>,
+    stage: Entity<Stage>,
+    requests: Entity<Requests>,
+    overview: Option<Entity<Overview>>,
+    /// The history has folded into the list once.
+    has_appeared: bool,
+    /// Something that waits for the repository to be read.
+    waiting: Option<Subscription>,
+    shows_sidebar: bool,
+    shows_layers: bool,
+    _subscriptions: Vec<Subscription>,
+    _looking: Task<()>,
+}
+
+impl Project {
+    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let repository = cx.new(|cx| Repository::new(path, cx));
+        let history = cx.new(|cx| HistoryList::new(repository.clone(), window, cx));
+        let requests = cx.new(|cx| Requests::new(repository.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), requests.clone(), window, cx));
+        let files = cx.new(|cx| FilePanel::new(repository.clone(), window, cx));
+        let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
+        let merge = cx.new(|cx| MergeView::new(repository.clone(), cx));
+        let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
+        let subscriptions = vec![
+            cx.observe(&repository, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&repository, window, Self::repository_event),
+            cx.subscribe(&history, |this, _, event, cx| {
+                let HistoryEvent::Selected(selection) = event;
+                let showing = match selection {
+                    Selection::Uncommitted => Showing::Working,
+                    Selection::Commit { id, .. } => Showing::Commit(*id),
+                };
+                this.files.update(cx, |files, cx| files.show(showing, cx));
+            }),
+            cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
+                SidebarEvent::Reveal(id) => this.reveal(*id, window, cx),
+                SidebarEvent::ShowStash(id) => {
+                    let history = this.repository.read(cx).history();
+                    if history.row_of(*id).is_some() {
+                        return this.reveal(*id, window, cx);
+                    }
+                    let showing = Showing::Commit(*id);
+                    this.files.update(cx, |files, cx| files.show(showing, cx));
+                }
+            }),
+            cx.subscribe_in(&requests, window, |_, _, event, window, cx| {
+                let RequestsEvent::Failed(problem) = event;
+                window.push_notification(Notification::warning(problem.clone()), cx);
+            }),
+            cx.subscribe_in(&files, window, |this, _, event, window, cx| match event {
+                FilesEvent::Selected(target) => {
+                    this.show_target(target.clone(), window, cx);
+                }
+                FilesEvent::Reveal(id) => this.reveal(*id, window, cx),
+                FilesEvent::Push => this.push(false, window, cx),
+            }),
+            cx.subscribe_in(&diff, window, |this, _, event, window, cx| {
+                let DiffEvent::Reveal(id) = event;
+                this.reveal(*id, window, cx);
+            }),
+            cx.subscribe(&merge, |_, _, _: &MergeEvent, cx| cx.notify()),
+            cx.subscribe(&stage, |this, _, event, cx| {
+                let StageEvent::Selected(path) = event;
+                this.files
+                    .update(cx, |files, cx| files.select_path(path, cx));
+            }),
+        ];
+        let looking = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_AROUND).await;
+                let looked = this.update_in(cx, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.look_around(cx);
+                    }
+                });
+                if looked.is_err() {
+                    return;
+                }
+            }
+        });
+        history.focus_handle(cx).focus(window, cx);
+        Self {
+            repository,
+            history,
+            sidebar,
+            files,
+            diff,
+            merge,
+            stage,
+            requests,
+            overview: None,
+            has_appeared: false,
+            waiting: None,
+            shows_sidebar: true,
+            shows_layers: true,
+            _subscriptions: subscriptions,
+            _looking: looking,
+        }
+    }
+
+    /// A file in conflict has a page of its own.
+    fn show_target(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.merge.read(cx).is_active();
+        let conflict = target
+            .as_ref()
+            .filter(|target| target.is_conflicted)
+            .map(|target| target.path.clone());
+        let is_active = conflict.is_some();
+        self.merge.update(cx, |merge, cx| merge.show(conflict, cx));
+        if !is_active {
+            self.diff.update(cx, |diff, cx| diff.show(target, cx));
+        }
+        // The panel with the focus has gone: shortcuts would go nowhere.
+        if is_active != was_active {
+            let focus = if is_active {
+                self.merge.focus_handle(cx)
+            } else {
+                self.history.focus_handle(cx)
+            };
+            focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn decide(&self, choice: Choice, cx: &mut Context<Self>) {
+        self.merge
+            .update(cx, |merge, cx| merge.choose(Some(choice), cx));
+    }
+
+    pub fn merge(&self) -> &Entity<MergeView> {
+        &self.merge
+    }
+
+    pub fn repository(&self) -> &Entity<Repository> {
+        &self.repository
+    }
+
+    pub fn history(&self) -> &Entity<HistoryList> {
+        &self.history
+    }
+
+    pub fn files(&self) -> &Entity<FilePanel> {
+        &self.files
+    }
+
+    pub fn diff(&self) -> &Entity<DiffView> {
+        &self.diff
+    }
+
+    /// Reads again what may have been changed in an editor or a terminal.
+    pub fn look_around(&mut self, cx: &mut Context<Self>) {
+        self.repository.update(cx, |repository, cx| {
+            let is_free = !repository.is_reading() && repository.running().is_none();
+            if is_free && repository.distrusted().is_none() {
+                repository.refresh(cx);
+            }
+        });
+    }
+
+    fn repository_event(
+        &mut self,
+        _: &Entity<Repository>,
+        event: &RepositoryEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let note = match event {
+            RepositoryEvent::StatusRead => {
+                self.diff.update(cx, DiffView::refresh);
+                self.merge.update(cx, MergeView::refresh);
+                return;
+            }
+            RepositoryEvent::HistoryReplaced => {
+                if !self.has_appeared {
+                    self.has_appeared = true;
+                    if session::settings(cx).motion {
+                        let repository = self.repository.clone();
+                        let overview = cx.new(|cx| Overview::folding(repository, cx));
+                        self.show_overview(overview, window, cx);
+                        cx.notify();
+                    }
+                }
+                self.history
+                    .update(cx, |history, cx| history.change_arrived(cx));
+                return;
+            }
+            RepositoryEvent::Performed {
+                operation,
+                undoable,
+            } => {
+                self.history
+                    .update(cx, |history, cx| history.performed(operation, cx));
+                let Some(text) = done(operation) else {
+                    return;
+                };
+                let note = Notification::success(text);
+                if *undoable {
+                    let repository = self.repository.clone();
+                    note.action(move |_, _, cx| {
+                        let repository = repository.clone();
+                        Button::new("undo it")
+                            .link()
+                            .label("Undo")
+                            .on_click(cx.listener(move |note, _, window, cx| {
+                                repository.update(cx, |repository, cx| repository.undo(cx));
+                                note.dismiss(window, cx);
+                            }))
+                    })
+                } else {
+                    note
+                }
+            }
+            RepositoryEvent::Paused { title, .. } => {
+                self.history
+                    .update(cx, |history, cx| history.go_to_changes(cx));
+                Notification::warning("Resolve the conflicts, then go on or abort.")
+                    .title(format!("{title} is paused"))
+            }
+            RepositoryEvent::Failed { title, said } => Notification::error(said.clone())
+                .title(title.clone())
+                .autohide(false),
+        };
+        window.push_notification(note, cx);
+    }
+
+    fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        self.history
+            .update(cx, |history, cx| history.reveal(id, window, cx));
+    }
+
+    /// Runs the operation, or asks first when it would destroy something.
+    pub fn perform(
+        &mut self,
+        Perform(operation): &Perform,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let operation = operation.clone();
+        let risks = self
+            .repository
+            .read_with(cx, |repository, cx| repository.risks(operation.clone(), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let risks = risks.await;
+            // An error here means that the window was closed meanwhile.
+            let _ = this.update_in(cx, |this, window, cx| match risks {
+                Ok(risks) if risks.is_empty() => this.run(operation, cx),
+                Ok(risks) => {
+                    let (view, run) = (cx.entity(), operation.clone());
+                    dialogs::confirm(
+                        &operation,
+                        &risks,
+                        move |_, cx| view.update(cx, |this, cx| this.run(run.clone(), cx)),
+                        window,
+                        cx,
+                    );
+                }
+                Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.history
+            .update(cx, |history, cx| history.expect_change(cx));
+        self.repository
+            .update(cx, |repository, cx| repository.perform(operation, cx));
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.history
+            .update(cx, |history, cx| history.expect_change(cx));
+        self.repository
+            .update(cx, |repository, cx| repository.undo(cx));
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.history
+            .update(cx, |history, cx| history.expect_change(cx));
+        self.repository
+            .update(cx, |repository, cx| repository.redo(cx));
+    }
+
+    pub fn push(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_as(force, false, window, cx);
+    }
+
+    pub fn push_with_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_as(false, true, window, cx);
+    }
+
+    fn push_as(&mut self, force: bool, tags: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let branch = repository.refs().and_then(|refs| refs.current());
+        let Some(source) = branch.and_then(|branch| self.destination(branch, cx)) else {
+            let note = if repository.remotes().is_empty() {
+                self.ask(&Ask(Question::Publish), window, cx);
+                return;
+            } else {
+                Notification::warning("Switch to a branch first.").title("Nothing to push")
+            };
+            return window.push_notification(note, cx);
+        };
+        let operation = Operation::Push {
+            remote: source.remote,
+            branch: source.branch,
+            to: source.to,
+            force,
+            tags,
+        };
+        self.perform(&Perform(operation), window, cx);
+    }
+
+    /// Where the branch was pushed before, or the first remote when it never was.
+    fn destination(&self, branch: &Branch, cx: &App) -> Option<push::Source> {
+        let remotes = self.repository.read(cx).remotes();
+        let own = branch.upstream.as_ref().and_then(|upstream| {
+            // The name of a remote may contain a slash itself.
+            let mut names = remotes.iter().map(|(name, _)| name);
+            names.find_map(|name| {
+                let to = upstream.name.strip_prefix(&format!("{name}/"))?;
+                Some((name.clone(), to.to_owned()))
+            })
+        });
+        let (remote, to) = own.or_else(|| {
+            let (name, _) = remotes.first()?;
+            Some((name.clone(), branch.name.clone()))
+        })?;
+        Some(push::Source {
+            branch: branch.name.clone(),
+            remote,
+            to,
+        })
+    }
+
+    fn push_options(&mut self, branch: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let Some(refs) = repository.refs() else {
+            return;
+        };
+        let sources: Vec<_> = refs
+            .branches
+            .iter()
+            .filter_map(|branch| self.destination(branch, cx))
+            .collect();
+        if sources.is_empty() {
+            return self.push(false, window, cx);
+        }
+        let branch = branch.or_else(|| refs.head.branch());
+        let mut names = sources.iter();
+        let chosen = names.position(|source| Some(&*source.branch) == branch);
+        let remotes = repository.remotes().iter().map(|(name, _)| name.clone());
+        let remotes = remotes.collect();
+        push::open(sources, remotes, chosen.unwrap_or(0), window, cx);
+    }
+
+    pub fn pull(&mut self, _: &Pull, window: &mut Window, cx: &mut Context<Self>) {
+        let rebase = session::settings(cx).pull_with_rebase;
+        self.perform(&Perform(Operation::Pull { rebase }), window, cx);
+    }
+
+    /// Where a new branch or tag begins: at the selected commit, or at `HEAD`.
+    pub fn here(&self, cx: &App) -> Option<ObjectId> {
+        match self.history.read(cx).selected() {
+            Some(Selection::Commit { id, .. }) => Some(id),
+            _ => self.repository.read(cx).refs()?.head.id(),
+        }
+    }
+
+    pub fn ask(&mut self, Ask(question): &Ask, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let run = move |operation: Operation, window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| this.perform(&Perform(operation), window, cx));
+        };
+        match question.clone() {
+            Question::NewBranch { at } => dialogs::ask(
+                "New branch",
+                "Create branch",
+                Questions {
+                    fields: vec![Field::new("Name", "feature/name", "")],
+                    option: Some(("Switch to it", true)),
+                    ..Questions::default()
+                },
+                move |answers, window, cx| {
+                    let name = branch_name(answers)?;
+                    let switch = answers.option;
+                    run(Operation::CreateBranch { name, at, switch }, window, cx);
+                    Ok(())
+                },
+                window,
+                cx,
+            ),
+            Question::RenameBranch { name: from } => dialogs::ask(
+                format!("Rename {from}"),
+                "Rename branch",
+                Questions {
+                    fields: vec![Field::new("New name", "", from.clone())],
+                    option: None,
+                    ..Questions::default()
+                },
+                move |answers, window, cx| {
+                    let (from, to) = (from.clone(), branch_name(answers)?);
+                    run(Operation::RenameBranch { from, to }, window, cx);
+                    Ok(())
+                },
+                window,
+                cx,
+            ),
+            Question::NewTag { at } => dialogs::ask(
+                "New tag",
+                "Create tag",
+                Questions {
+                    fields: vec![
+                        Field::new("Name", "v1.0", ""),
+                        Field::new("Message", "Optional", ""),
+                    ],
+                    option: None,
+                    ..Questions::default()
+                },
+                move |answers, window, cx| {
+                    let name = branch_name(answers)?;
+                    let message = Some(answers.text(1).to_owned()).filter(|text| !text.is_empty());
+                    run(Operation::CreateTag { name, at, message }, window, cx);
+                    Ok(())
+                },
+                window,
+                cx,
+            ),
+            Question::Stash => dialogs::ask(
+                "Stash changes",
+                "Stash changes",
+                Questions {
+                    fields: vec![Field::new("Message", "Optional", "")],
+                    option: None,
+                    ..Questions::default()
+                },
+                move |answers, window, cx| {
+                    let message = answers.text(0).to_owned();
+                    run(Operation::Stash { message }, window, cx);
+                    Ok(())
+                },
+                window,
+                cx,
+            ),
+            Question::AddRemote => {
+                let has_origin = self
+                    .repository
+                    .read(cx)
+                    .remotes()
+                    .iter()
+                    .any(|(name, _)| name == "origin");
+                dialogs::ask(
+                    "Add remote",
+                    "Add remote",
+                    Questions {
+                        fields: vec![
+                            Field::new("Address", "https://github.com/name/project.git", ""),
+                            Field::new("Name", "origin", if has_origin { "" } else { "origin" }),
+                        ],
+                        option: None,
+                        ..Questions::default()
+                    },
+                    move |answers, window, cx| {
+                        let url = answers.required(0, "Enter an address.")?;
+                        let name = answers.required(1, "Enter a name.")?;
+                        run(Operation::AddRemote { name, url }, window, cx);
+                        Ok(())
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Question::Publish => self.publish(window, cx),
+            Question::Push { branch } => self.push_options(branch.as_deref(), window, cx),
+            Question::NewRequest { branch } => self.new_request(branch, window, cx),
+            Question::Confirm(operation) => {
+                let asked = operation.clone();
+                dialogs::confirm(
+                    &operation,
+                    &[],
+                    move |window, cx| run(asked.clone(), window, cx),
+                    window,
+                    cx,
+                );
+            }
+            Question::EditMessage { commit } => self.with_line(commit, window, cx, {
+                move |_, base, line, window, cx| {
+                    let old = line.first().map(|(_, message)| message.clone());
+                    let old = old.unwrap_or_default();
+                    let (subject, body) = old.split_once('\n').unwrap_or((&old, ""));
+                    let fields = vec![
+                        Field::new("Message", "", subject.to_owned()),
+                        // One line in a form: paragraphs are kept as they are when not touched.
+                        Field::new("Description", "Optional", body.trim().replace('\n', "\\n")),
+                    ];
+                    dialogs::ask(
+                        "Edit message",
+                        "Save message",
+                        Questions {
+                            fields,
+                            option: None,
+                            ..Questions::default()
+                        },
+                        move |answers, window, cx| {
+                            let subject = answers.required(0, "Enter a message.")?;
+                            let body = answers.text(1);
+                            let message = format!("{subject}\n\n{}", body.replace("\\n", "\n"));
+                            let message = message.trim().to_owned();
+                            let plan = line.iter().map(|(id, _)| Planned {
+                                commit: *id,
+                                action: if *id == commit {
+                                    PlannedAction::Reword(message.clone())
+                                } else {
+                                    PlannedAction::Keep
+                                },
+                            });
+                            let plan = plan.collect();
+                            run(Operation::Rearrange { base, plan }, window, cx);
+                            Ok(())
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }),
+            Question::Rearrange { from } => self.with_line(from, window, cx, {
+                move |_, base, line, window, cx| {
+                    dialogs::rearrange(base, line, run, window, cx);
+                }
+            }),
+        }
+    }
+
+    /// Creates an empty repository on a service and pushes the current branch there.
+    fn publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let accounts = session::session(cx).accounts.clone();
+        if accounts.is_empty() {
+            return self.ask(&Ask(Question::AddRemote), window, cx);
+        }
+        let choices = accounts.iter().map(|account| {
+            SharedString::from(format!("{}: {}", account.service.name(), account.name))
+        });
+        let questions = Questions {
+            choices: choices.collect(),
+            fields: vec![Field::new("Name", "", self.repository.read(cx).name())],
+            option: Some(("Private", true)),
+        };
+        let view = cx.entity();
+        dialogs::ask(
+            "Publish repository",
+            "Publish",
+            questions,
+            move |answers, window, cx| {
+                let name = branch_name(answers)?;
+                let is_private = answers.option;
+                let account = accounts.get(answers.choice).cloned();
+                let account = account.ok_or("Choose an account.")?;
+                let create = hosting::call(account, cx, move |client| {
+                    client.create_project(&name, is_private)
+                });
+                view.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let created = create.await;
+                        let _ = this.update_in(cx, |this, window, cx| match created {
+                            Ok(created) => {
+                                this.push_when_ready(window, cx);
+                                this.run(
+                                    Operation::AddRemote {
+                                        name: "origin".into(),
+                                        url: created.url,
+                                    },
+                                    cx,
+                                );
+                            }
+                            Err(problem) => fail("Could not publish", problem, window, cx),
+                        });
+                    })
+                    .detach();
+                });
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Pushes as soon as the new remote is known.
+    fn push_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.waiting = Some(cx.observe_in(
+            &self.repository.clone(),
+            window,
+            |this, repository, window, cx| {
+                let repository = repository.read(cx);
+                if !repository.remotes().is_empty() && repository.running().is_none() {
+                    this.waiting = None;
+                    this.push(false, window, cx);
+                }
+            },
+        ));
+    }
+
+    fn new_request(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = self.requests.read(cx);
+        let Some(project) = requests.project().cloned() else {
+            let note = Notification::warning("The remote is on no service that RGit knows.");
+            return window.push_notification(note, cx);
+        };
+        // Without an account the page of the service does the same job.
+        let Some(account) = requests.account(cx) else {
+            return cx.open_url(&project.new_request_page(&branch));
+        };
+        let remotes = self.repository.read(cx).refs().map(|refs| &refs.remotes);
+        let is_there = |name: &str| {
+            let mut remotes = remotes.into_iter().flatten();
+            remotes.any(|remote| remote.name.split_once('/').is_some_and(|(_, n)| n == name))
+        };
+        if !is_there(&branch) {
+            let note = Notification::warning(format!("Push {branch} first."));
+            return window.push_notification(note, cx);
+        }
+        let mains = ["main", "master", "develop"];
+        let into = mains
+            .into_iter()
+            .find(|name| *name != branch && is_there(name));
+        let title = branch
+            .rsplit('/')
+            .next()
+            .unwrap_or(&branch)
+            .replace(['-', '_'], " ");
+        let questions = Questions {
+            fields: vec![
+                Field::new("Title", "", title),
+                Field::new("Description", "Optional", ""),
+                Field::new("Into branch", "main", into.unwrap_or_default()),
+            ],
+            ..Questions::default()
+        };
+        let view = cx.entity();
+        let word = project.service.request();
+        dialogs::ask(
+            format!("New {word} from {branch}"),
+            format!("Create {word}"),
+            questions,
+            move |answers, window, cx| {
+                let title = answers.required(0, "Enter a title.")?;
+                let into = answers.required(2, "Enter the branch it goes into.")?;
+                let (text, from) = (answers.text(1).to_owned(), branch.clone());
+                let project = project.clone();
+                let create = hosting::call(account.clone(), cx, move |client| {
+                    client.create_request(&project, &title, &text, &from, &into)
+                });
+                view.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let created = create.await;
+                        let _ = this.update_in(cx, |this, window, cx| match created {
+                            Ok(request) => {
+                                let text = format!("Created {word} #{}", request.number);
+                                window.push_notification(Notification::success(text), cx);
+                                this.requests
+                                    .update(cx, |requests, cx| requests.refresh(true, cx));
+                            }
+                            Err(problem) => fail("Could not create it", problem, window, cx),
+                        });
+                    })
+                    .detach();
+                });
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn on_request(
+        &mut self,
+        &OnRequest(number, step): &OnRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.requests.read(cx).find(number).cloned() else {
+            return;
+        };
+        match step {
+            RequestStep::Show => self.show_request(request, window, cx),
+            RequestStep::CheckOut => {
+                let refs = self.repository.read(cx).refs();
+                let is_local =
+                    refs.is_some_and(|refs| refs.branches.iter().any(|b| b.name == request.from));
+                let operation = if is_local {
+                    Operation::Switch {
+                        branch: request.from,
+                    }
+                } else {
+                    Operation::Track {
+                        remote_branch: self.remote_branch(&request.from, cx),
+                    }
+                };
+                self.perform(&Perform(operation), window, cx);
+            }
+            RequestStep::Merge | RequestStep::Close => {
+                let is_merge = step == RequestStep::Merge;
+                let verb = if is_merge { "Merge" } else { "Close" };
+                let requests = self.requests.read(cx);
+                let (Some(project), Some(account)) =
+                    (requests.project().cloned(), requests.account(cx))
+                else {
+                    return;
+                };
+                let text = if is_merge {
+                    format!(
+                        "{} goes into {} on {}. RGit cannot undo that.",
+                        request.from,
+                        request.into,
+                        project.service.name()
+                    )
+                } else {
+                    "Nothing is merged. It can be opened again on the service.".to_owned()
+                };
+                let view = cx.entity();
+                dialogs::confirm_text(
+                    format!("{verb} #{number}"),
+                    text,
+                    false,
+                    move |window, cx| {
+                        let (project, request) = (project.clone(), request.clone());
+                        let done = hosting::call(account.clone(), cx, move |client| {
+                            if is_merge {
+                                client.merge_request(&project, &request)
+                            } else {
+                                client.close_request(&project, request.number)
+                            }
+                        });
+                        view.update(cx, |_, cx| {
+                            cx.spawn_in(window, async move |this, cx| {
+                                let result = done.await;
+                                let _ = this.update_in(cx, |this, window, cx| match result {
+                                    Ok(()) => this.request_done(is_merge, number, window, cx),
+                                    Err(problem) => {
+                                        fail("The service refused", problem, window, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn request_done(
+        &mut self,
+        is_merge: bool,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let verb = if is_merge { "Merged" } else { "Closed" };
+        window.push_notification(Notification::success(format!("{verb} #{number}")), cx);
+        self.requests
+            .update(cx, |requests, cx| requests.refresh(true, cx));
+        self.history
+            .update(cx, |history, cx| history.go_to_changes(cx));
+        self.files
+            .update(cx, |files, cx| files.show(Showing::Working, cx));
+        if is_merge {
+            self.run(Operation::Fetch, cx);
+        }
+    }
+
+    /// The name under which this computer knows a branch of the service.
+    fn remote_branch(&self, branch: &str, cx: &App) -> String {
+        let refs = self.repository.read(cx).refs();
+        let known = refs.and_then(|refs| {
+            let mut remotes = refs.remotes.iter();
+            remotes.find(|r| {
+                r.name
+                    .split_once('/')
+                    .is_some_and(|(_, name)| name == branch)
+            })
+        });
+        known.map_or_else(|| format!("origin/{branch}"), |known| known.name.clone())
+    }
+
+    /// Shows what a pull request changes. Its commits may have to be fetched before.
+    fn show_request(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = self.requests.read(cx);
+        let Some(project) = requests.project() else {
+            return;
+        };
+        let words = (project.service.request(), project.service.name());
+        let checks = requests.checks(&request);
+        let into = self.remote_branch(&request.into, cx);
+        let refs = self.repository.read(cx).refs();
+        let into = refs.and_then(|refs| {
+            let mut remotes = refs.remotes.iter();
+            remotes.find(|remote| remote.name == into).map(|r| r.id)
+        });
+        let (Some(into), Ok(head)) = (into, request.head.parse::<ObjectId>()) else {
+            let note = Notification::warning("Fetch first: its branches are not known here yet.");
+            return window.push_notification(note, cx);
+        };
+        let read = self
+            .repository
+            .read(cx)
+            .read(move |repo| repo.merge_base(into, head), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let base = read.await;
+            let _ = this.update_in(cx, |this, window, cx| match base {
+                Ok(Some(base)) => {
+                    let showing = Showing::Request {
+                        request: Box::new(request),
+                        checks,
+                        base,
+                        head,
+                        words,
+                    };
+                    this.files.update(cx, |files, cx| files.show(showing, cx));
+                }
+                _ => window.push_notification(
+                    Notification::warning("Fetch first: its commits are not on this computer yet."),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_page(
+        &mut self,
+        OpenPage(page): &OpenPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = self.requests.read(cx);
+        let Some(project) = requests.project() else {
+            let note = Notification::warning("The remote is on no service that RGit knows.");
+            return window.push_notification(note, cx);
+        };
+        let url = match page {
+            Page::Repository => project.page(),
+            Page::Commit(id) => project.commit_page(&id.to_string()),
+            Page::Branch(name) => project.branch_page(name),
+            Page::Request(number) => match requests.find(*number) {
+                Some(request) => request.page.clone(),
+                None => return,
+            },
+        };
+        // The address comes from a server. Anything but a web page has no business here.
+        if url.starts_with("https://") || url.starts_with("http://") {
+            cx.open_url(&url);
+        }
+    }
+
+    /// Reads the commits from `first` to `HEAD` and what they stand on.
+    fn with_line(
+        &mut self,
+        first: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(
+            &mut Self,
+            Option<ObjectId>,
+            Vec<(ObjectId, String)>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let read = self.repository.read(cx).read(
+            move |repo| {
+                let base = repo.details(first)?.parents.first().copied();
+                Ok((base, repo.line_from(first)?))
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((base, line)) => then(this, base, line, window, cx),
+                Err(error @ Error::HasMerges) => {
+                    window.push_notification(Notification::warning(error.to_string()), cx);
+                }
+                Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn compare(&mut self, compare: &Compare, _: &mut Window, cx: &mut Context<Self>) {
+        let Compare { from, to } = compare.clone();
+        let showing = Showing::Between { from, to };
+        self.files.update(cx, |files, cx| files.show(showing, cx));
+    }
+
+    pub fn show_file(&mut self, show: &ShowFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.files
+            .update(cx, |files, cx| files.select_path(&show.path, cx));
+        self.diff
+            .update(cx, |diff, cx| diff.show_view(show.view, cx));
+    }
+
+    pub fn full_path(&self, path: &str, cx: &App) -> PathBuf {
+        let root = self.repository.read(cx).path();
+        // Windows does not find a path with slashes of both kinds.
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .fold(root.to_owned(), |root, part| root.join(part))
+    }
+
+    pub fn open_file(&mut self, open: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.full_path(&open.path, cx);
+        match open.how {
+            OpenHow::Default => cx.open_with_system(&path),
+            OpenHow::Reveal => cx.reveal_path(&path),
+        }
+    }
+
+    pub fn copy_full_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = self.full_path(path, cx).display().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+    }
+
+    pub fn toggle_overview(
+        &mut self,
+        _: &ToggleOverview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_open = !self.has_overview(cx);
+        if is_open {
+            let selected = match self.history.read(cx).selected() {
+                Some(Selection::Commit { id, .. }) => Some(id),
+                _ => None,
+            };
+            let repository = self.repository.clone();
+            let list = self.history.read(cx).place(cx);
+            let overview = cx.new(|cx| Overview::new(repository, selected, list, cx));
+            overview.focus_handle(cx).focus(window, cx);
+            self.show_overview(overview, window, cx);
+        } else if let Some(overview) = &self.overview {
+            overview.update(cx, |overview, cx| overview.set_open(false, cx));
+            self.history.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn show_overview(
+        &mut self,
+        overview: Entity<Overview>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(&overview, window, |this, overview, event, window, cx| {
+            match event {
+                OverviewEvent::Open(id) => {
+                    if this.has_overview(cx) {
+                        this.toggle_overview(&ToggleOverview, window, cx);
+                    }
+                    if let Some(id) = id {
+                        this.reveal(*id, window, cx);
+                    }
+                }
+                OverviewEvent::Closed => {
+                    // Another one may have been opened in the meantime.
+                    if this.overview.as_ref() == Some(overview) {
+                        this.overview = None;
+                        cx.notify();
+                    }
+                }
+            }
+        })
+        .detach();
+        self.overview = Some(overview);
+    }
+
+    pub fn has_overview(&self, cx: &App) -> bool {
+        self.overview
+            .as_ref()
+            .is_some_and(|overview| overview.read(cx).is_open())
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.shows_sidebar = !self.shows_sidebar;
+        cx.notify();
+    }
+
+    pub fn toggle_layers(&mut self, cx: &mut Context<Self>) {
+        self.shows_layers = !self.shows_layers;
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let repository = self.repository.read(cx);
+        let is_busy = repository.busy().is_some();
+        let is_paused = repository.progress().is_some();
+        let has_remote = !repository.remotes().is_empty();
+        let head = match repository.refs().map(|refs| &refs.head) {
+            Some(Head::Detached { id }) => format!("at {}", id.to_hex_with_len(7)),
+            Some(head) => head.branch().unwrap_or_default().to_owned(),
+            None => String::new(),
+        };
+        let undo = repository.journal().next_undo();
+        let divergence = repository.divergence().unwrap_or_default();
+        let is_new = repository
+            .refs()
+            .and_then(|refs| refs.current())
+            .is_some_and(|branch| branch.upstream.is_none());
+        let branches: Vec<_> = repository
+            .refs()
+            .map(|refs| {
+                let current = refs.head.branch();
+                let names = refs.branches.iter().map(|branch| branch.name.clone());
+                names.map(|name| (current == Some(&name), name)).collect()
+            })
+            .unwrap_or_default();
+        let tool = |id: &'static str, label: String, icon: IconName| {
+            controls::tool(id).icon(icon).label(label)
+        };
+        h_flex()
+            .flex_none()
+            .h(theme::TOOLBAR_HEIGHT)
+            .px_2p5()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                controls::action("branch")
+                    .font_semibold()
+                    .max_w(theme::SIDEBAR_WIDTH)
+                    .icon(IconName::GitBranch)
+                    .label(head)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let menu = branches.iter().fold(
+                            menu.scrollable(true),
+                            |menu, (is_current, name)| {
+                                menu.menu_with_check(
+                                    name.clone(),
+                                    *is_current,
+                                    Box::new(Perform(Operation::Switch {
+                                        branch: name.clone(),
+                                    })),
+                                )
+                            },
+                        );
+                        menu.separator()
+                            .menu("New Branch…", Box::new(crate::actions::NewBranchHere))
+                    }),
+            )
+            .child(
+                tool("fetch", "Fetch".into(), IconName::RefreshCw)
+                    .disabled(is_busy || !has_remote)
+                    .tooltip("Look what is new on the server")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(Perform(Operation::Fetch)), cx);
+                    }),
+            )
+            .child(
+                tool(
+                    "pull",
+                    counted("Pull", divergence.behind),
+                    IconName::ArrowDown,
+                )
+                .min_w(theme::COUNTED_WIDTH)
+                .disabled(is_busy || is_paused || !has_remote || is_new)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(Pull), cx)),
+            )
+            .child(
+                DropdownButton::new("push")
+                    .button(
+                        tool(
+                            "push now",
+                            if is_new && has_remote {
+                                "Publish".into()
+                            } else {
+                                counted("Push", divergence.ahead)
+                            },
+                            IconName::ArrowUp,
+                        )
+                        .min_w(theme::COUNTED_WIDTH)
+                        .when(divergence.ahead > 0, |button| {
+                            button
+                                .bg(cx.theme().primary.opacity(0.16))
+                                .text_color(cx.theme().link)
+                        })
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(Push), cx)),
+                    )
+                    .h(theme::CONTROL_HEIGHT)
+                    .menu_accessibility_label("Push options")
+                    .disabled(is_busy || is_paused)
+                    .dropdown_menu(move |menu, _, _| {
+                        menu.menu("Push", Box::new(Push))
+                            .menu_with_enable(
+                                "Push with All Tags",
+                                Box::new(PushWithTags),
+                                has_remote,
+                            )
+                            .menu_with_enable("Force Push…", Box::new(ForcePush), has_remote)
+                            .separator()
+                            .menu_with_enable("Push To…", Box::new(PushOptions), has_remote)
+                    }),
+            )
+            .child(
+                tool("stash", "Stash".into(), IconName::Archive)
+                    .disabled(is_busy || is_paused || repository.status().is_clean())
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(StashAll), cx)),
+            )
+            .child(
+                tool("undo", "Undo".into(), IconName::Undo2)
+                    .disabled(undo.is_none() || is_busy)
+                    .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
+                        button.tooltip(format!("Undo: {title}"))
+                    })
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Undo), cx)),
+            )
+            .child(
+                tool("overview", "Overview".into(), IconName::Waypoints)
+                    .selected(self.has_overview(cx))
+                    .tooltip_with_action(
+                        "The whole history at a glance",
+                        &ToggleOverview,
+                        Some(crate::actions::LIST),
+                    )
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleOverview), cx);
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("palette")
+                    .outline()
+                    .h(theme::CONTROL_HEIGHT)
+                    .w(theme::SEARCH_WIDTH)
+                    .min_w(theme::COUNTED_WIDTH)
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .px_2p5()
+                    .accessibility_label("Search or run a command")
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::Search))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child("Search or run a command"),
+                            )
+                            .child(div().flex_none().child("Ctrl K")),
+                    )
+                    .tooltip_with_action("Everything RGit can do", &ShowPalette, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowPalette), cx)),
+            )
+    }
+}
+
+fn counted(label: &str, count: usize) -> String {
+    if count > 0 {
+        format!("{label}  {count}")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn fail(title: &'static str, problem: SharedString, window: &mut Window, cx: &mut App) {
+    let note = Notification::error(problem).title(title).autohide(false);
+    window.push_notification(note, cx);
+}
+
+/// Spaces become dashes: that is what everybody means.
+fn branch_name(answers: &Answers) -> Result<String, SharedString> {
+    let name = answers.required(0, "Enter a name.")?;
+    Ok(name.replace(' ', "-"))
+}
+
+/// What to say when it worked. `None` when it can be seen anyway.
+fn done(operation: &Operation) -> Option<String> {
+    Some(match operation {
+        Operation::Fetch => "Fetched".into(),
+        Operation::Pull { .. } => "Pulled".into(),
+        Operation::Push { branch, to, .. } if branch != to => format!("Pushed {branch} to {to}"),
+        Operation::Push { branch, .. } => format!("Pushed {branch}"),
+        Operation::PushTag { name, .. } => format!("Pushed tag {name}"),
+        Operation::Merge { branch } => format!("Merged {branch}"),
+        Operation::Rebase { onto } => format!("Rebased onto {onto}"),
+        Operation::Rearrange { .. } => "History rewritten".into(),
+        Operation::DeleteBranch { name } | Operation::DeleteTag { name } => {
+            format!("Deleted {name}")
+        }
+        Operation::DeleteRemoteBranch { remote, branch } => format!("Deleted {remote}/{branch}"),
+        Operation::Reset { .. } => operation.title(),
+        Operation::Discard { .. } => "Changes discarded".into(),
+        Operation::Stash { .. } => "Changes stashed".into(),
+        Operation::AddRemote { name, .. } => format!("Added remote {name}"),
+        _ => return None,
+    })
+}
+
+impl Focusable for Project {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.overview {
+            Some(overview) => overview.focus_handle(cx),
+            None if self.merge.read(cx).is_active() => self.merge.focus_handle(cx),
+            None => self.history.focus_handle(cx),
+        }
+    }
+}
+
+impl Render for Project {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overview = self.overview.clone();
+        let mut panels = 1.;
+        let mut is_covered = false;
+        if let Some(overview) = &overview {
+            let list = self.history.read(cx).place(cx);
+            overview.update(cx, |overview, _| overview.set_list(list));
+            let overview = overview.read(cx);
+            (panels, is_covered) = (overview.panels(), overview.covers());
+        }
+        let page = v_flex().size_full().child(self.render_toolbar(cx));
+        // The list of files has the focus: the keys still decide the conflict beside it.
+        let page = page
+            .on_action(cx.listener(|this, _: &TakeOurs, _, cx| {
+                this.decide(Choice::Take(Side::Ours), cx);
+            }))
+            .on_action(cx.listener(|this, _: &TakeTheirs, _, cx| {
+                this.decide(Choice::Take(Side::Theirs), cx);
+            }))
+            .on_action(cx.listener(|this, _: &TakeBoth, _, cx| this.decide(Choice::Both, cx)));
+        page.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .when(!is_covered, |page| {
+                    page.child(
+                        div()
+                            .size_full()
+                            .opacity(panels)
+                            .child(self.render_panels(window, cx)),
+                    )
+                })
+                .children(overview.map(|overview| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(overview)
+                })),
+        )
+    }
+}
+
+impl Project {
+    fn render_panels(&self, window: &Window, cx: &App) -> AnyElement {
+        let merge = self.merge.read(cx);
+        if merge.is_wide() {
+            // Two versions side by side need all the room there is.
+            return h_resizable("merging")
+                .child(
+                    resizable_panel()
+                        .size(theme::FILES_WIDTH)
+                        .size_range(theme::FILES_RANGE)
+                        .child(self.files.clone()),
+                )
+                .child(resizable_panel().child(self.merge.clone()))
+                .into_any_element();
+        }
+        let file = if merge.is_active() {
+            self.merge.clone().into_any_element()
+        } else {
+            self.diff.clone().into_any_element()
+        };
+        h_resizable("columns")
+            .child(
+                resizable_panel()
+                    .size(theme::SIDEBAR_WIDTH)
+                    .size_range(theme::SIDEBAR_RANGE)
+                    .visible(self.shows_sidebar)
+                    .child(self.sidebar.clone()),
+            )
+            .child(
+                resizable_panel().child(
+                    v_resizable("rows")
+                        .child(
+                            resizable_panel().size(theme::HISTORY_HEIGHT).child(
+                                h_resizable("above")
+                                    .child(resizable_panel().child(self.history.clone()))
+                                    .child(
+                                        resizable_panel()
+                                            .size(theme::STAGE_WIDTH)
+                                            .size_range(theme::STAGE_RANGE)
+                                            .visible(
+                                                self.shows_layers
+                                                    && window.viewport_size().width
+                                                        >= theme::LAYERS_FROM,
+                                            )
+                                            .child(self.stage.clone()),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                h_resizable("below")
+                                    .child(
+                                        resizable_panel()
+                                            .size(theme::FILES_WIDTH)
+                                            .size_range(theme::FILES_RANGE)
+                                            .child(self.files.clone()),
+                                    )
+                                    .child(resizable_panel().child(file)),
+                            ),
+                        ),
+                ),
+            )
+            .into_any_element()
+    }
+}

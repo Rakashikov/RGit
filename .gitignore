@@ -1,0 +1,11 @@
+/target/
+/shots/
+*.log
+
+# Local settings and drafts
+/.cargo/local.toml
+/.claude/
+/.vscode/
+/CLAUDE.md
+/CLAUDE.local.md
+/design/

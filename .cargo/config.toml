@@ -1,0 +1,6 @@
+# Settings of one computer, such as a proxy or the path of CMake, go into local.toml.
+include = [{ path = "local.toml", optional = true }]
+
+# rust-lld ships with Rust and links several times faster than link.exe.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

@@ -1,0 +1,114 @@
+# Architecture
+
+RGit is built around one idea: **a change to a repository is a value**. The user's wish becomes an
+`Operation`, and everything else is derived from it: the command, its title, what it would
+destroy, the journal entry and the way back.
+
+```text
+rgit         windows, views, actions, theme        what the user sees
+  |
+rgit-core    Repo, Operation, Risk, Step, Journal  what can be done to a repository
+  |
+rgit-graph   Layout, Rows                          where commits and lines are
+
+rgit-hosting Service, Client                       GitHub, GitLab and others; only rgit uses it
+```
+
+Dependencies point down only. `rgit-core` runs without a window, `rgit-graph` without Git.
+`crates/rgit/tests/architecture.rs` checks these borders, so they do not depend on discipline.
+
+## A change, from click to undo
+
+```text
+button, menu, shortcut
+        |  Perform(Operation)              one action for every change
+    Workspace                              asks Repo::risks, and the user when there are any
+        |
+    Repository (entity)                    one change at a time, in the background
+        |
+    Repo::perform                          names before -> git -> names after
+        |
+    Step -> Journal                        the difference is the undo
+        |
+    refresh                                read again; never guess what Git did
+```
+
+**Undo is not written per operation.** A `Step` stores where the local names were before and
+after. Going back moves them with `git update-ref <name> <new> <expected old>`, which Git refuses
+when somebody else has moved the name, and moves `HEAD` with `switch` or `reset --keep`, which
+refuse to overwrite uncommitted work. A redo is the same step the other way round. A new operation
+therefore gets undo for free, and a test runs a chain of them back and forth.
+
+What undo cannot do is stated by `Risk` before the operation: discarded changes are gone, and what
+was pushed stays on the server.
+
+**One change at a time, but no lost clicks.** While files are being staged, whatever is asked for next
+waits in a queue. The boxes show the wish at once (`Repository::pending`) and Git confirms it with
+the next status. Everything else is ignored while a change runs.
+
+## Reading, from disk to screen
+
+```text
+gix walk -> Layout -> Page (512 rows) -> channel -> History -> visible rows -> canvas
+     background thread              |  8 pages at most  |           UI thread
+```
+
+- **A page never changes.** It holds commits and their part of the graph, and is shared by `Arc`.
+- **The graph is laid out in one pass**, with only the open lanes in memory. Each row describes
+  all lines that cross it, so drawing needs no neighbours.
+- **A stash is one row.** Git stores it as a commit with helper commits for what was staged and for new
+  files. `Repo::stash_parts` finds them, and the history leaves them out.
+- **Cancelling is structural.** A new reading drops the receiver, the sender fails, and the walk
+  stops within one page. There are no flags or generation counters to forget.
+- **The old answer stays** until the first page of the new one is there: no flicker, no spinner.
+- **Equal `Refs` mean an equal graph**, so coming back to the window rereads only names and files.
+
+## A conflict, from Git to the result
+
+`Repo::conflicts` reads the file Git left on disk as parts: agreed lines, and conflicts with the
+exact lines of both sides. `MergeView` keeps one `Choice` per conflict: a side, both, single lines
+in the order they were picked, or text written by hand. Nothing is written until every conflict is
+decided. Then `Operation::Settle` replaces the conflicts and stages the file. It carries `Seen`, a
+fingerprint of the file the answers were given for: if another program has written the file since,
+nothing is changed and the user is told.
+
+Decisions of a file wait while another one is on the screen, for as long as the file stays the same.
+`Operation::Reopen` brings the conflicts of a settled file back.
+
+## Invariants
+
+1. The UI thread never touches the disk.
+2. Only `rgit/src/repository.rs` opens and changes repositories, one change at a time.
+3. Only `rgit-core/src/command.rs` starts `git`, without a shell. Names with a leading dash are
+   refused: a hostile repository must not be able to pass options.
+4. A background status never takes Git's locks away from the user's terminal.
+5. Rows are identified by commit id. Positions are only a hint where to look.
+6. Raw colours and pixels exist only in `rgit/src/theme.rs`.
+
+## Where new code goes
+
+| New thing | Place |
+| --- | --- |
+| A change to the repository | A variant of `Operation`. The compiler then asks for its title, command and risks. Add it to the undo test |
+| Something to read | A method of `Repo` that returns plain data, and a test on a real repository |
+| A command without a change | An action in `rgit/src/actions.rs`, with shortcut and menu entry |
+| A panel | A module in `rgit` that observes `Repository`. It keeps only view state: selection, scroll, collapsed sections |
+| A service such as GitHub | `rgit-hosting`. It must not be needed to open a repository |
+| Motion | The curves and clocks in `rgit/src/motion.rs`. A view stops asking for frames when nothing moves |
+| A button, a field, a tab | `rgit/src/controls.rs`, so that sizes agree everywhere |
+
+Split a crate off when a part has its own state and lifecycle, not because a file is long.
+
+## Speed
+
+Measured with `just measure` on 2026-12-22: release build, 12 threads, a generated repository with
+100,000 commits, 100 branches and one file in the working tree.
+
+| Step | Time | Budget |
+| --- | --- | --- |
+| Names | 12–16 ms | 50 ms |
+| First page of the history | 3–4 ms | 50 ms |
+| All 100,000 commits with their graph | 430–450 ms | 1 s |
+| Status | 50–54 ms | depends on the working tree |
+
+Scrolling is not measured yet. The target is 60 frames per second.

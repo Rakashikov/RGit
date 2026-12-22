@@ -1,0 +1,1219 @@
+//! The history: the graph with one commit per row.
+
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Bounds, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement,
+    Pixels, Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    assets::IconName,
+    canvas,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
+        input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, DropdownMenu as _},
+        v_flex,
+    },
+    div, fill, point,
+    prelude::FluentBuilder as _,
+    size, uniform_list,
+};
+use rgit_core::{Commit, ObjectId, Operation, PAGE_ROWS, Page, ResetMode};
+
+use crate::{
+    actions::{
+        self, Ask, Compare, Copy, GoToChanges, GoToHead, LIST, OpenPage, Perform, Question, Scope,
+        SelectNext, SelectPrevious, ShowOnly,
+    },
+    controls,
+    files::{files, header},
+    graph::{self, Drift, Look, Uncommitted},
+    hosting,
+    motion::{self, Charge, Wave},
+    panorama::{self, ListPlace},
+    repository::{Label, LabelKind, Repository, RepositoryEvent},
+    session, sidebar, theme, time,
+};
+
+/// Labels per row. The rest is counted, because the message matters more.
+const MAX_LABELS: usize = 3;
+/// How long rows need to reach their new places.
+const SETTLE: Duration = Duration::from_millis(450);
+/// How long the mark of the selected row needs to reach another one.
+const SLIDE: Duration = Duration::from_millis(110);
+/// How long a wave runs, and how long commits need to reach the server.
+const WAVE: Duration = Duration::from_millis(660);
+const CHARGE: Duration = Duration::from_millis(420);
+/// Rows that have to travel further than the screen is high just appear.
+const MAX_TRAVEL: usize = 30;
+/// Rows whose lanes are compared with those before a change.
+const MAX_DRIFT: usize = 400;
+/// Time between two pictures of the running line. It is slow on purpose, and costs little.
+const PULSE: Duration = Duration::from_millis(33);
+
+pub struct HistoryList {
+    repository: Entity<Repository>,
+    selected: Option<Selection>,
+    /// The row of `HEAD`, once it was read.
+    head: Option<usize>,
+    filter: Entity<InputState>,
+    /// The rows that match the filter. `None` without a filter.
+    matches: Option<Vec<usize>>,
+    /// How many rows there were when the filter was applied.
+    found_in: usize,
+    /// Commits that touch a file with the text of the filter in its path.
+    touching: HashSet<ObjectId>,
+    finding: Option<Task<()>>,
+    settling: Option<Settling>,
+    /// Where the line of commits that wait for a push is on its way, from 0 to 1.
+    phase: f32,
+    pulse: Option<Task<()>>,
+    /// The branch under the mouse. Everything else steps back.
+    highlighted: Option<usize>,
+    /// The last highlighted branch, and how much the others have stepped back.
+    dimmed: (usize, f32),
+    /// Where the mark of the selection comes from, as a list item.
+    slide: Option<(f32, Instant)>,
+    waves: Vec<(ObjectId, Instant)>,
+    /// The commit after the next reading gets a wave: it is new.
+    expects_wave: bool,
+    charge: Option<(ObjectId, ObjectId, Instant)>,
+    mouse: Option<Point<Pixels>>,
+    drawn: Instant,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    /// Where the rows were painted last.
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    _subscriptions: [Subscription; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Uncommitted,
+    /// The id is the identity. The row is where it was last seen.
+    Commit {
+        id: ObjectId,
+        row: usize,
+    },
+}
+
+pub enum HistoryEvent {
+    Selected(Selection),
+}
+
+impl EventEmitter<HistoryEvent> for HistoryList {}
+
+/// Rows on their way from where they were before the last operation.
+struct Settling {
+    since: Instant,
+    /// The row of every commit near the top before the change.
+    before: HashMap<ObjectId, Before>,
+    /// The width of the graph before the change.
+    width: Pixels,
+    /// Known as soon as the new rows are there.
+    drift: Rc<HashMap<usize, f32>>,
+}
+
+#[derive(Clone, Copy)]
+struct Before {
+    row: usize,
+    lane: u16,
+}
+
+impl Settling {
+    fn left(&self) -> f32 {
+        1. - motion::settle(motion::part(self.since.elapsed(), SETTLE))
+    }
+
+    fn drift(&self) -> Drift {
+        Drift {
+            from: self.drift.clone(),
+            left: self.left(),
+        }
+    }
+}
+
+impl HistoryList {
+    pub fn new(
+        repository: Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message, author, file or hash"));
+        let subscriptions = [
+            cx.observe(&repository, |this, repository, cx| {
+                if this.head.is_none() {
+                    this.head = head_row(repository.read(cx));
+                }
+                if this.matches.is_some() && this.found_in != repository.read(cx).history().len() {
+                    this.find(false, cx);
+                }
+                if this.selected.is_none() && repository.read(cx).refs().is_some() {
+                    this.select(0, cx);
+                }
+                this.keep_pulse(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&repository, |this, repository, event, cx| {
+                if *event == RepositoryEvent::HistoryReplaced {
+                    this.replaced(&repository, cx);
+                }
+            }),
+            cx.subscribe(&filter, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.touching.clear();
+                    this.find(true, cx);
+                }
+            }),
+        ];
+        Self {
+            repository,
+            selected: None,
+            head: None,
+            filter,
+            matches: None,
+            found_in: 0,
+            touching: HashSet::new(),
+            finding: None,
+            settling: None,
+            phase: 0.,
+            pulse: None,
+            highlighted: None,
+            dimmed: (0, 0.),
+            slide: None,
+            waves: Vec::new(),
+            expects_wave: false,
+            charge: None,
+            mouse: None,
+            drawn: Instant::now(),
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            bounds: Rc::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn selected(&self) -> Option<Selection> {
+        self.selected
+    }
+
+    /// Where the rows are now. The overview grows out of them, and goes back into them.
+    pub fn place(&self, cx: &App) -> ListPlace {
+        ListPlace {
+            bounds: self.bounds.get(),
+            offset: -self.scroll.0.borrow().base_handle.offset().y,
+            first: self.first(cx),
+        }
+    }
+
+    pub fn filter(&self) -> &Entity<InputState> {
+        &self.filter
+    }
+
+    /// The rows on the screen, if a filter hides some.
+    pub fn matches(&self) -> Option<&[usize]> {
+        self.matches.as_deref()
+    }
+
+    fn replaced(&mut self, repository: &Entity<Repository>, cx: &mut Context<Self>) {
+        let repository = repository.read(cx);
+        let history = repository.history();
+        self.head = head_row(repository);
+        let mut gone = false;
+        if let Some(Selection::Commit { id, .. }) = self.selected {
+            let row = history.row_of(id);
+            gone = row.is_none() && history.is_complete();
+            if let Some(row) = row {
+                self.selected = Some(Selection::Commit { id, row });
+            }
+        }
+        if gone {
+            self.select(0, cx);
+        }
+        if self.matches.is_some() {
+            self.find(false, cx);
+        }
+    }
+
+    /// Call before an operation: remembers where the rows are, so they can move from there.
+    pub fn expect_change(&mut self, cx: &App) {
+        if !session::settings(cx).motion {
+            return;
+        }
+        let top = graph::first_visible(&self.scroll, theme::ROW_HEIGHT);
+        let history = self.repository.read(cx).history();
+        let rows = top.saturating_sub(MAX_TRAVEL)..top + 3 * MAX_TRAVEL;
+        self.settling = Some(Settling {
+            since: Instant::now(),
+            before: rows
+                .filter_map(|row| {
+                    let (page, ix) = history.locate(row)?;
+                    let lane = page.graph.get(ix)?.lane;
+                    Some((page.commits.get(ix)?.id, Before { row, lane }))
+                })
+                .collect(),
+            width: graph::width(history.width()),
+            drift: Rc::default(),
+        });
+    }
+
+    /// Starts the movement: the new rows are there.
+    fn settle(&mut self, window: &Window) {
+        if let Some(settling) = &self.settling {
+            if settling.since.elapsed() < SETTLE {
+                window.request_animation_frame();
+            } else {
+                self.settling = None;
+            }
+        }
+    }
+
+    pub fn change_arrived(&mut self, cx: &mut Context<Self>) {
+        if let Some(settling) = &mut self.settling {
+            settling.since = Instant::now();
+            let history = self.repository.read(cx).history();
+            let mut drift = HashMap::new();
+            for row in 0..history.len().min(MAX_DRIFT) {
+                let Some((page, ix)) = history.locate(row) else {
+                    break;
+                };
+                let (Some(commit), Some(place)) = (page.commits.get(ix), page.graph.get(ix)) else {
+                    continue;
+                };
+                if let Some(before) = settling.before.get(&commit.id) {
+                    let lanes = f32::from(before.lane) - f32::from(place.lane);
+                    drift.entry(place.color.index()).or_insert(lanes);
+                }
+            }
+            settling.drift = Rc::new(drift);
+            cx.notify();
+        }
+        if std::mem::take(&mut self.expects_wave) {
+            let refs = self.repository.read(cx).refs();
+            if let Some(head) = refs.and_then(|refs| refs.head.id()) {
+                self.waves.push((head, Instant::now()));
+            }
+        }
+    }
+
+    /// The graph answers to what was done.
+    pub fn performed(&mut self, operation: &Operation, cx: &mut Context<Self>) {
+        if !session::settings(cx).motion {
+            return;
+        }
+        match operation {
+            Operation::Push { .. } => {
+                let repository = self.repository.read(cx);
+                let history = repository.history();
+                let head = repository.refs().and_then(|refs| refs.head.id());
+                // The rows are still those from before: this is where the server has stopped.
+                let known = (0..history.len().min(MAX_TRAVEL * 4))
+                    .filter_map(|ix| history.commit(ix))
+                    .find(|commit| commit.is_current && commit.is_published);
+                if let (Some(head), Some(known)) = (head, known) {
+                    self.charge = Some((known.id, head, Instant::now()));
+                }
+            }
+            Operation::Fetch | Operation::Stage { .. } | Operation::Unstage { .. } => {}
+            _ => self.expects_wave = true,
+        }
+        cx.notify();
+    }
+
+    /// The branch under the mouse: only beside the graph, never while reading the list.
+    fn line_at(&self, at: Point<Pixels>, cx: &App) -> Option<usize> {
+        let history = self.repository.read(cx).history();
+        let lanes = if self.matches.is_some() {
+            1
+        } else {
+            history.width()
+        };
+        let bounds = self.bounds.get();
+        if at.x > bounds.left() + graph::width(lanes) {
+            return None;
+        }
+        let offset = self.scroll.0.borrow().base_handle.offset().y;
+        let place = (at.y - bounds.top() - offset) / theme::ROW_HEIGHT;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a row on the screen"
+        )]
+        let row = self.row_at(place.max(0.) as usize, cx)?;
+        let (page, in_page) = history.locate(row)?;
+        Some(page.graph.get(in_page)?.color.index())
+    }
+
+    /// Where a commit is on the screen.
+    fn node_at(&self, id: ObjectId, cx: &App) -> Option<Point<Pixels>> {
+        let history = self.repository.read(cx).history();
+        let row = history.row_of(id)?;
+        let (page, in_page) = history.locate(row)?;
+        let node = page.graph.get(in_page)?;
+        let drift = self.settling.as_ref().map(Settling::drift);
+        let drift = drift.unwrap_or_default().of(node.color.index());
+        let place = self.place(cx);
+        #[expect(clippy::cast_precision_loss, reason = "a row near the screen")]
+        let y = theme::ROW_HEIGHT * ((row + place.first) as f32 + 0.5) - place.offset;
+        Some(point(
+            place.bounds.left() + theme::LANE_WIDTH * (f32::from(node.lane) + 0.75) + drift,
+            place.bounds.top() + y,
+        ))
+    }
+
+    /// One step of everything that moves by itself.
+    fn animate(&mut self, window: &Window, cx: &App) -> (Vec<Wave>, Option<Charge>) {
+        let passed = self.drawn.elapsed().as_secs_f32().min(0.05);
+        self.drawn = Instant::now();
+        if let Some(highlighted) = self.highlighted {
+            self.dimmed.0 = highlighted;
+        }
+        let wanted = if self.highlighted.is_some() { 1. } else { 0. };
+        let mut goes_on = motion::approach(&mut self.dimmed.1, wanted, passed, 10., cx);
+        if self
+            .slide
+            .is_some_and(|(_, since)| since.elapsed() >= SLIDE)
+        {
+            self.slide = None;
+        }
+        if let Some((_, head, since)) = self.charge
+            && since.elapsed() >= CHARGE
+        {
+            self.charge = None;
+            self.waves.push((head, Instant::now()));
+        }
+        self.waves.retain(|(_, since)| since.elapsed() < WAVE);
+        goes_on |= self.slide.is_some() || self.charge.is_some() || !self.waves.is_empty();
+        if goes_on {
+            window.request_animation_frame();
+        }
+        let waves = self.waves.iter().filter_map(|(id, since)| {
+            Some(Wave {
+                center: self.node_at(*id, cx)?,
+                part: motion::part(since.elapsed(), WAVE),
+            })
+        });
+        let charge = self.charge.and_then(|(from, to, since)| {
+            Some(Charge {
+                from: self.node_at(from, cx)?,
+                to: self.node_at(to, cx)?,
+                part: panorama::ease(motion::part(since.elapsed(), CHARGE)),
+            })
+        });
+        (waves.collect(), charge)
+    }
+
+    /// The mark of the selected row, on its way from the last one.
+    fn mark(&self, cx: &App) -> Option<f32> {
+        #[expect(clippy::cast_precision_loss, reason = "a row on the screen")]
+        let to = self.selected_ix(cx)? as f32;
+        Some(match self.slide {
+            Some((from, since)) => {
+                let part = motion::settle(motion::part(since.elapsed(), SLIDE));
+                from + (to - from) * part
+            }
+            None => to,
+        })
+    }
+
+    /// How far, in rows, a commit still is from its place. New commits come from above.
+    fn travel(&self, id: ObjectId, row: usize) -> f32 {
+        let Some(settling) = &self.settling else {
+            return 0.;
+        };
+        let before = settling.before.get(&id).map(|before| before.row);
+        let distance = match before {
+            Some(before) if before.abs_diff(row) > MAX_TRAVEL => 0.,
+            #[expect(clippy::cast_precision_loss, reason = "at most MAX_TRAVEL")]
+            Some(before) if before > row => (before - row) as f32,
+            #[expect(clippy::cast_precision_loss, reason = "at most MAX_TRAVEL")]
+            Some(before) => -((row - before) as f32),
+            None if row < 3 => -1.,
+            None => 0.,
+        };
+        distance * settling.left()
+    }
+
+    /// A commit that has just come in is not quite there yet.
+    fn presence(&self, id: ObjectId, row: usize) -> f32 {
+        match &self.settling {
+            Some(settling) if row < 3 && !settling.before.contains_key(&id) => 1. - settling.left(),
+            _ => 1.,
+        }
+    }
+
+    /// Commits that wait for a push run along their line, as long as somebody can see it.
+    fn keep_pulse(&mut self, cx: &mut Context<Self>) {
+        let ahead = self.repository.read(cx).divergence();
+        let is_needed =
+            ahead.is_some_and(|divergence| divergence.ahead > 0) && session::settings(cx).motion;
+        if !is_needed {
+            self.pulse = None;
+        } else if self.pulse.is_none() {
+            self.pulse = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(PULSE).await;
+                    let updated = this.update(cx, |this, cx| {
+                        let is_visible = motion::is_awake(cx)
+                            && graph::first_visible(&this.scroll, theme::ROW_HEIGHT) < MAX_TRAVEL;
+                        if is_visible {
+                            this.phase = (this.phase + 0.06) % 1.;
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Selects the commit and scrolls to it. Does nothing while it was not read yet.
+    pub fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.repository.read(cx).history().row_of(id) else {
+            return;
+        };
+        let is_hidden = self
+            .matches
+            .as_ref()
+            .is_some_and(|matches| matches.binary_search(&row).is_err());
+        if is_hidden {
+            self.filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.matches = None;
+        }
+        self.selected = Some(Selection::Commit { id, row });
+        self.scroll_to_selected(ScrollStrategy::Center, cx);
+        self.announce(cx);
+    }
+
+    pub fn go_to_changes(&mut self, cx: &mut Context<Self>) {
+        self.selected = Some(Selection::Uncommitted);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.announce(cx);
+    }
+
+    fn scroll_to_selected(&self, strategy: ScrollStrategy, cx: &App) {
+        if let Some(ix) = self.selected_ix(cx) {
+            self.scroll.scroll_to_item(ix, strategy);
+        }
+    }
+
+    fn selected_ix(&self, cx: &App) -> Option<usize> {
+        let first = self.first(cx);
+        match self.selected? {
+            Selection::Uncommitted => Some(0),
+            Selection::Commit { row, .. } => match &self.matches {
+                Some(matches) => matches.binary_search(&row).ok(),
+                None => Some(row + first),
+            },
+        }
+    }
+
+    /// Moves the selection by `delta` rows and keeps it visible.
+    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(last) = self.len(cx).checked_sub(1) else {
+            return;
+        };
+        let ix = self
+            .selected_ix(cx)
+            .map_or(0, |ix| ix.saturating_add_signed(delta).min(last));
+        self.select(ix, cx);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let selected = if ix < self.first(cx) {
+            Some(Selection::Uncommitted)
+        } else {
+            self.row_at(ix, cx).and_then(|row| {
+                let commit = self.repository.read(cx).history().commit(row)?;
+                Some(Selection::Commit { id: commit.id, row })
+            })
+        };
+        if let Some(selected) = selected {
+            let from = self.mark(cx).filter(|_| session::settings(cx).motion);
+            self.slide = from.map(|from| (from, Instant::now()));
+            self.selected = Some(selected);
+            self.announce(cx);
+        }
+    }
+
+    fn announce(&mut self, cx: &mut Context<Self>) {
+        if let Some(selected) = self.selected {
+            cx.emit(HistoryEvent::Selected(selected));
+        }
+        cx.notify();
+    }
+
+    /// The history row of list item `ix`.
+    fn row_at(&self, ix: usize, cx: &App) -> Option<usize> {
+        match &self.matches {
+            Some(matches) => matches.get(ix).copied(),
+            None => ix.checked_sub(self.first(cx)),
+        }
+    }
+
+    /// Items before the first commit: the uncommitted changes, unless a filter is set.
+    fn first(&self, cx: &App) -> usize {
+        usize::from(self.matches.is_none() && self.repository.read(cx).refs().is_some())
+    }
+
+    fn len(&self, cx: &App) -> usize {
+        match &self.matches {
+            Some(matches) => matches.len(),
+            None => self.first(cx) + self.repository.read(cx).history().len(),
+        }
+    }
+
+    fn find(&mut self, with_files: bool, cx: &mut Context<Self>) {
+        let text = self.filter.read(cx).value().trim().to_lowercase();
+        if text.is_empty() {
+            self.matches = None;
+            self.finding = None;
+            self.scroll_to_selected(ScrollStrategy::Center, cx);
+            cx.notify();
+            return;
+        }
+        let pages: Vec<_> = self.repository.read(cx).history().pages().to_vec();
+        self.found_in = self.repository.read(cx).history().len();
+        let touching = std::mem::take(&mut self.touching);
+        let files = with_files.then(|| {
+            let text = text.clone();
+            self.repository
+                .read(cx)
+                .read(move |repo| repo.commits_touching(&text), cx)
+        });
+        self.finding = Some(cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let look = |touching: HashSet<ObjectId>| {
+                let (pages, text) = (pages.clone(), text.clone());
+                executor.spawn(async move {
+                    let matches = find_rows(&pages, &text, &touching);
+                    (matches, touching)
+                })
+            };
+            let (matches, touching) = look(touching).await;
+            let is_alive = this.update(cx, |this, cx| {
+                this.matches = Some(matches);
+                this.touching = touching;
+                cx.notify();
+            });
+            // Git needs longer to look into every commit, so its answers come second.
+            let Some(files) = files.filter(|_| is_alive.is_ok()) else {
+                return;
+            };
+            if let Ok(ids) = files.await
+                && !ids.is_empty()
+            {
+                let (matches, touching) = look(ids.into_iter().collect()).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.matches = Some(matches);
+                    this.touching = touching;
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let repository = self.repository.read(cx);
+        let history = repository.history();
+        let is_filtered = self.matches.is_some();
+        let has_changes = !repository.status().is_clean() || repository.progress().is_some();
+        let mut graph_width = graph::width(if is_filtered { 1 } else { history.width() });
+        let mut drift = Drift::default();
+        if let Some(settling) = self.settling.as_ref().filter(|_| !is_filtered) {
+            drift = settling.drift();
+            graph_width += (settling.width - graph_width) * drift.left;
+        }
+        let now = time::now();
+        let current = repository
+            .refs()
+            .and_then(|refs| refs.head.branch())
+            .map(SharedString::new);
+        range
+            .filter_map(|ix| {
+                let Some(row) = self.row_at(ix, cx) else {
+                    return Some(self.render_uncommitted(ix, has_changes, graph_width, cx));
+                };
+                let (page, ix_in_page) = history.locate(row)?;
+                let commit = page.commits.get(ix_in_page)?;
+                let line = page.graph.get(ix_in_page)?.color.index();
+                let uncommitted = match self.head {
+                    _ if !has_changes || is_filtered => Uncommitted::None,
+                    Some(head) if row > head => Uncommitted::None,
+                    Some(head) if row == head => Uncommitted::Ends,
+                    _ => Uncommitted::Through,
+                };
+                let selection = Selection::Commit { id: commit.id, row };
+                let is_selected = self.selected == Some(selection);
+                let look = Look {
+                    uncommitted,
+                    is_selected,
+                    is_alone: is_filtered,
+                    phase: self.pulse.as_ref().map(|_| self.phase),
+                    highlighted: (self.dimmed.1 > 0.).then_some(self.dimmed),
+                    files: repository.size_of(commit.id),
+                    drift: drift.clone(),
+                };
+                let id = SharedString::from(commit.id.to_string()).into();
+                let colors = cx.theme();
+                let is_dim = !commit.is_current;
+                let element = self
+                    .render_row(id, ix, selection, cx)
+                    .relative()
+                    .top(theme::ROW_HEIGHT * self.travel(commit.id, row))
+                    .opacity(self.presence(commit.id, row))
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_none()
+                            .w(graph_width)
+                            .overflow_hidden()
+                            .child(graph::row(page.clone(), ix_in_page, look)),
+                    )
+                    .children(render_labels(repository.labels(commit.id), line, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .when(is_dim, |text| text.text_color(colors.muted_foreground))
+                            .child(SharedString::from(commit.summary.to_string())),
+                    )
+                    .children(render_details(
+                        commit,
+                        now,
+                        self.bounds.get().size.width,
+                        cx,
+                    ));
+                Some(commit_menu(element, commit, repository, current.clone()).into_any_element())
+            })
+            .collect()
+    }
+
+    fn render_uncommitted(
+        &self,
+        ix: usize,
+        has_changes: bool,
+        graph_width: gpui_kit::Pixels,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let repository = self.repository.read(cx);
+        let count = repository.status().files.len();
+        let colors = cx.theme();
+        let title: SharedString = match repository.progress() {
+            Some(progress) => format!("{} in progress", progress.title()).into(),
+            None if has_changes => "Uncommitted changes".into(),
+            None => "Nothing to commit".into(),
+        };
+        self.render_row("uncommitted".into(), ix, Selection::Uncommitted, cx)
+            .child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .w(graph_width)
+                    .when(has_changes, |graph| {
+                        let is_selected = self.selected == Some(Selection::Uncommitted);
+                        graph.child(graph::uncommitted_row(is_selected, self.phase))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .when(!has_changes, |text| {
+                        text.text_color(colors.muted_foreground)
+                    })
+                    .child(title),
+            )
+            .when(count > 0, |row| {
+                row.child(
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(files(count)),
+                )
+            })
+            .context_menu(|menu, _, _| menu.menu("Stash Changes…", Box::new(Ask(Question::Stash))))
+            .into_any_element()
+    }
+
+    fn render_row(
+        &self,
+        id: ElementId,
+        ix: usize,
+        selection: Selection,
+        cx: &Context<Self>,
+    ) -> impl StatefulInteractiveElement + ParentElement + gpui_kit::Styled + IntoElement + use<>
+    {
+        h_flex()
+            .id(id)
+            .test_support()
+            .w_full()
+            .h(theme::ROW_HEIGHT)
+            .pr_3()
+            .gap_2()
+            .pl_0p5()
+            .when(self.selected != Some(selection), |row| {
+                row.hover(|row| row.bg(cx.theme().list_hover))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus.focus(window, cx);
+                this.select(ix, cx);
+            }))
+    }
+
+    fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let repository = self.repository.read(cx);
+        let scope = repository.scope().clone();
+        let label: SharedString = match &scope {
+            Scope::All => "All branches".into(),
+            Scope::Current => "Current branch".into(),
+            Scope::Branch(name) => name.clone().into(),
+        };
+        let found = self.matches.as_ref().map(Vec::len);
+        header(cx)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.filter)
+                        .h(theme::FILTER_HEIGHT)
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                ),
+            )
+            .children(found.map(|count| {
+                div()
+                    .flex_none()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{count} found"))
+            }))
+            .child(
+                controls::tool("scope")
+                    .h(theme::FILTER_HEIGHT)
+                    .text_color(cx.theme().muted_foreground)
+                    .label(label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let menu = menu
+                            .menu_with_check(
+                                "All Branches",
+                                scope == Scope::All,
+                                Box::new(ShowOnly(Scope::All)),
+                            )
+                            .menu_with_check(
+                                "Current Branch",
+                                scope == Scope::Current,
+                                Box::new(ShowOnly(Scope::Current)),
+                            );
+                        match &scope {
+                            Scope::Branch(name) => menu.menu_with_check(
+                                name.clone(),
+                                true,
+                                Box::new(ShowOnly(scope.clone())),
+                            ),
+                            _ => menu,
+                        }
+                    }),
+            )
+    }
+}
+
+/// Rows whose commit contains `text`, or is one of `touching`.
+fn find_rows(pages: &[Arc<Page>], text: &str, touching: &HashSet<ObjectId>) -> Vec<usize> {
+    let is_hash = text.len() >= 4 && text.chars().all(|c| c.is_ascii_hexdigit());
+    let has = |commit: &Commit| {
+        commit.summary.to_lowercase().contains(text)
+            || commit.author.to_lowercase().contains(text)
+            || is_hash && commit.id.to_string().starts_with(text)
+            || touching.contains(&commit.id)
+    };
+    pages
+        .iter()
+        .enumerate()
+        .flat_map(|(page_ix, page)| {
+            let rows = page.commits.iter().enumerate();
+            rows.map(move |(ix, commit)| (page_ix * PAGE_ROWS + ix, commit))
+        })
+        .filter(|(_, commit)| has(commit))
+        .map(|(row, _)| row)
+        .collect()
+}
+
+fn head_row(repository: &Repository) -> Option<usize> {
+    repository.history().row_of(repository.refs()?.head.id()?)
+}
+
+/// `line` is the colour of the branch in the graph, which its name shares.
+fn render_labels(labels: &[Label], line: usize, cx: &App) -> Vec<AnyElement> {
+    let colors = cx.theme();
+    let color = theme::branch(line);
+    let chip = || {
+        h_flex()
+            .min_w_8()
+            .max_w_48()
+            .gap_1()
+            .px_1p5()
+            .rounded(theme::CHIP_RADIUS)
+            .border_1()
+            .border_color(colors.transparent)
+            .text_size(theme::SMALL_TEXT)
+            .font_medium()
+    };
+    let hidden = labels.len().saturating_sub(MAX_LABELS);
+    labels
+        .iter()
+        .take(MAX_LABELS)
+        .map(|label| {
+            let (chip, icon) = match label.kind {
+                LabelKind::Current => (
+                    chip()
+                        .bg(colors.primary)
+                        .text_color(colors.primary_foreground),
+                    None,
+                ),
+                LabelKind::Branch => (chip().bg(color.opacity(0.2)).text_color(color), None),
+                LabelKind::Remote => (
+                    chip().border_color(color.opacity(0.4)).text_color(color),
+                    Some(IconName::Cloud),
+                ),
+                LabelKind::Tag => (
+                    chip()
+                        .border_color(colors.input)
+                        .text_color(colors.muted_foreground),
+                    Some(IconName::Tag),
+                ),
+                LabelKind::Stash => (
+                    chip()
+                        .border_dashed()
+                        .border_color(color.opacity(0.6))
+                        .text_color(color),
+                    Some(IconName::Archive),
+                ),
+            };
+            chip.children(icon.map(|icon| Icon::new(icon).xsmall()))
+                .child(div().min_w_0().truncate().child(label.name.clone()))
+                .into_any_element()
+        })
+        .chain((hidden > 0).then(|| {
+            chip()
+                .text_color(colors.muted_foreground)
+                .child(format!("+{hidden}"))
+                .into_any_element()
+        }))
+        .collect()
+}
+
+/// Who, which and when. A narrow list keeps only the last of them.
+fn render_details(commit: &Commit, now: i64, width: Pixels, cx: &App) -> Vec<gpui_kit::Div> {
+    let colors = cx.theme();
+    let column = || {
+        div()
+            .flex_none()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(colors.muted_foreground)
+    };
+    let is_known = width > Pixels::ZERO;
+    let author = !is_known || width >= theme::AUTHOR_FROM;
+    let hash = !is_known || width >= theme::HASH_FROM;
+    let columns = [
+        author.then(|| {
+            column()
+                .w(theme::AUTHOR_WIDTH)
+                .text_sm()
+                .truncate()
+                .child(SharedString::from(commit.author.clone()))
+        }),
+        hash.then(|| {
+            column()
+                .w(theme::HASH_WIDTH)
+                .font_family(colors.mono_font_family.clone())
+                .child(commit.id.to_hex_with_len(7).to_string())
+        }),
+        Some(
+            column()
+                .w(theme::AGE_WIDTH)
+                .text_sm()
+                .whitespace_nowrap()
+                .text_right()
+                .child(time::age(commit.time, now)),
+        ),
+    ];
+    columns.into_iter().flatten().collect()
+}
+
+fn commit_menu(
+    row: impl ParentElement + gpui_kit::Styled + StatefulInteractiveElement + IntoElement + 'static,
+    commit: &Commit,
+    repository: &Repository,
+    current: Option<SharedString>,
+) -> impl IntoElement {
+    let id = commit.id;
+    let is_merge = commit.parents.len() > 1;
+    let (is_current, is_published) = (commit.is_current, commit.is_published);
+    let summary = commit.summary.clone();
+    let parent = commit.parents.first().copied();
+    let is_paused = repository.progress().is_some();
+    let head = repository.refs().and_then(|refs| refs.head.id());
+    let is_head = head == Some(id);
+    let labels = repository.labels(id).to_vec();
+    let service = hosting::project_of(repository).map(|project| project.service.name());
+    let stash = repository.stashes().iter().find(|stash| stash.id == id);
+    let stash = stash.map(|stash| stash.index);
+    row.context_menu(move |menu, window, cx| {
+        if let Some(index) = stash {
+            return sidebar::stash_menu(menu, id, index);
+        }
+        let short = SharedString::from(id.to_hex_with_len(7).to_string());
+        let mut menu = menu;
+        for label in labels
+            .iter()
+            .filter(|label| label.kind == LabelKind::Branch)
+        {
+            menu = menu.menu(
+                format!("Switch to {}", label.name),
+                Box::new(Perform(Operation::Switch {
+                    branch: label.name.to_string(),
+                })),
+            );
+        }
+        let menu = menu
+            .menu_with_enable(
+                "Check Out This Commit",
+                Box::new(Perform(Operation::Checkout { commit: id })),
+                !is_paused,
+            )
+            .menu(
+                "New Branch Here…",
+                Box::new(Ask(Question::NewBranch { at: id })),
+            )
+            .menu("New Tag Here…", Box::new(Ask(Question::NewTag { at: id })))
+            .separator();
+        let menu = match current.clone() {
+            Some(current) if !is_paused => menu
+                .menu_with_enable(
+                    format!("Merge into {current}"),
+                    Box::new(Perform(Operation::Merge {
+                        branch: id.to_string(),
+                    })),
+                    !is_current,
+                )
+                .menu_with_enable(
+                    format!("Rebase {current} onto This"),
+                    Box::new(Perform(Operation::Rebase {
+                        onto: id.to_string(),
+                    })),
+                    !is_head,
+                )
+                .menu_with_enable(
+                    "Cherry-Pick",
+                    Box::new(Perform(Operation::CherryPick {
+                        commit: id,
+                        is_merge,
+                    })),
+                    !is_current,
+                )
+                .menu(
+                    "Revert",
+                    Box::new(Perform(Operation::Revert {
+                        commit: id,
+                        is_merge,
+                    })),
+                )
+                .separator()
+                .menu_with_enable(
+                    if is_published {
+                        "Edit Message (Already Pushed)…"
+                    } else {
+                        "Edit Message…"
+                    },
+                    Box::new(Ask(Question::EditMessage { commit: id })),
+                    is_current && !is_merge,
+                )
+                .menu_with_enable(
+                    "Rearrange Commits from Here…",
+                    Box::new(Ask(Question::Rearrange { from: id })),
+                    is_current && !is_merge,
+                )
+                .submenu(
+                    format!("Reset {current} to Here"),
+                    window,
+                    cx,
+                    move |menu, _, _| {
+                        let reset = |mode| Box::new(Perform(Operation::Reset { to: id, mode }));
+                        menu.menu("Keep Changes Staged", reset(ResetMode::Soft))
+                            .menu("Keep Changes", reset(ResetMode::Mixed))
+                            .menu("Discard Changes…", reset(ResetMode::Hard))
+                    },
+                )
+                .separator(),
+            _ => menu,
+        };
+        let menu = match head.filter(|_| !is_head) {
+            Some(head) => menu.menu(
+                "Compare with Current Branch",
+                Box::new(Compare {
+                    from: (id, short.clone()),
+                    to: (head, current.clone().unwrap_or_else(|| "HEAD".into())),
+                }),
+            ),
+            None => menu,
+        };
+        let menu = match parent {
+            Some(_) => menu,
+            None => menu.label("The first commit"),
+        };
+        let menu = match service.filter(|_| is_published) {
+            Some(service) => menu.menu(
+                format!("Open on {service}"),
+                Box::new(OpenPage(actions::Page::Commit(id))),
+            ),
+            None => menu,
+        };
+        menu.menu("Copy Hash", Box::new(Copy::new(id.to_string())))
+            .menu("Copy Message", Box::new(Copy::new(&*summary)))
+    })
+}
+
+impl Focusable for HistoryList {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for HistoryList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.settle(window);
+        let count = self.len(cx);
+        let repository = self.repository.read(cx);
+        let is_empty = self.matches.as_ref().is_some_and(Vec::is_empty);
+        let is_filtered = self.matches.is_some();
+        let pages = repository.history().pages().to_vec();
+        let selected = self.selected_ix(cx);
+        let first = self.first(cx);
+        let bounds = self.bounds.clone();
+        let (waves, charge) = self.animate(window, cx);
+        let place = self.place(cx);
+        let lanes = self.repository.read(cx).history().width();
+        let field = graph::width(if is_filtered { 1 } else { lanes }) + theme::FIELD_EDGE;
+        let mark = self.mark(cx);
+        let (back, line) = (cx.theme().list_active, cx.theme().list_active_border);
+        let scroll = self.scroll.clone();
+        v_flex()
+            .size_full()
+            .key_context(LIST)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &GoToChanges, _, cx| this.go_to_changes(cx)))
+            .on_action(cx.listener(|this, _: &GoToHead, window, cx| {
+                let head = this
+                    .repository
+                    .read(cx)
+                    .refs()
+                    .and_then(|refs| refs.head.id());
+                if let Some(head) = head {
+                    this.reveal(head, window, cx);
+                }
+            }))
+            .child(self.render_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .id("rows")
+                            .overflow_hidden()
+                            .child(
+                                canvas(move |at, _, _| bounds.set(at), |_, (), _, _| ())
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                this.mouse = Some(event.position);
+                                this.highlighted = this.line_at(event.position, cx);
+                                cx.notify();
+                            }))
+                            .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
+                                if !is_over {
+                                    this.mouse = None;
+                                    this.highlighted = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(motion::field(
+                                field,
+                                place.offset,
+                                self.mouse.filter(|_| session::settings(cx).motion),
+                                waves.clone(),
+                            ))
+                            .children(mark.map(|row| {
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, (), window, _| {
+                                        let offset = scroll.0.borrow().base_handle.offset().y;
+                                        let top = bounds.top() + theme::ROW_HEIGHT * row + offset;
+                                        let place = Bounds::new(
+                                            point(bounds.left(), top),
+                                            size(bounds.size.width, theme::ROW_HEIGHT),
+                                        );
+                                        window.paint_quad(fill(place, back));
+                                        let edge = size(theme::MARK_WIDTH, theme::ROW_HEIGHT);
+                                        let edge = Bounds::new(place.origin, edge);
+                                        window.paint_quad(fill(edge, line));
+                                    },
+                                )
+                                .absolute()
+                                .size_full()
+                            }))
+                            .child(
+                                uniform_list(
+                                    "history",
+                                    count,
+                                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
+                                )
+                                .track_scroll(&self.scroll)
+                                .size_full(),
+                            )
+                            .child(motion::lights(waves, charge))
+                            .when(is_empty, |list| {
+                                list.child(
+                                    v_flex()
+                                        .absolute()
+                                        .size_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("No commit matches"),
+                                )
+                            }),
+                    )
+                    .when(!is_filtered, |row| {
+                        row.child(graph::map(pages, self.scroll.clone(), first, selected))
+                    }),
+            )
+    }
+}

@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rakashikov/RGit"
+publish = false
+
+[workspace.dependencies]
+rgit-core = { path = "crates/rgit-core" }
+rgit-hosting = { path = "crates/rgit-hosting" }
+rgit-graph = { path = "crates/rgit-graph" }
+
+async-channel = "2.5"
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "revision", "max-performance"] }
+gpui-kit = "1.1.0"
+# The session file. Both are in the tree already, through GPUI.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# GitHub, GitLab and Gitea. Blocking and small; uses the certificates of the system.
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+# Letters as shapes, for names that lean in the overview. In the tree already, through GPUI.
+skrifa = "0.50"
+
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+expect_used = "warn"
+panic = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+# A silenced lint always carries `reason = "..."`.
+allow_attributes_without_reason = "warn"
+
+# Our code builds fast, dependencies are optimised: a debug build of the UI stays smooth.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+# `just profile`: release speed with symbols for a profiler.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

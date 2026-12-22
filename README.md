@@ -1,0 +1,91 @@
+# RGit
+
+A fast desktop Git client built around a live branch graph. Written in Rust, drawn on the GPU
+with [GPUI](https://gpui-kit.com).
+
+![The main window: branch graph, changed files and a diff](docs/images/window.png)
+
+> RGit is young. It works on local repositories and is developed on Windows. There are no
+> ready-made builds yet.
+
+## What it does
+
+- **Branch graph first.** History, branches and uncommitted work in one picture. A hollow commit
+  is only on your computer, a dashed one is not committed yet.
+- **Commit exactly what you want.** Stage files, blocks or single lines, amend, commit and push.
+- **Undo for Git.** Commits, merges, rebases, resets and deleted branches can be taken back. When
+  something would be lost for good, RGit says what before it starts.
+- **Conflicts without markers.** Both versions side by side, the result below. Take a version, both
+  or single lines, or write your own.
+- **Rewrite history.** Reorder, squash, reword and drop commits.
+- **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
+- **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
+  sign-ins work as in the terminal. The command log shows every command.
+
+| Conflicts | Overview |
+| --- | --- |
+| ![Two versions of a file and the result](docs/images/merge.png) | ![All branches along a time line](docs/images/overview.png) |
+
+## Build it
+
+You need:
+
+- Windows 10 or 11 and [Git](https://git-scm.com)
+- [Rust](https://rustup.rs); the right version is installed by itself
+- Visual Studio Build Tools with the C++ workload, the Windows SDK and CMake
+
+```powershell
+git clone https://github.com/Rakashikov/RGit.git
+cd RGit
+cargo run --release -p rgit -- "C:\path\to\repository"
+```
+
+Without a path RGit opens the tabs of the last time, or the start screen.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+K` | Search or run a command |
+| `Ctrl+O` | Open a repository |
+| `Ctrl+F` | Find in the history |
+| `Ctrl+Enter` | Commit |
+| `Ctrl+Shift+P` / `Ctrl+Shift+L` | Push / pull |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `G` | Overview |
+| `F1` | All shortcuts |
+
+## Known limits
+
+- Sign-in and pull requests for GitHub and GitLab are written, but not yet tested with real accounts.
+- Bitbucket and Azure DevOps only open their pages in the browser.
+- macOS and Linux are untested.
+
+## Working on RGit
+
+[just](https://just.systems), [cargo-nextest](https://nexte.st) and
+[cargo-deny](https://embarkstudios.github.io/cargo-deny/) run the checks:
+
+```powershell
+just check   # format, lints, tests, licences and known vulnerabilities
+just test    # only the tests
+```
+
+| Crate | Role |
+| --- | --- |
+| `crates/rgit` | The window |
+| `crates/rgit-core` | Reads repositories, changes them and takes changes back |
+| `crates/rgit-graph` | Turns commits into lanes and lines |
+| `crates/rgit-hosting` | GitHub, GitLab and other services |
+
+Start with [the architecture](docs/architecture.md). [Design rules](docs/design.md) and
+[decisions](docs/decisions) explain the rest.
+
+## Licence
+
+Either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+
+The Geist fonts are under the [SIL Open Font License 1.1](crates/rgit/assets/fonts/OFL.txt).
+
+Unless you state otherwise, any contribution you submit for inclusion in RGit is licensed as
+above, without additional terms.
