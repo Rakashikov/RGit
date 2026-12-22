@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="RGit">
+  <rect x="6" y="6" width="244" height="244" rx="56" fill="#0b0d12" stroke="#fff" stroke-opacity=".18" stroke-width="4"/>
+  <g transform="translate(0 -1)">
+    <g fill="none" stroke-width="18" stroke-linecap="round">
+      <path d="M84 62h52a36 36 0 0 1 0 72H84M118 134c38 0 54 18 54 62" stroke="#a897ff"/>
+      <path d="M84 62v134" stroke="#6fd6ff"/>
+    </g>
+    <g fill="#6fd6ff"><circle cx="84" cy="62" r="20"/><circle cx="84" cy="134" r="20"/><circle cx="84" cy="196" r="20"/></g>
+    <circle cx="172" cy="196" r="20" fill="#a897ff"/><circle cx="172" cy="196" r="9" fill="#0b0d12"/>
+  </g>
+</svg>

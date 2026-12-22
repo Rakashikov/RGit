@@ -1,3 +1,5 @@
+<img src="crates/rgit/assets/rgit.svg" width="72" alt="">
+
 # RGit
 
 A fast desktop Git client built around a live branch graph. Written in Rust, drawn on the GPU
@@ -15,10 +17,13 @@ with [GPUI](https://gpui-kit.com).
 - **Commit exactly what you want.** Stage files, blocks or single lines, amend, commit and push.
 - **Undo for Git.** Commits, merges, rebases, resets and deleted branches can be taken back. When
   something would be lost for good, RGit says what before it starts.
-- **Conflicts without markers.** Both versions side by side, the result below. Take a version, both
-  or single lines, or write your own.
+- **Conflicts without markers.** Both files side by side, the result below, all at the same place.
+  See what each side has changed, take a version, both or single lines, or write your own.
 - **Rewrite history.** Reorder, squash, reword and drop commits.
 - **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
+- **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
+  files, the diff in full height and the message below it. Switch in the settings.
+- **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
 - **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
   sign-ins work as in the terminal. The command log shows every command.
 
@@ -49,9 +54,12 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+K` | Search or run a command |
 | `Ctrl+O` | Open a repository |
 | `Ctrl+F` | Find in the history |
-| `Ctrl+Enter` | Commit |
+| `Shift+click` / `Ctrl+click` | Select several files |
+| `Space` / `Shift+Space` | Stage or unstage the selected files / all files |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` | Commit / commit and push |
 | `Ctrl+Shift+P` / `Ctrl+Shift+L` | Push / pull |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| Hold `Shift` | Buttons offer more: Stage all, Commit and push, Push tags, Redo |
 | `G` | Overview |
 | `F1` | All shortcuts |
 

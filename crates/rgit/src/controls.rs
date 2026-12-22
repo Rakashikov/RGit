@@ -1,20 +1,50 @@
 //! The few controls everything is built from, in the sizes of the design.
 
 use gpui_kit::{
-    App, ClickEvent, ElementId, ParentElement as _, SharedString, Styled as _, Window,
+    App, ClickEvent, ElementId, IntoElement, ParentElement as _, RenderOnce, SharedString,
+    Styled as _, Window,
     component::{
-        ActiveTheme as _, StyledExt as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, Disableable as _, StyledExt as _,
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
     },
+    div, fill,
     prelude::FluentBuilder as _,
 };
 
-use crate::theme;
+use crate::{motion::Slider, theme};
 
 /// A quiet button in a bar: only its icon and word, until the mouse is over it.
 pub fn tool(id: impl Into<ElementId>) -> Button {
     Button::new(id).ghost().h(theme::CONTROL_HEIGHT).px_2p5()
+}
+
+/// Shift is held: buttons offer their bigger step, such as "Stage all" instead of "Stage".
+/// Capital letters in a commit message do not count, until the mouse moves.
+pub fn has_shift(window: &Window) -> bool {
+    window.modifiers().shift && !window.last_input_was_keyboard()
+}
+
+/// Words in the accent that do something where they stand.
+pub fn text(id: impl Into<ElementId>, is_enabled: bool, cx: &App) -> Button {
+    tool(id)
+        .h(theme::FILTER_HEIGHT)
+        .px_2()
+        .disabled(!is_enabled)
+        .when(is_enabled, |button| button.text_color(cx.theme().link))
+}
+
+/// Lights a button up: it is switched on, or there is something for it to do.
+pub fn lit(button: Button, cx: &App) -> Button {
+    // A variant of its own: the mouse makes it brighter, and does not turn it grey.
+    let (color, words) = (cx.theme().primary, cx.theme().link);
+    let look = ButtonCustomVariant::new(cx)
+        // The variant shows a fifth of this one, and the other two as they are.
+        .color(color)
+        .hover(color.opacity(0.28))
+        .active(color.opacity(0.32))
+        .foreground(words);
+    button.custom(look)
 }
 
 /// A button that does something, but is not what most people want next.
@@ -38,35 +68,59 @@ pub fn icon(id: impl Into<ElementId>) -> Button {
 
 pub type OnPick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// One of several: the choices stand in one field.
+/// One of several: the choices stand in one field, and the mark slides between them.
 pub fn segments(
     choices: impl IntoIterator<Item = (SharedString, bool, OnPick)>,
-    cx: &App,
-) -> gpui_kit::Div {
-    let colors = cx.theme();
-    let choices = choices.into_iter().map(|(label, is_chosen, pick)| {
-        Button::new(label.clone())
-            .ghost()
-            .h(theme::SEGMENT_HEIGHT)
-            .px_2()
-            .rounded(theme::CHIP_RADIUS)
-            .text_color(colors.muted_foreground)
-            .when(is_chosen, |choice| {
-                choice.bg(colors.secondary).text_color(colors.foreground)
-            })
-            // The same weight for all: a bold word is wider and would push its neighbours.
-            .font_medium()
-            .label(label)
-            .on_click(pick)
-    });
-    let choices: Vec<_> = choices.collect();
-    h_flex()
-        .flex_none()
-        .p_0p5()
-        .text_sm()
-        .rounded(colors.radius)
-        .border_1()
-        .border_color(colors.input)
-        .bg(colors.muted)
-        .children(choices)
+    _: &App,
+) -> Segments {
+    Segments(choices.into_iter().collect())
+}
+
+#[derive(IntoElement)]
+pub struct Segments(Vec<(SharedString, bool, OnPick)>);
+
+impl RenderOnce for Segments {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let first = self.0.first().map(|(label, ..)| label.clone());
+        let id = SharedString::from(format!("choices {}", first.unwrap_or_default()));
+        let slider = window.use_keyed_state(id, cx, |_, _| Slider::default());
+        let slider = slider.read(cx).clone();
+        let colors = cx.theme();
+        let color = colors.secondary;
+        let choices = self.0.into_iter().map(|(label, is_chosen, pick)| {
+            let button = Button::new(label.clone())
+                .ghost()
+                .h(theme::SEGMENT_HEIGHT)
+                .px_2()
+                .rounded(theme::CHIP_RADIUS)
+                .text_color(if is_chosen {
+                    colors.foreground
+                } else {
+                    colors.muted_foreground
+                })
+                // The same weight for all: a bold word is wider and would push its neighbours.
+                .font_medium()
+                .label(label)
+                .on_click(pick);
+            div()
+                .relative()
+                .flex_none()
+                .when(is_chosen, |place| place.child(slider.target()))
+                .child(button)
+        });
+        let choices: Vec<_> = choices.collect();
+        h_flex()
+            .relative()
+            .flex_none()
+            .p_0p5()
+            .text_sm()
+            .rounded(colors.radius)
+            .border_1()
+            .border_color(colors.input)
+            .bg(colors.muted)
+            .child(slider.mark(move |bounds, window| {
+                window.paint_quad(fill(bounds, color).corner_radii(theme::CHIP_RADIUS));
+            }))
+            .children(choices)
+    }
 }

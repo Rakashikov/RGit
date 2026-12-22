@@ -8,6 +8,7 @@
 //! Every function that takes a [`Repo`] may block: call it from a background task.
 //! The reasoning is in `docs/architecture.md`.
 
+mod aligned;
 mod command;
 mod conflict;
 mod credential;
@@ -24,6 +25,7 @@ mod risk;
 mod stash;
 mod status;
 
+pub use aligned::{Aligned, Numbered};
 pub use command::GitCommand;
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};
 pub use credential::credential;

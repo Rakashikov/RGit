@@ -232,7 +232,7 @@ impl Space {
         let part = self.arrived(row);
         let from = point(
             list.bounds.left() + theme::LANE_WIDTH * (lane + 0.75),
-            list.bounds.top() + theme::ROW_HEIGHT * (row + self::row(list.first) + 0.5)
+            list.bounds.top() + theme::row_height() * (row + self::row(list.first) + 0.5)
                 - list.offset,
         );
         let rise = part * part * (2. - part);
@@ -405,10 +405,10 @@ pub fn paint(
         Mode::Flight => between(look.eye.0 - 4., look.eye.0 + SIGHT, history.len()),
     };
     if let Some(list) = look.list.filter(|_| look.opened < 1.) {
-        let top = list.offset / theme::ROW_HEIGHT;
+        let top = list.offset / theme::row_height();
         let shown = between(
             top,
-            top + list.bounds.size.height / theme::ROW_HEIGHT,
+            top + list.bounds.size.height / theme::row_height(),
             history.len(),
         );
         let start = visible.start.min(shown.start);

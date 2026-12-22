@@ -1,19 +1,14 @@
 //! One file: its changes, its conflicts, who wrote it, and how it got here.
 
-use std::{
-    cell::Cell as Shared,
-    ops::Range,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell as Shared, ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    Focusable, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
+    Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     combine_highlights,
     component::{
@@ -52,12 +47,16 @@ const CONTEXT_LINES: u32 = 3;
 
 /// Lines that come in one after another when a file is opened. The rest is just there.
 const ENTERING: usize = 34;
-const LINE_DELAY: Duration = Duration::from_millis(5);
-const LINE_ENTRY: Duration = Duration::from_millis(180);
 
 pub struct DiffView {
     repository: Entity<Repository>,
     target: Option<Target>,
+    /// The file in the header. It changes together with the lines, not before them.
+    shown: Option<Target>,
+    /// The next content begins at its top.
+    starts_over: bool,
+    /// The file has the page without the history: a button leads back.
+    is_alone: bool,
     /// The file whose lines are on the screen: the next one may still be on its way.
     drawn: Option<String>,
     view: FileView,
@@ -97,6 +96,8 @@ pub enum FileView {
 
 pub enum DiffEvent {
     Reveal(ObjectId),
+    /// The history should come back beside the file.
+    MakeRoom,
 }
 
 impl EventEmitter<DiffEvent> for DiffView {}
@@ -111,7 +112,7 @@ enum Content {
 /// How far the code in two columns is scrolled to the side. Both columns share it, so the same
 /// place of a line stays opposite itself.
 #[derive(Clone)]
-struct Aside {
+pub struct Aside {
     list: UniformListScrollHandle,
     /// The length of the longest line.
     text: Rc<Shared<Pixels>>,
@@ -120,6 +121,26 @@ struct Aside {
 }
 
 impl Aside {
+    pub fn new(list: UniformListScrollHandle) -> Self {
+        Self {
+            list,
+            text: Rc::default(),
+            at: Rc::default(),
+        }
+    }
+
+    pub fn set_text(&self, length: Pixels) {
+        self.text.set(length);
+    }
+
+    /// Moves by a turn of the wheel. Returns whether there was a turn to the side.
+    pub fn scroll(&self, event: &ScrollEvent, window: &Window) -> bool {
+        let by = event.delta.pixel_delta(window.line_height()).x;
+        let at = self.offset();
+        self.set_offset(point(at.x + by, at.y));
+        by != Pixels::ZERO
+    }
+
     /// What does not fit into a column.
     fn hidden(&self) -> Pixels {
         let column = self.list.viewport_bounds().size.width / 2.;
@@ -127,7 +148,7 @@ impl Aside {
         (self.text.get() + fixed - column).max(Pixels::ZERO)
     }
 
-    fn at(&self) -> Pixels {
+    pub fn at(&self) -> Pixels {
         self.at.get().clamp(-self.hidden(), Pixels::ZERO)
     }
 }
@@ -360,16 +381,15 @@ impl DiffView {
             target: None,
             drawn: None,
             view: FileView::Diff,
+            shown: None,
+            starts_over: false,
+            is_alone: false,
             is_carried: false,
             content: Content::Empty,
             failure: None,
             marked: None,
             focus: cx.focus_handle(),
-            aside: Aside {
-                list: scroll.clone(),
-                text: Rc::default(),
-                at: Rc::default(),
-            },
+            aside: Aside::new(scroll.clone()),
             scroll,
             reading: None,
             appeared: None,
@@ -400,6 +420,10 @@ impl DiffView {
         self.scroll.set_offset(at);
     }
 
+    pub fn set_alone(&mut self, is_alone: bool) {
+        self.is_alone = is_alone;
+    }
+
     /// Also called when the file may have changed: then the place in it stays.
     pub fn show(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
         let is_same = match (&self.target, &target) {
@@ -408,8 +432,7 @@ impl DiffView {
             _ => false,
         };
         if !is_same {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            self.to_line_start();
+            self.starts_over = true;
             self.is_carried = true;
             self.view = match &target {
                 Some(target) if !target.is_new => session::settings(cx).file_view,
@@ -440,8 +463,7 @@ impl DiffView {
         if self.view != view {
             self.view = view;
             self.is_carried = false;
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            self.to_line_start();
+            self.starts_over = true;
             self.read(cx);
         }
     }
@@ -449,6 +471,8 @@ impl DiffView {
     fn read(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.target.clone() else {
             self.content = Content::Empty;
+            self.drawn = None;
+            self.shown = None;
             self.reading = None;
             cx.notify();
             return;
@@ -490,6 +514,11 @@ impl DiffView {
                     this.view = FileView::Diff;
                     return this.read(cx);
                 }
+                this.shown.clone_from(&this.target);
+                if std::mem::take(&mut this.starts_over) {
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.to_line_start();
+                }
                 if std::mem::take(&mut this.is_new) && session::settings(cx).motion {
                     this.appeared = Some(Instant::now());
                 }
@@ -528,7 +557,7 @@ impl DiffView {
         let Content::Diff(prepared) = &self.content else {
             return;
         };
-        let top = graph::first_visible(&self.scroll, theme::CODE_ROW_HEIGHT);
+        let top = graph::first_visible(&self.scroll, theme::code_row_height());
         let is_hunk = |ix: &usize| matches!(prepared.rows.get(*ix), Some(Row::Hunk(_)));
         let next = if forward {
             (top + 1..prepared.rows.len()).find(is_hunk)
@@ -693,6 +722,14 @@ impl DiffView {
                     ));
                 header.child(tools)
             })
+            .when(self.is_alone, |header| {
+                header.child(
+                    controls::icon("show history")
+                        .icon(IconName::Minimize2)
+                        .tooltip("Show the history")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffEvent::MakeRoom))),
+                )
+            })
     }
 
     fn render_rows(
@@ -760,7 +797,7 @@ impl DiffView {
                     .opacity(light)
                     .id(ix)
                     .min_w_full()
-                    .h(theme::CODE_ROW_HEIGHT)
+                    .h(theme::code_row_height())
                     .when(is_marked, |row| row.bg(cx.theme().list_active))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -797,9 +834,9 @@ impl DiffView {
             return (1., Pixels::ZERO);
         };
         #[expect(clippy::cast_possible_truncation, reason = "below ENTERING")]
-        let late = LINE_DELAY * ix as u32;
+        let late = motion::LINE_DELAY * ix as u32;
         let passed = appeared.elapsed().saturating_sub(late);
-        let part = motion::settle(motion::part(passed, LINE_ENTRY));
+        let part = motion::settle(motion::part(passed, motion::LINE_ENTRY));
         (part, theme::ENTRY * (1. - part))
     }
 
@@ -834,7 +871,7 @@ impl DiffView {
         let path = self.target.as_ref().map(|target| target.path.clone());
         h_flex()
             .id(ix)
-            .h(theme::CODE_ROW_HEIGHT)
+            .h(theme::code_row_height())
             .min_w_full()
             .px_3()
             .gap_2()
@@ -991,7 +1028,7 @@ impl DiffView {
                     });
                 let row = h_flex()
                     .min_w_full()
-                    .h(theme::CODE_ROW_HEIGHT)
+                    .h(theme::code_row_height())
                     .when(begins && ix > 0, |row| {
                         row.border_t_1().border_color(colors.border)
                     })
@@ -1012,7 +1049,7 @@ impl DiffView {
                             .font_family(colors.mono_font_family.clone())
                             .text_size(colors.mono_font_size)
                             .whitespace_nowrap()
-                            .child(colored(&line.text, language, None, false)),
+                            .child(colored(&line.text, language, None)),
                     );
                 Some(row.into_any_element())
             })
@@ -1040,7 +1077,7 @@ impl DiffView {
                 let row = h_flex()
                     .id(ix)
                     .w_full()
-                    .h(theme::FILE_ROW_HEIGHT)
+                    .h(theme::file_row_height())
                     .px_3()
                     .gap_3()
                     .text_sm()
@@ -1083,6 +1120,7 @@ impl DiffView {
             return note(failure.clone());
         }
         match &self.content {
+            Content::Empty if self.target.is_some() => div().into_any_element(),
             Content::Empty => note("Select a file to see its changes".into()),
             Content::Diff(prepared) if prepared.diff.is_binary => {
                 note("This file is not text, so there are no lines to compare".into())
@@ -1191,8 +1229,7 @@ fn render_code(
             let text = colored(
                 &line.text,
                 prepared.language,
-                marked,
-                kind == LineKind::Added,
+                marked.map(|range| (range, theme::changed(kind == LineKind::Added, true))),
             );
             match column {
                 None => text.into_any_element(),
@@ -1213,12 +1250,21 @@ fn render_code(
         }))
 }
 
-/// A line of code in its colours. `marked` is the part that has changed.
+/// The bar that moves code to the side. It has a place of its own and never covers a line.
+pub fn side_bar(handle: &(impl ScrollbarHandle + Clone + 'static)) -> gpui_kit::Div {
+    let bar = Scrollbar::horizontal(handle).mode(ScrollbarMode::Always);
+    div()
+        .relative()
+        .flex_none()
+        .h(theme::SIDE_BAR_HEIGHT)
+        .child(bar.viewport_from_layout())
+}
+
+/// A line of code in its colours. `marked` is the part that has changed, and what is behind it.
 pub fn colored(
     text: &str,
     language: Option<Language>,
-    marked: Option<Range<usize>>,
-    is_added: bool,
+    marked: Option<(Range<usize>, Hsla)>,
 ) -> StyledText {
     let tokens = language.map(|language| language.tokens(text));
     let tokens = tokens
@@ -1235,10 +1281,10 @@ pub fn colored(
             )
         });
     let marked = marked
-        .filter(|range| !range.is_empty())
+        .filter(|(range, _)| !range.is_empty())
         .into_iter()
-        .map(|range| {
-            let background_color = Some(theme::changed(is_added, true));
+        .map(|(range, color)| {
+            let background_color = Some(color);
             (
                 range,
                 HighlightStyle {
@@ -1259,10 +1305,11 @@ impl Focusable for DiffView {
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let target = self.target.clone();
+        // Before the first one has been read, its name is better than nothing.
+        let target = self.shown.clone().or_else(|| self.target.clone());
         if let Some(appeared) = self.appeared {
             #[expect(clippy::cast_possible_truncation, reason = "a small constant")]
-            let length = LINE_ENTRY + LINE_DELAY * ENTERING as u32;
+            let length = motion::LINE_ENTRY + motion::LINE_DELAY * ENTERING as u32;
             if appeared.elapsed() < length {
                 window.request_animation_frame();
             } else {
@@ -1271,20 +1318,12 @@ impl Render for DiffView {
         }
         let is_split = match &self.content {
             Content::Diff(prepared) if prepared.is_split => {
-                self.aside.text.set(prepared.length(window, cx));
+                self.aside.set_text(prepared.length(window, cx));
                 true
             }
             _ => false,
         };
         let has_code = matches!(self.content, Content::Diff(_) | Content::Blame(_));
-        // It has a place of its own and never covers a line.
-        let bar = |scrollbar: Scrollbar| {
-            div()
-                .relative()
-                .flex_none()
-                .h(theme::SIDE_BAR_HEIGHT)
-                .child(scrollbar.mode(ScrollbarMode::Always).viewport_from_layout())
-        };
         v_flex()
             .size_full()
             .min_w_0()
@@ -1324,10 +1363,7 @@ impl Render for DiffView {
                     .min_h_0()
                     .when(is_split, |code| {
                         code.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                            let by = event.delta.pixel_delta(window.line_height()).x;
-                            if by != Pixels::ZERO {
-                                let at = this.aside.offset();
-                                this.aside.set_offset(point(at.x + by, at.y));
+                            if this.aside.scroll(event, window) {
                                 cx.notify();
                             }
                         }))
@@ -1337,9 +1373,9 @@ impl Render for DiffView {
             )
             .when(has_code, |view| {
                 view.child(if is_split {
-                    bar(Scrollbar::horizontal(&self.aside))
+                    side_bar(&self.aside)
                 } else {
-                    bar(Scrollbar::horizontal(&self.scroll))
+                    side_bar(&self.scroll)
                 })
             })
     }

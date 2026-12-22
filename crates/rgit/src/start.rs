@@ -27,7 +27,7 @@ use crate::{
     },
     controls,
     files::files,
-    hosting,
+    hosting, motion,
     panorama::{self, Look, Mode, View},
     repository::{self, Repository, Summary, folder_name},
     session::{self, Account, Recent},
@@ -42,6 +42,11 @@ pub struct Start {
     source: Option<Account>,
     listed: Result<Vec<Listed>, SharedString>,
     listing: Option<Task<()>>,
+    /// The list by its account, and the picture by its repository.
+    entrances: (
+        motion::Entrance<Option<Account>>,
+        motion::Entrance<Option<PathBuf>>,
+    ),
     /// The chosen repository, read for the picture.
     preview: Option<Entity<Repository>>,
     _reading: Task<()>,
@@ -63,6 +68,7 @@ impl Start {
             source: None,
             listed: Ok(Vec::new()),
             listing: None,
+            entrances: Default::default(),
             preview: None,
             _reading: Task::ready(()),
             _subscriptions: subscriptions,
@@ -323,7 +329,15 @@ impl Start {
                     let path = recent.path.display().to_string();
                     path.to_lowercase().contains(&filter)
                 })
-                .map(|recent| self.render_recent(recent, cx))
+                .enumerate()
+                .map(|(ix, recent)| {
+                    let part = self.entrances.0.part(ix);
+                    div()
+                        .relative()
+                        .left(theme::ENTRY * (1. - part))
+                        .opacity(part)
+                        .child(self.render_recent(recent, cx))
+                })
                 .collect::<Vec<_>>()
         };
         let heading = |text: &'static str| {
@@ -404,7 +418,11 @@ impl Start {
                 .child(text)
         };
         let divergence = repository.divergence().unwrap_or_default();
-        let changes = repository.status().files.len();
+        // The list on the left may know it before the repository has been read.
+        let changes = match self.summaries.get(&path) {
+            Some(Ok(summary)) => Some(summary.changes),
+            _ => Some(repository.status().files.len()).filter(|count| *count > 0),
+        };
         let branch = repository
             .refs()
             .map(|refs| refs.head.branch().unwrap_or("Detached HEAD").to_owned());
@@ -425,10 +443,10 @@ impl Start {
                         .child(branch),
                 )
             }))
-            .child(div().text_sm().child(if changes == 0 {
-                "Everything is committed".to_owned()
-            } else {
-                format!("{} not committed yet", files(changes))
+            .child(div().text_sm().child(match changes {
+                None => "Looking for changes…".to_owned(),
+                Some(0) => "Everything is committed".to_owned(),
+                Some(changes) => format!("{} not committed yet", files(changes)),
             }))
             .when(divergence.ahead > 0, |text| {
                 text.child(
@@ -558,7 +576,11 @@ fn state_of(summary: &Summary) -> String {
 }
 
 impl Render for Start {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let path = self.preview.as_ref();
+        let path = path.map(|preview| preview.read(cx).path().to_owned());
+        self.entrances.0.update(self.source.clone(), window, cx);
+        self.entrances.1.update(path, window, cx);
         let colors = cx.theme();
         h_flex()
             .size_full()
@@ -626,11 +648,14 @@ impl Render for Start {
                     }),
             )
             .child(
-                div().flex_1().min_w_0().h_full().children(
-                    self.preview
-                        .as_ref()
-                        .map(|preview| self.render_preview(preview, cx)),
-                ),
+                self.entrances
+                    .1
+                    .page(div().flex_1().min_w_0().h_full())
+                    .children(
+                        self.preview
+                            .as_ref()
+                            .map(|preview| self.render_preview(preview, cx)),
+                    ),
             )
     }
 }

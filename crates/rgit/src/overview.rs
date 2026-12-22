@@ -218,7 +218,7 @@ impl Overview {
             return;
         }
         let bounds = self.picture.get();
-        let delta = event.delta.pixel_delta(theme::ROW_HEIGHT);
+        let delta = event.delta.pixel_delta(theme::row_height());
         if self.mode == Mode::Flight {
             return self.step(delta.y < Pixels::ZERO, cx);
         }
@@ -232,7 +232,7 @@ impl Overview {
                 cx,
             );
         }
-        let factor = (delta.y / theme::ROW_HEIGHT * 0.09).exp();
+        let factor = (delta.y / theme::row_height() * 0.09).exp();
         // The commit under the mouse stays under the mouse.
         let row = self.target.row_at(event.position.x, bounds);
         let step = (self.target.step * factor).clamp(theme::PANORAMA_MIN, theme::PANORAMA_MAX);

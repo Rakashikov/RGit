@@ -28,8 +28,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 # Letters as shapes, for names that lean in the overview. In the tree already, through GPUI.
 skrifa = "0.50"
+# Compares lines in memory: the two versions of a file in conflict with their merge. Small, without
+# dependencies of its own, and in the tree already.
+similar = { version = "2.7", default-features = false }
 
 tempfile = "3"
+# The icon and the version inside the .exe. Only for the build, and in the tree already.
+embed-resource = "3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

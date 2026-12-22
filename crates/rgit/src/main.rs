@@ -26,6 +26,7 @@ fn main() {
             // A repository named on the command line, or the tabs of the last time.
             let paths = match path {
                 Some(path) => vec![path],
+                None if !session::settings(cx).reopens => Vec::new(),
                 None => {
                     let session = session::session(cx);
                     let mut paths = session.open.clone();

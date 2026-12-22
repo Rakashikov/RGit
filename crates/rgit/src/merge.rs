@@ -1,30 +1,32 @@
-//! A file in conflict: two versions above, the result below, and their lines that meet between.
+//! A file in conflict: both versions as whole files side by side, and the result below. All of them
+//! show the same place of the file.
 
 use std::{
     collections::HashMap,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels,
-    Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, UniformListScrollHandle, Window,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, TestSupportExt as _, UniformListScrollHandle,
+    Window,
     assets::IconName,
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
         checkbox::Checkbox,
         h_flex,
         input::{Textarea, TextareaState},
-        menu::{DropdownMenu as _, PopupMenuItem},
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, ScrollbarHandle as _},
         v_flex,
     },
-    div, point,
+    div, fill, point,
     prelude::FluentBuilder as _,
-    relative, uniform_list,
+    relative, size, uniform_list,
 };
 use rgit_core::{Choice, Conflicts, Operation, Part, Progress, Side};
 
@@ -33,18 +35,24 @@ use crate::{
         LIST, NextChange, Perform, PreviousChange, SelectNext, SelectPrevious, TakeBoth, TakeOurs,
         TakeTheirs,
     },
+    conflict::{
+        self, Fate, Kind, Origin, Place, Row, Versions, as_f32, fate, picked, sides, switched,
+        takes, toggled,
+    },
     controls,
-    diff::colored,
+    diff::{Aside, colored, side_bar},
     files::header,
-    graph, motion,
+    motion,
     repository::Repository,
     session,
     syntax::Language,
     theme,
 };
 
-/// How long a chosen version needs to reach the result.
-const FLOW: Duration = Duration::from_millis(420);
+/// How long lines that were chosen glow in the result.
+const ARRIVAL: Duration = Duration::from_millis(900);
+/// How long all rows of a file need to come in.
+const OPENING: Duration = Duration::from_millis(400);
 
 pub enum MergeEvent {
     /// Bigger or smaller: the panels around it have to know.
@@ -62,39 +70,33 @@ pub struct MergeView {
     drafts: HashMap<String, (Rc<Conflicts>, Vec<Option<Choice>>)>,
     /// The conflict in the upper half.
     current: usize,
-    result: Rc<Vec<Row>>,
-    scroll: UniformListScrollHandle,
+    versions: Versions,
+    result: Vec<Row>,
+    upper: UniformListScrollHandle,
+    lower: UniformListScrollHandle,
+    aside: Aside,
+    /// Where the two halves were in the last frame.
+    seen: [Pixels; 2],
+    /// A row of the upper half that has to come into view.
+    reveal: Option<usize>,
+    /// Where the upper half is on its way to.
+    glide: Option<Pixels>,
+    /// Another file: there is nothing to scroll from.
+    is_new: bool,
+    /// The result has other rows than in the last frame.
+    is_changed: bool,
     /// The result of the current conflict, while it is written by hand.
     editor: Option<Entity<TextareaState>>,
     failure: Option<SharedString>,
     reading: Option<Task<()>>,
     is_wide: bool,
-    /// How bright the lines of the two versions are, and the point where they meet.
-    lights: [f32; 3],
-    flow: Option<([bool; 2], Instant)>,
+    is_alone: bool,
+    /// The conflict that was answered last, and when.
+    arrived: Option<(usize, Instant)>,
+    /// When the file came in.
+    opened: Option<Instant>,
     drawn: Instant,
     focus: FocusHandle,
-}
-
-/// One line of the result.
-struct Row {
-    text: SharedString,
-    /// Its number in the finished file.
-    number: Option<usize>,
-    /// The conflict it comes from.
-    conflict: Option<usize>,
-    from: Origin,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Origin {
-    Agreed,
-    Side(Side),
-    Written,
-    /// Nobody has decided yet.
-    Open,
-    /// Decided: nothing goes here.
-    Nothing,
 }
 
 /// The colour of a version: the same everywhere on this page.
@@ -102,113 +104,9 @@ fn color(side: Side) -> Hsla {
     theme::branch(usize::from(side == Side::Theirs))
 }
 
-/// The two versions of conflict `ix`.
-type Lines = [Box<str>];
-
-fn sides(found: &Conflicts, ix: usize) -> Option<(&Lines, &Lines)> {
-    let conflicts = found.parts.iter().filter_map(|part| match part {
-        Part::Conflict { ours, theirs } => Some((&**ours, &**theirs)),
-        Part::Agreed(_) => None,
-    });
-    conflicts.into_iter().nth(ix)
-}
-
-/// The lines a choice stands for. `None` for a text that was written.
-fn picked(choice: Option<&Choice>, ours: usize, theirs: usize) -> Option<Vec<(Side, usize)>> {
-    let all = |side, count| (0..count).map(move |ix| (side, ix));
-    Some(match choice {
-        None => Vec::new(),
-        Some(Choice::Take(Side::Ours)) => all(Side::Ours, ours).collect(),
-        Some(Choice::Take(Side::Theirs)) => all(Side::Theirs, theirs).collect(),
-        Some(Choice::Both) => all(Side::Ours, ours)
-            .chain(all(Side::Theirs, theirs))
-            .collect(),
-        Some(Choice::Lines(lines)) => lines.clone(),
-        Some(Choice::Text(_)) => return None,
-    })
-}
-
-/// Adds a line to the picked ones or takes it out. Lines of one side keep their order, and the
-/// side that was picked first stays above the other.
-fn toggled(mut lines: Vec<(Side, usize)>, line: (Side, usize)) -> Option<Choice> {
-    if let Some(at) = lines.iter().position(|other| *other == line) {
-        lines.remove(at);
-    } else {
-        let same = |other: &(Side, usize)| other.0 == line.0;
-        let next = lines
-            .iter()
-            .position(|other| same(other) && other.1 > line.1);
-        let last = lines.iter().rposition(same).map(|at| at + 1);
-        lines.insert(next.or(last).unwrap_or(lines.len()), line);
-    }
-    // Taking the last line out means "not decided". For "nothing" there is a button.
-    (!lines.is_empty()).then_some(Choice::Lines(lines))
-}
-
-fn result(found: &Conflicts, choices: &[Option<Choice>]) -> Vec<Row> {
-    let mut rows = Vec::new();
-    let mut number = 0;
-    let mut conflict = 0;
-    for part in &found.parts {
-        let (ours, theirs) = match part {
-            Part::Agreed(lines) => {
-                rows.extend(lines.iter().map(|line| {
-                    number += 1;
-                    Row {
-                        text: line.to_string().into(),
-                        number: Some(number),
-                        conflict: None,
-                        from: Origin::Agreed,
-                    }
-                }));
-                continue;
-            }
-            Part::Conflict { ours, theirs } => (ours, theirs),
-        };
-        let choice = choices.get(conflict).and_then(Option::as_ref);
-        let mut lines: Vec<(Origin, String)> = match picked(choice, ours.len(), theirs.len()) {
-            None => match choice {
-                Some(Choice::Text(text)) => text
-                    .lines()
-                    .map(|line| (Origin::Written, rgit_core::shown(line).into()))
-                    .collect(),
-                _ => Vec::new(),
-            },
-            Some(picked) => picked
-                .into_iter()
-                .filter_map(|(side, ix)| {
-                    let lines = if side == Side::Ours { ours } else { theirs };
-                    Some((Origin::Side(side), rgit_core::shown(lines.get(ix)?).into()))
-                })
-                .collect(),
-        };
-        let is_empty = lines.is_empty();
-        if is_empty {
-            lines.push(if choice.is_some() {
-                (Origin::Nothing, "Nothing goes here".into())
-            } else {
-                (
-                    Origin::Open,
-                    format!("Conflict {}: choose above", conflict + 1),
-                )
-            });
-        }
-        rows.extend(lines.into_iter().map(|(from, text)| {
-            number += usize::from(!is_empty);
-            Row {
-                text: text.into(),
-                number: (!is_empty).then_some(number),
-                conflict: Some(conflict),
-                from,
-            }
-        }));
-        conflict += 1;
-    }
-    rows
-}
-
 impl MergeView {
     pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        let upper = UniformListScrollHandle::new();
         Self {
             repository,
             path: None,
@@ -216,14 +114,23 @@ impl MergeView {
             choices: Vec::new(),
             drafts: HashMap::new(),
             current: 0,
-            result: Rc::default(),
-            scroll: UniformListScrollHandle::new(),
+            versions: Versions::default(),
+            result: Vec::new(),
+            aside: Aside::new(upper.clone()),
+            upper,
+            lower: UniformListScrollHandle::new(),
+            seen: [Pixels::ZERO; 2],
+            reveal: None,
+            glide: None,
+            is_new: true,
+            is_changed: false,
             editor: None,
             failure: None,
             reading: None,
             is_wide: true,
-            lights: [0.; 3],
-            flow: None,
+            is_alone: false,
+            arrived: None,
+            opened: None,
             drawn: Instant::now(),
             focus: cx.focus_handle(),
         }
@@ -233,13 +140,30 @@ impl MergeView {
         self.path.is_some()
     }
 
-    /// Whether it takes the whole page.
+    /// Whether conflicts may take the page from the history.
     pub fn is_wide(&self) -> bool {
-        self.is_active() && self.is_wide
+        self.is_wide
+    }
+
+    pub fn set_wide(&mut self, is_wide: bool, cx: &mut Context<Self>) {
+        self.is_wide = is_wide;
+        cx.emit(MergeEvent::Resized);
+        cx.notify();
+    }
+
+    /// On a page without the history there is nothing to make room for.
+    pub fn set_alone(&mut self, is_alone: bool) {
+        self.is_alone = is_alone;
     }
 
     pub fn choices(&self) -> &[Option<Choice>] {
         &self.choices
+    }
+
+    /// The first rows on the screen in the upper and in the lower half.
+    pub fn positions(&self) -> (f32, f32) {
+        let at = |handle: &UniformListScrollHandle| -(handle.offset().y / theme::code_row_height());
+        (at(&self.upper), at(&self.lower))
     }
 
     pub fn show(&mut self, path: Option<String>, cx: &mut Context<Self>) {
@@ -292,6 +216,15 @@ impl MergeView {
                     }
                 }
                 this.editor = None;
+                this.versions = Versions::new(&this.found);
+                this.is_new = !is_same;
+                this.arrived = None;
+                if this.is_new {
+                    let has_motion = session::settings(cx).motion;
+                    this.opened = has_motion.then(Instant::now);
+                    let at = this.aside.offset();
+                    this.aside.set_offset(point(Pixels::ZERO, at.y));
+                }
                 this.update_result(cx);
                 let first = this.choices.iter().position(Option::is_none);
                 this.go(first.unwrap_or(0), cx);
@@ -309,18 +242,48 @@ impl MergeView {
     }
 
     fn update_result(&mut self, cx: &mut Context<Self>) {
-        self.result = Rc::new(result(&self.found, &self.choices));
+        self.result = conflict::result(&self.found, &self.choices);
+        self.is_changed = true;
         cx.notify();
     }
 
     fn go(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.current = ix.min(self.choices.len().saturating_sub(1));
         self.editor = None;
-        let mut rows = self.result.iter();
-        if let Some(row) = rows.position(|row| row.conflict == Some(self.current)) {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-        }
+        self.reveal = self.versions.heads.get(self.current).copied();
         cx.notify();
+    }
+
+    /// Makes a conflict the current one without moving anything.
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.current != ix {
+            self.current = ix;
+            self.editor = None;
+            cx.notify();
+        }
+    }
+
+    fn language(&self) -> Option<Language> {
+        self.path.as_deref().and_then(Language::of)
+    }
+
+    /// How many lines the two versions of a conflict have.
+    fn counts(&self, ix: usize) -> (usize, usize) {
+        let (ours, theirs) = sides(&self.found, ix).unwrap_or_default();
+        (ours.len(), theirs.len())
+    }
+
+    fn is_taken(&self, ix: usize, side: Side) -> bool {
+        let (ours, theirs) = self.counts(ix);
+        let count = if side == Side::Ours { ours } else { theirs };
+        takes(self.choices.get(ix).and_then(Option::as_ref), side, count)
+    }
+
+    fn is_picked(&self, ix: usize, side: Side, line: usize) -> bool {
+        match self.choices.get(ix).and_then(Option::as_ref) {
+            Some(Choice::Lines(lines)) => lines.contains(&(side, line)),
+            _ => self.is_taken(ix, side),
+        }
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -348,14 +311,8 @@ impl MergeView {
     }
 
     pub fn choose(&mut self, choice: Option<Choice>, cx: &mut Context<Self>) {
-        let Some((ours, theirs)) = sides(&self.found, self.current) else {
-            return;
-        };
-        let lines = picked(choice.as_ref(), ours.len(), theirs.len()).unwrap_or_default();
-        let is_in = |side| lines.iter().any(|(from, _)| *from == side);
-        let flows = [is_in(Side::Ours), is_in(Side::Theirs)];
-        if session::settings(cx).motion && flows != [false; 2] {
-            self.flow = Some((flows, Instant::now()));
+        if session::settings(cx).motion && choice.is_some() {
+            self.arrived = Some((self.current, Instant::now()));
         }
         if let Some(slot) = self.choices.get_mut(self.current) {
             *slot = choice;
@@ -364,9 +321,23 @@ impl MergeView {
         self.update_result(cx);
     }
 
-    fn choose_everywhere(&mut self, side: Side, cx: &mut Context<Self>) {
-        self.choices.fill(Some(Choice::Take(side)));
-        self.choose(Some(Choice::Take(side)), cx);
+    /// Answers with the whole of one version, or takes it out of the answer.
+    fn switch(&mut self, conflict: usize, side: Side, cx: &mut Context<Self>) {
+        self.current = conflict;
+        let (ours, theirs) = self.counts(conflict);
+        let choice = self.choices.get(conflict).and_then(Option::as_ref);
+        self.choose(switched(choice, side, ours, theirs), cx);
+    }
+
+    fn take_everywhere(&mut self, side: Side, is_on: bool, cx: &mut Context<Self>) {
+        for ix in 0..self.choices.len() {
+            if self.is_taken(ix, side) != is_on {
+                let (ours, theirs) = self.counts(ix);
+                self.choices[ix] = switched(self.choices[ix].as_ref(), side, ours, theirs);
+            }
+        }
+        self.editor = None;
+        self.update_result(cx);
     }
 
     fn start_over(&mut self, cx: &mut Context<Self>) {
@@ -375,12 +346,11 @@ impl MergeView {
         self.go(0, cx);
     }
 
-    fn toggle(&mut self, line: (Side, usize), cx: &mut Context<Self>) {
-        let Some((ours, theirs)) = sides(&self.found, self.current) else {
-            return;
-        };
-        let choice = self.choices.get(self.current).and_then(Option::as_ref);
-        let lines = picked(choice, ours.len(), theirs.len()).unwrap_or_default();
+    fn toggle(&mut self, conflict: usize, line: (Side, usize), cx: &mut Context<Self>) {
+        self.current = conflict;
+        let (ours, theirs) = self.counts(conflict);
+        let choice = self.choices.get(conflict).and_then(Option::as_ref);
+        let lines = picked(choice, ours, theirs).unwrap_or_default();
         self.choose(toggled(lines, line), cx);
     }
 
@@ -448,22 +418,104 @@ impl MergeView {
         [ours.into(), theirs.into()]
     }
 
+    /// Keeps the two halves at the same place of the file, whichever of them was scrolled.
+    fn follow(&mut self, passed: f32, cx: &App) -> bool {
+        let row = theme::code_row_height();
+        let height = self.upper.viewport_bounds().size.height;
+        if height <= Pixels::ZERO {
+            // Not on the screen yet: the first frame tells how high it is.
+            return self.reveal.is_some();
+        }
+        let lowest = |handle: &UniformListScrollHandle, count: usize| {
+            let hidden = row * as_f32(count) - handle.viewport_bounds().size.height;
+            -hidden.max(Pixels::ZERO)
+        };
+        let limits = [
+            lowest(&self.upper, self.versions.places.len()),
+            lowest(&self.lower, self.result.len()),
+        ];
+        let set = |handle: &UniformListScrollHandle, y: Pixels| {
+            handle.set_offset(point(handle.offset().x, y));
+        };
+        let mut goes_on = false;
+        let mut leads_above = std::mem::take(&mut self.is_changed);
+        if let Some(place) = self.reveal.take() {
+            // A third of the page stays above it, to show where it is.
+            let to = height * 0.3 - row * as_f32(place);
+            let to = to.clamp(limits[0], Pixels::ZERO);
+            if self.is_new {
+                set(&self.upper, to);
+                leads_above = true;
+            } else {
+                self.glide = Some(to);
+            }
+            self.is_new = false;
+        }
+        let now = [self.upper.offset().y, self.lower.offset().y];
+        let was_moved = |ix: usize| {
+            let seen = self.seen[ix].clamp(limits[ix], Pixels::ZERO);
+            (now[ix].clamp(limits[ix], Pixels::ZERO) - seen).abs() > theme::HAIRLINE / 4.
+        };
+        if let Some(to) = self.glide {
+            // Whoever turns the wheel on the way goes where they want.
+            if !leads_above && (was_moved(0) || was_moved(1)) {
+                self.glide = None;
+            } else {
+                let mut at = f32::from(now[0]);
+                goes_on = motion::approach(&mut at, f32::from(to), passed, 13., cx);
+                set(&self.upper, at.into());
+                leads_above = true;
+                if !goes_on {
+                    self.glide = None;
+                }
+            }
+        }
+        // The halves differ in height. At the top of the file they agree in their first row, at its
+        // end in the last one, and in between somewhere in the middle.
+        let heights = [&self.upper, &self.lower].map(|list| list.viewport_bounds().size.height);
+        let held = |handle: &UniformListScrollHandle, ix: usize| {
+            let at = handle.offset().y.clamp(limits[ix], Pixels::ZERO);
+            let part = if limits[ix] < Pixels::ZERO {
+                at / limits[ix]
+            } else {
+                0.
+            };
+            ((heights[ix] * part - at) / row, part)
+        };
+        if leads_above || was_moved(0) {
+            let place = held(&self.upper, 0);
+            let to = -(row * conflict::below(&self.result, place.0));
+            set(
+                &self.lower,
+                (to + place.1 * heights[1]).clamp(limits[1], Pixels::ZERO),
+            );
+        } else if was_moved(1) {
+            let place = held(&self.lower, 1);
+            let to = -(row * conflict::above(&self.result, place.0));
+            set(
+                &self.upper,
+                (to + place.1 * heights[0]).clamp(limits[0], Pixels::ZERO),
+            );
+        }
+        self.seen = [self.upper.offset().y, self.lower.offset().y];
+        goes_on
+    }
+
     fn animate(&mut self, window: &Window, cx: &App) {
         let passed = self.drawn.elapsed().as_secs_f32().min(0.05);
         self.drawn = Instant::now();
-        let choice = self.choices.get(self.current).and_then(Option::as_ref);
-        let (ours, theirs) = sides(&self.found, self.current).unwrap_or_default();
-        let lines = picked(choice, ours.len(), theirs.len()).unwrap_or_default();
-        let is_in = |side| lines.iter().any(|(from, _)| *from == side);
-        let wanted = [is_in(Side::Ours), is_in(Side::Theirs), choice.is_some()];
-        let mut goes_on = false;
-        for (light, is_on) in self.lights.iter_mut().zip(wanted) {
-            goes_on |= motion::approach(light, if is_on { 1. } else { 0. }, passed, 9., cx);
+        let mut goes_on = self.follow(passed, cx);
+        if self
+            .arrived
+            .is_some_and(|(_, since)| since.elapsed() >= ARRIVAL)
+        {
+            self.arrived = None;
         }
-        if self.flow.is_some_and(|(_, since)| since.elapsed() >= FLOW) {
-            self.flow = None;
+        if self.opened.is_some_and(|since| since.elapsed() >= OPENING) {
+            self.opened = None;
         }
-        if goes_on || self.flow.is_some() {
+        goes_on |= self.arrived.is_some() || self.opened.is_some();
+        if goes_on {
             window.request_animation_frame();
         }
     }
@@ -473,8 +525,6 @@ impl MergeView {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         let (count, left) = (self.choices.len(), self.left());
         let is_busy = self.repository.read(cx).busy().is_some();
-        let [ours, theirs] = self.names(cx);
-        let view = cx.entity();
         header(cx)
             .h(theme::MERGE_HEADER)
             .child(
@@ -493,6 +543,11 @@ impl MergeView {
             )
             .when(count > 0, |header| {
                 header
+                    .child(
+                        controls::text("start over", left < count, cx)
+                            .label("Start over")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_over(cx))),
+                    )
                     .child(
                         controls::icon("previous conflict")
                             .icon(IconName::ArrowUp)
@@ -513,30 +568,10 @@ impl MergeView {
                             .tooltip_with_action("Next conflict", &NextChange, Some(LIST))
                             .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
                     )
-                    .child(
-                        controls::tool("whole file")
-                            .label("Whole file")
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu, _, _| {
-                                let item =
-                                    |label: String, change: fn(&mut Self, &mut Context<Self>)| {
-                                        let view = view.clone();
-                                        PopupMenuItem::new(label)
-                                            .on_click(move |_, _, cx| view.update(cx, change))
-                                    };
-                                menu.item(item(format!("Use {ours} everywhere"), |this, cx| {
-                                    this.choose_everywhere(Side::Ours, cx);
-                                }))
-                                .item(item(format!("Use {theirs} everywhere"), |this, cx| {
-                                    this.choose_everywhere(Side::Theirs, cx);
-                                }))
-                                .separator()
-                                .item(item("Start over".into(), Self::start_over))
-                            }),
-                    )
                     // One button in one place leads through the file.
                     .child(if left > 0 {
-                        controls::action("next open")
+                        controls::lit(controls::action("next open"), cx)
+                            .font_semibold()
                             .min_w(theme::RESOLVE_WIDTH)
                             .label(format!("Next ({left} left)"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -552,220 +587,390 @@ impl MergeView {
                             .on_click(cx.listener(|this, _, window, cx| this.resolve(window, cx)))
                     })
             })
-            .child(
-                controls::icon("merge size")
-                    .icon(if self.is_wide {
-                        IconName::Minimize2
-                    } else {
-                        IconName::Maximize2
-                    })
-                    .tooltip(if self.is_wide {
-                        "Show the history"
-                    } else {
-                        "Use the whole window"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.is_wide = !this.is_wide;
-                        cx.emit(MergeEvent::Resized);
-                        cx.notify();
-                    })),
-            )
+            .when(!self.is_alone, |header| {
+                header.child(
+                    controls::icon("merge size")
+                        .icon(if self.is_wide {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
+                        })
+                        .tooltip(if self.is_wide {
+                            "Show the history"
+                        } else {
+                            "Use the whole window"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_wide(!this.is_wide, cx);
+                        })),
+                )
+            })
     }
 
-    fn render_side(
+    /// The name of a version. Its checkbox answers every conflict at once.
+    fn render_name(
         &self,
         side: Side,
         name: SharedString,
-        lines: &[Box<str>],
-        other: &[Box<str>],
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let color = color(side);
-        let choice = self.choices.get(self.current).and_then(Option::as_ref);
-        let (ours, theirs) = match side {
-            Side::Ours => (lines.len(), other.len()),
-            Side::Theirs => (other.len(), lines.len()),
-        };
-        let taken = picked(choice, ours, theirs).unwrap_or_default();
-        let is_taken = choice == Some(&Choice::Take(side));
-        let language = self.path.as_deref().and_then(Language::of);
-        let id = if side == Side::Ours { "ours" } else { "theirs" };
-        let is_edited = lines.len() == other.len();
-        let rows = lines.iter().enumerate().map(|(ix, line)| {
-            let is_in = taken.contains(&(side, ix));
-            // Line against line only where the two versions have the same shape.
-            let marked = other.get(ix).filter(|_| is_edited).and_then(|other| {
-                crate::syntax::difference(&rgit_core::shown(line), &rgit_core::shown(other))
-            });
-            h_flex()
-                .id(ix)
-                .w_full()
-                .flex_none()
-                .h(theme::CODE_ROW_HEIGHT)
-                .px_3()
-                .gap_2()
-                .when(is_in, |row| row.bg(color.opacity(0.14)))
-                .hover(|row| row.bg(color.opacity(if is_in { 0.2 } else { 0.07 })))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.toggle((side, ix), cx);
-                }))
-                .child(
-                    Checkbox::new("line")
-                        .small()
-                        .checked(is_in)
-                        .accessibility_label(format!("Line {} of {id}", ix + 1))
-                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle((side, ix), cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .font_family(colors.mono_font_family.clone())
-                        .text_size(colors.mono_font_size)
-                        .whitespace_nowrap()
-                        .child(colored(
-                            &rgit_core::shown(line),
-                            language,
-                            marked.map(|(range, _)| range),
-                            side == Side::Theirs,
-                        )),
-                )
-        });
-        let rows: Vec<_> = rows.collect();
-        let keys = if side == Side::Ours { "1" } else { "2" };
-        v_flex()
+        let taken = (0..self.choices.len())
+            .filter(|ix| self.is_taken(*ix, side))
+            .count();
+        let count = self.choices.len();
+        let (id, key) = names_of(side);
+        header(cx)
             .flex_1()
             .min_w_0()
-            .h_full()
             .child(
-                header(cx)
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(theme::NODE_RADIUS * 2.)
-                            .rounded_full()
-                            .bg(color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_semibold()
-                            .text_color(color)
-                            .child(name),
-                    )
-                    .child(
-                        controls::tool(id)
-                            .h(theme::FILTER_HEIGHT)
-                            .label("Use this version")
-                            .tooltip(format!("Key {keys}"))
-                            .when(is_taken, |button| {
-                                button.bg(color.opacity(0.18)).text_color(color)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.focus.focus(window, cx);
-                                this.choose(Some(Choice::Take(side)), cx);
-                            })),
-                    ),
+                Checkbox::new(SharedString::from(format!("all {id}")))
+                    .small()
+                    .checked(taken == count)
+                    .accessibility_label(format!("Use {name} in every conflict"))
+                    .tooltip(format!("Use {name} in every conflict"))
+                    .on_click(cx.listener(move |this, is_on: &bool, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.take_everywhere(side, *is_on, cx);
+                    })),
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("{id} lines")))
+                    .flex_none()
+                    .size(theme::NODE_RADIUS * 2.)
+                    .rounded_full()
+                    .bg(color),
+            )
+            .child(
+                div()
                     .flex_1()
-                    .min_h_0()
-                    .py_1()
-                    .overflow_scroll()
-                    .when(rows.is_empty(), |place| {
-                        place.child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child("These lines were removed here"),
-                        )
+                    .min_w_0()
+                    .truncate()
+                    .font_semibold()
+                    .text_color(color)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::SMALL_TEXT)
+                    // As bright as the version is present in the result.
+                    .text_color(if taken > 0 {
+                        color
+                    } else {
+                        colors.muted_foreground
                     })
-                    .child(v_flex().min_w_full().children(rows)),
+                    .child(format!("{taken} of {count} taken, key {key}")),
             )
     }
 
-    /// The lines of both branches run down and meet, as they do in the graph.
-    fn render_meeting(&self, cx: &App) -> impl IntoElement + use<> {
-        let lights = self.lights;
-        let flow = self.flow;
-        let background = cx.theme().background;
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let end = point(bounds.center().x, bounds.bottom() - theme::NODE_RADIUS * 2.);
-                for (ix, side) in [Side::Ours, Side::Theirs].into_iter().enumerate() {
-                    let part = if side == Side::Ours { 0.25 } else { 0.75 };
-                    let start = point(bounds.left() + bounds.size.width * part, bounds.top());
-                    let light = lights[ix];
-                    for (width, strength) in [
-                        (theme::GLOW_WIDTH, theme::GLOW * light),
-                        (theme::LINE_WIDTH, 0.3 + 0.7 * light),
-                    ] {
-                        let mut path = PathBuilder::stroke(width);
-                        path.move_to(start);
-                        for step in 1..=24_u8 {
-                            path.line_to(along(start, end, f32::from(step) / 24.));
+    /// One version in one row of the upper half.
+    fn render_half(
+        &self,
+        side: Side,
+        place: Place,
+        names: &[SharedString; 2],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme();
+        let half = || h_flex().flex_none().w_1_2().h_full().overflow_hidden();
+        let half = || {
+            half().when(side == Side::Theirs, |half| {
+                half.border_l_1().border_color(colors.border)
+            })
+        };
+        let color = color(side);
+        let (id, _) = names_of(side);
+        let (ix, step) = match place {
+            Place::Head(conflict) => {
+                let (ours, theirs) = sides(&self.found, conflict).unwrap_or_default();
+                let count = if side == Side::Ours { ours } else { theirs }.len();
+                let is_in = self.is_taken(conflict, side);
+                let strength = if conflict == self.current { 0.26 } else { 0.14 };
+                let name = &names[usize::from(side == Side::Theirs)];
+                let lines = match count {
+                    0 => format!("no lines here in {name}"),
+                    1 => format!("1 line from {name}"),
+                    count => format!("{count} lines from {name}"),
+                };
+                return half()
+                    .id(SharedString::from(format!("{id} conflict {conflict}")))
+                    .test_support()
+                    .cursor_pointer()
+                    .bg(color.opacity(strength))
+                    .hover(|half| half.bg(color.opacity(strength + 0.08)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.switch(conflict, side, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(theme::LINE_NUMBER_WIDTH + theme::SIGN_WIDTH)
+                            .pr_1()
+                            .justify_end()
+                            .child(
+                                Checkbox::new("whole")
+                                    .small()
+                                    .checked(is_in)
+                                    .accessibility_label(format!(
+                                        "Use {id} in conflict {}",
+                                        conflict + 1
+                                    ))
+                                    .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                        cx.stop_propagation();
+                                        this.switch(conflict, side, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .text_size(theme::SMALL_TEXT)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_semibold()
+                                    .child(format!("Conflict {}", conflict + 1)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(colors.muted_foreground)
+                                    .child(lines),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            Place::Line(ix, step) => (ix, step),
+        };
+        let Some(row) = self.found.rows.get(ix) else {
+            return half().into_any_element();
+        };
+        let (line, other) = match side {
+            Side::Ours => (&row.ours, &row.theirs),
+            Side::Theirs => (&row.theirs, &row.ours),
+        };
+        let Some(line) = line else {
+            let tint = row.conflict.map(|_| color);
+            return half().child(gap(tint, cx)).into_any_element();
+        };
+        let change = fate(row, side);
+        let conflict = row.conflict;
+        let choice = conflict.and_then(|ix| self.choices.get(ix)?.as_ref());
+        let is_in = conflict.is_some_and(|ix| self.is_picked(ix, side, step));
+        // What was left out steps back, but only once there is an answer.
+        let is_out = choice.is_some() && !is_in && !matches!(choice, Some(Choice::Text(_)));
+        let behind = match change {
+            _ if conflict.is_some() => Some(color.opacity(if is_in { 0.2 } else { 0.09 })),
+            Fate::Added => Some(theme::changed(true, false)),
+            Fate::Removed => Some(theme::changed(false, false)),
+            Fate::Same => None,
+        };
+        let strong = match change {
+            _ if conflict.is_some() => color.opacity(0.32),
+            change => theme::changed(change == Fate::Added, true),
+        };
+        // Line against line only where both versions of a conflict have the same shape.
+        let is_even = conflict
+            .and_then(|ix| sides(&self.found, ix))
+            .is_none_or(|(ours, theirs)| ours.len() == theirs.len());
+        let marked = other
+            .as_ref()
+            .filter(|_| is_even)
+            .and_then(|other| crate::syntax::difference(&line.text, &other.text))
+            .map(|(range, _)| (range, strong));
+        let sign = match change {
+            Fate::Same => ("", colors.muted_foreground),
+            Fate::Added => ("+", colors.success),
+            Fate::Removed => ("−", colors.danger),
+        };
+        let edge = match conflict {
+            Some(_) => {
+                let label = format!("Line {} of {id}", step + 1);
+                Checkbox::new("line")
+                    .small()
+                    .checked(is_in)
+                    .accessibility_label(label)
+                    .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(conflict) = conflict {
+                            this.toggle(conflict, (side, step), cx);
                         }
-                        graph::paint(window, path, color(side).opacity(strength));
-                    }
-                    if let Some((flows, since)) = flow
-                        && flows[ix]
-                    {
-                        let part = motion::part(since.elapsed(), FLOW);
-                        let head = crate::panorama::ease(part);
-                        for late in 0..18_u8 {
-                            let late = f32::from(late);
-                            let at = along(start, end, (head - late * 0.012).max(0.));
-                            let radius = theme::CHARGE_RADIUS * (1. - late * 0.03);
-                            let light = (1. - late / 18.) * (1. - part * 0.3);
-                            graph::circle(window, at, radius, theme::ring().opacity(light));
-                        }
-                    }
+                    }))
+                    .into_any_element()
+            }
+            None => div().text_color(sign.1).child(sign.0).into_any_element(),
+        };
+        let text = colored(&line.text, self.language(), marked);
+        half()
+            .id(SharedString::from(format!("{id} {ix}")))
+            .test_support()
+            .when_some(behind, Styled::bg)
+            .when_some(conflict, |half, conflict| {
+                half.cursor_pointer()
+                    .hover(|half| half.bg(color.opacity(if is_in { 0.26 } else { 0.16 })))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.toggle(conflict, (side, step), cx);
+                    }))
+            })
+            .child(number(line.number.map(|number| number as usize), cx))
+            .child(h_flex().flex_none().w(theme::SIGN_WIDTH).child(edge))
+            .child(
+                self.render_text(text, cx)
+                    .when(is_out, |text| text.opacity(0.42)),
+            )
+            .into_any_element()
+    }
+
+    fn render_text(&self, text: gpui_kit::StyledText, cx: &App) -> gpui_kit::Div {
+        let colors = cx.theme();
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .font_family(colors.mono_font_family.clone())
+            .text_size(colors.mono_font_size)
+            .whitespace_nowrap()
+            .child(div().relative().left(self.aside.at()).child(text))
+    }
+
+    fn render_versions(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let names = self.names(cx);
+        let first = range.start;
+        let rows = range.filter_map(|ix| {
+            let place = *self.versions.places.get(ix)?;
+            let (light, aside) = self.entry(ix - first);
+            Some(
+                h_flex()
+                    .id(ix)
+                    .relative()
+                    .left(aside)
+                    .opacity(light)
+                    .w_full()
+                    .h(theme::code_row_height())
+                    .child(self.render_half(Side::Ours, place, &names, cx))
+                    .child(self.render_half(Side::Theirs, place, &names, cx))
+                    .into_any_element(),
+            )
+        });
+        rows.collect()
+    }
+
+    /// How visible the row is while a file comes in, and how far it still has to move.
+    fn entry(&self, from_top: usize) -> (f32, Pixels) {
+        let Some(opened) = self.opened else {
+            return (1., Pixels::ZERO);
+        };
+        let late = motion::LINE_DELAY * u32::try_from(from_top.min(40)).unwrap_or_default();
+        let part = motion::part(opened.elapsed().saturating_sub(late), motion::LINE_ENTRY);
+        let part = motion::settle(part);
+        (part, theme::ENTRY * (1. - part))
+    }
+
+    /// The whole file at a glance: where the conflicts are, and what has changed.
+    fn render_strip(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let count = as_f32(self.versions.places.len().max(1));
+        let marks = self.versions.marks.iter().map(|mark| {
+            let color = match mark.kind {
+                Kind::Added => cx.theme().success.opacity(0.45),
+                Kind::Removed => cx.theme().danger.opacity(0.35),
+                Kind::Conflict(ix) if self.choices.get(ix).is_some_and(Option::is_none) => {
+                    cx.theme().danger
                 }
-                let ring = theme::ring().opacity(0.4 + 0.6 * lights[2]);
-                graph::halo(
-                    window,
-                    end,
-                    theme::NODE_RADIUS * 4.,
-                    ring.opacity(lights[2]),
-                );
-                graph::circle(window, end, theme::NODE_RADIUS * 1.5, ring);
-                let core = theme::NODE_RADIUS * (1.5 - theme::HAIRLINE / theme::NODE_RADIUS * 1.5);
-                graph::circle(window, end, core * (1. - lights[2]), background);
-            },
-        )
-        .flex_none()
-        .w_full()
-        .h(theme::MEETING_HEIGHT)
+                Kind::Conflict(_) => theme::ring().opacity(0.35),
+            };
+            let is_conflict = matches!(mark.kind, Kind::Conflict(_));
+            let part = |row: usize| as_f32(row) / count;
+            (
+                part(mark.rows.start),
+                part(mark.rows.end),
+                color,
+                is_conflict,
+            )
+        });
+        let marks: Vec<_> = marks.collect();
+        div()
+            .id("marks")
+            .flex_none()
+            .w(theme::STRIP_WIDTH)
+            .h_full()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let bounds = this.upper.viewport_bounds();
+                    let count = as_f32(this.versions.places.len());
+                    let height = bounds.size.height.min(theme::code_row_height() * count);
+                    let part = (event.position.y - bounds.top()) / height.max(theme::HAIRLINE);
+                    let row = count * part.clamp(0., 1.);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "a row of the file"
+                    )]
+                    let row = row as usize;
+                    this.reveal = Some(row);
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        // A short file does not fill it: its marks stand beside their lines.
+                        let whole = bounds.size.height.min(theme::code_row_height() * count);
+                        for (from, to, color, is_conflict) in &marks {
+                            let top = bounds.top() + whole * *from;
+                            let height = (whole * (to - from)).max(theme::MAP_LINE);
+                            // Conflicts take the whole width, the rest is thinner.
+                            let width = bounds.size.width * if *is_conflict { 1. } else { 0.5 };
+                            let area = Bounds::new(point(bounds.left(), top), size(width, height));
+                            window.paint_quad(fill(area, *color));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn state(&self, conflict: usize, names: &[SharedString; 2]) -> SharedString {
+        let choice = self.choices.get(conflict).and_then(Option::as_ref);
+        match choice {
+            None => "not decided: take a version or single lines above".into(),
+            Some(Choice::Take(side)) => {
+                let (ours, theirs) = sides(&self.found, conflict).unwrap_or_default();
+                let lines = if *side == Side::Ours { ours } else { theirs };
+                let name = &names[usize::from(*side == Side::Theirs)];
+                if lines.is_empty() {
+                    format!("{name}, so nothing goes here").into()
+                } else {
+                    name.clone()
+                }
+            }
+            Some(Choice::Both) => "both versions".into(),
+            Some(Choice::Lines(lines)) if lines.is_empty() => {
+                "neither version, nothing goes here".into()
+            }
+            Some(Choice::Lines(_)) => "picked lines".into(),
+            Some(Choice::Text(_)) => "written by hand".into(),
+        }
     }
 
     fn render_result_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let choice = self.choices.get(self.current).and_then(Option::as_ref);
-        let [ours, theirs] = self.names(cx);
-        let state: SharedString = match choice {
-            None => "not decided yet".into(),
-            Some(Choice::Take(Side::Ours)) => ours,
-            Some(Choice::Take(Side::Theirs)) => theirs,
-            Some(Choice::Both) => "both versions".into(),
-            Some(Choice::Lines(lines)) if lines.is_empty() => "neither version".into(),
-            Some(Choice::Lines(_)) => "picked lines".into(),
-            Some(Choice::Text(_)) => "written by hand".into(),
-        };
         let pick = |id: &'static str, label: &'static str, choice: Choice, is_on: bool| {
-            controls::tool(id)
-                .h(theme::FILTER_HEIGHT)
+            controls::text(id, true, cx)
                 .label(label)
-                .when(is_on, |button| button.bg(colors.secondary))
+                .when(is_on, |button| controls::lit(button, cx))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.focus.focus(window, cx);
                     this.choose(Some(choice.clone()), cx);
@@ -775,18 +980,12 @@ impl MergeView {
         let is_writing = self.editor.is_some();
         header(cx)
             .border_t_1()
-            .child(div().flex_none().font_semibold().child("Result"))
+            .child(div().flex_1().min_w_0().font_semibold().child("Result"))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if choice.is_none() {
-                        colors.danger
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .child(state),
+                    .flex_none()
+                    .text_color(colors.muted_foreground)
+                    .child(format!("Conflict {}:", self.current + 1)),
             )
             .when(!is_writing, |header| {
                 header
@@ -803,8 +1002,7 @@ impl MergeView {
                         choice == Some(&neither),
                     ))
                     .child(
-                        controls::tool("edit")
-                            .h(theme::FILTER_HEIGHT)
+                        controls::text("edit", true, cx)
                             .icon(IconName::Pencil)
                             .label("Edit")
                             .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
@@ -813,8 +1011,7 @@ impl MergeView {
             .when(is_writing, |header| {
                 header
                     .child(
-                        controls::tool("cancel edit")
-                            .h(theme::FILTER_HEIGHT)
+                        controls::text("cancel edit", true, cx)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editor = None;
@@ -833,64 +1030,128 @@ impl MergeView {
             })
     }
 
-    fn render_rows(&self, range: std::ops::Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_result(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme();
-        let language = self.path.as_deref().and_then(Language::of);
+        let names = self.names(cx);
+        let first = range.start;
         let rows = range.filter_map(|ix| {
             let row = self.result.get(ix)?;
+            let is_open = row
+                .conflict
+                .is_some_and(|ix| self.choices.get(ix).is_some_and(Option::is_none));
             let tint = match row.from {
-                Origin::Agreed => None,
-                Origin::Side(side) => Some(color(side)),
-                Origin::Written => Some(theme::ring()),
-                Origin::Nothing => Some(colors.muted_foreground),
-                Origin::Open => Some(colors.danger),
+                Origin::Side(side) => color(side),
+                Origin::Written => theme::ring(),
+                _ if is_open => colors.danger,
+                _ => colors.muted_foreground,
             };
+            let (mut light, mut aside) = self.entry(ix - first);
+            let mut glow = 0.;
+            if let Some((conflict, since)) = self.arrived
+                && row.conflict == Some(conflict)
+                && matches!(row.from, Origin::Side(_) | Origin::Written)
+            {
+                // The new lines come in one after another, and cool down.
+                let head = self.result[..ix]
+                    .iter()
+                    .rposition(|row| row.from == Origin::Head)
+                    .unwrap_or(ix);
+                let late =
+                    motion::LINE_DELAY * u32::try_from((ix - head).min(24)).unwrap_or(24) * 2;
+                let passed = since.elapsed().saturating_sub(late);
+                let part = motion::settle(motion::part(passed, motion::LINE_ENTRY));
+                light = part;
+                aside = theme::ENTRY * (1. - part);
+                glow = 0.35 * (1. - motion::settle(motion::part(passed, ARRIVAL)));
+            }
             let is_current = row.conflict == Some(self.current);
-            let is_code = !matches!(row.from, Origin::Open | Origin::Nothing);
-            let conflict = row.conflict;
-            Some(
-                h_flex()
-                    .id(ix)
-                    .w_full()
-                    .h(theme::CODE_ROW_HEIGHT)
-                    .pr_4()
-                    .border_l_2()
-                    .border_color(tint.unwrap_or(colors.transparent))
-                    .when_some(tint, |row, tint| {
-                        row.bg(tint.opacity(if is_current { 0.14 } else { 0.06 }))
-                    })
-                    .when_some(conflict, |row, conflict| {
-                        row.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.focus.focus(window, cx);
-                                this.go(conflict, cx);
-                            }))
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(theme::LINE_NUMBER_WIDTH)
-                            .pr_3()
-                            .text_right()
-                            .font_family(colors.mono_font_family.clone())
-                            .text_size(theme::SMALL_TEXT)
-                            .text_color(colors.muted_foreground)
-                            .children(row.number.map(|number| number.to_string())),
-                    )
-                    .child(if is_code {
-                        div()
-                            .font_family(colors.mono_font_family.clone())
-                            .text_size(colors.mono_font_size)
-                            .whitespace_nowrap()
-                            .child(colored(&row.text, language, None, false))
-                    } else {
-                        div()
-                            .text_sm()
-                            .text_color(tint.unwrap_or(colors.foreground))
-                            .child(row.text.clone())
-                    })
-                    .into_any_element(),
-            )
+            let base = h_flex()
+                .id(ix)
+                .w_full()
+                .h(theme::code_row_height())
+                .when_some(row.conflict, |row, conflict| {
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                            this.select(conflict, cx);
+                        }))
+                });
+            let strength = if is_current { 0.2 } else { 0.1 };
+            let element = match row.from {
+                Origin::Head => {
+                    let conflict = row.conflict.unwrap_or_default();
+                    base.bg(tint.opacity(strength))
+                        .text_size(theme::SMALL_TEXT)
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .w(theme::LINE_NUMBER_WIDTH + theme::SIGN_WIDTH)
+                                .pr_1()
+                                .justify_end()
+                                .child(
+                                    Icon::new(if is_open {
+                                        IconName::TriangleAlert
+                                    } else {
+                                        IconName::Check
+                                    })
+                                    .xsmall()
+                                    .text_color(tint),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_semibold()
+                                        .child(format!("Conflict {}", conflict + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(if is_open {
+                                            colors.danger
+                                        } else {
+                                            colors.muted_foreground
+                                        })
+                                        .child(self.state(conflict, &names)),
+                                ),
+                        )
+                }
+                Origin::Gap => base.child(gap(
+                    is_open.then_some(tint).filter(|_| row.conflict.is_some()),
+                    cx,
+                )),
+                from => {
+                    let behind = match from {
+                        Origin::Agreed => None,
+                        Origin::Added => Some(theme::changed(true, false)),
+                        _ => Some(tint.opacity(0.14 + glow)),
+                    };
+                    let sign = if from == Origin::Added { "+" } else { "" };
+                    let text = colored(&row.text, self.language(), None);
+                    base.when_some(behind, Styled::bg)
+                        .child(number(row.number, cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(theme::SIGN_WIDTH)
+                                .text_color(colors.success)
+                                .child(sign),
+                        )
+                        .child(
+                            self.render_text(text, cx)
+                                .relative()
+                                .left(aside)
+                                .opacity(light),
+                        )
+                }
+            };
+            Some(element.into_any_element())
         });
         rows.collect()
     }
@@ -946,71 +1207,125 @@ impl MergeView {
     }
 
     fn render_page(&self, path: &str, cx: &mut Context<Self>) -> AnyElement {
-        let found = self.found.clone();
-        let Some((ours, theirs)) = sides(&found, self.current) else {
+        if self.choices.is_empty() {
             return if self.reading.is_some() {
                 div().into_any_element()
             } else {
                 self.render_whole(path, cx)
             };
-        };
+        }
         let [our_name, their_name] = self.names(cx);
-        let view = cx.entity();
-        let count = self.result.len();
+        // Sideways all three texts are moved by hand, and alike.
+        let list = |mut list: gpui_kit::UniformList, handle: &UniformListScrollHandle| {
+            list.style().restrict_scroll_to_axis = Some(true);
+            list.track_scroll(handle).size_full()
+        };
+        let upper = uniform_list(
+            "versions",
+            self.versions.places.len(),
+            cx.processor(|this, range, _, cx| this.render_versions(range, cx)),
+        );
+        let lower = uniform_list(
+            "result",
+            self.result.len(),
+            cx.processor(|this, range, _, cx| this.render_result(range, cx)),
+        );
+        let place = |id: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .relative()
+                .min_w_0()
+                .min_h_0()
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    if this.aside.scroll(event, window) {
+                        cx.notify();
+                    }
+                }))
+        };
         v_flex()
             .size_full()
             .child(
                 h_flex()
                     .flex_none()
+                    .w_full()
+                    .child(self.render_name(Side::Ours, our_name, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(theme::HAIRLINE)
+                            .h(theme::HEADER_HEIGHT)
+                            .bg(cx.theme().border),
+                    )
+                    .child(self.render_name(Side::Theirs, their_name, cx))
+                    .child(div().flex_none().w(theme::STRIP_WIDTH)),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
                     .items_start()
                     .w_full()
-                    .h(relative(0.4))
-                    .child(self.render_side(Side::Ours, our_name, ours, theirs, cx))
-                    .child(div().w(theme::HAIRLINE).h_full().bg(cx.theme().border))
-                    .child(self.render_side(Side::Theirs, their_name, theirs, ours, cx)),
+                    .h(relative(theme::VERSIONS_PART))
+                    .child(
+                        place("two versions")
+                            .flex_1()
+                            .h_full()
+                            .child(list(upper, &self.upper))
+                            .vertical_scrollbar(&self.upper),
+                    )
+                    .child(self.render_strip(cx)),
             )
-            .child(self.render_meeting(cx))
             .child(self.render_result_header(cx))
-            .child(div().relative().flex_1().min_h_0().map(|place| {
-                match &self.editor {
-                    Some(editor) => place.p_2().child(
+            .child(match &self.editor {
+                Some(editor) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .child(
                         div()
                             .size_full()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(cx.theme().mono_font_size)
                             .child(Textarea::new(editor).h(relative(1.))),
-                    ),
-                    None => place
-                        .child(
-                            uniform_list("result", count, move |range, _, cx| {
-                                view.update(cx, |this, cx| this.render_rows(range, cx))
-                            })
-                            .track_scroll(&self.scroll)
-                            .size_full(),
-                        )
-                        .vertical_scrollbar(&self.scroll),
-                }
-            }))
+                    )
+                    .into_any_element(),
+                None => place("the result")
+                    .flex_1()
+                    .child(list(lower, &self.lower))
+                    .vertical_scrollbar(&self.lower)
+                    .into_any_element(),
+            })
+            .child(side_bar(&self.aside))
             .into_any_element()
     }
 }
 
-/// A place on the way from `start` to `end`: down, across, and down again.
-fn along(start: Point<Pixels>, end: Point<Pixels>, part: f32) -> Point<Pixels> {
-    let rest = 1. - part;
-    let middle = start.y + (end.y - start.y) * 0.5;
-    let weights = [
-        rest.powi(3),
-        3. * rest.powi(2) * part,
-        3. * rest * part.powi(2),
-        part.powi(3),
-    ];
-    let points = [start, point(start.x, middle), point(end.x, middle), end];
-    let mut at = Point::default();
-    for (weight, corner) in weights.into_iter().zip(points) {
-        at = point(at.x + corner.x * weight, at.y + corner.y * weight);
+/// What the parts of a version are called, and its key.
+fn names_of(side: Side) -> (&'static str, &'static str) {
+    match side {
+        Side::Ours => ("ours", "1"),
+        Side::Theirs => ("theirs", "2"),
     }
-    at
+}
+
+fn number(number: Option<usize>, cx: &App) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .w(theme::LINE_NUMBER_WIDTH)
+        .pr_2()
+        .text_right()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(theme::SMALL_TEXT)
+        .text_color(cx.theme().muted_foreground)
+        .children(number.map(|number| number.to_string()))
+}
+
+/// Hatched: the other text has lines here, and this one has not.
+fn gap(tint: Option<Hsla>, cx: &App) -> gpui_kit::Div {
+    let color = tint.map_or(cx.theme().foreground.opacity(0.09), |tint| {
+        tint.opacity(0.22)
+    });
+    div().size_full().bg(theme::hatching(color))
 }
 
 impl Focusable for MergeView {
@@ -1021,6 +1336,8 @@ impl Focusable for MergeView {
 
 impl Render for MergeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let length = theme::code_width(&self.versions.widest, window, cx);
+        self.aside.set_text(length);
         self.animate(window, cx);
         let path = self.path.clone().unwrap_or_default();
         v_flex()
@@ -1043,46 +1360,5 @@ impl Render for MergeView {
             }))
             .child(self.render_header(&path, cx))
             .child(div().flex_1().min_h_0().child(self.render_page(&path, cx)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn picked_lines_keep_the_order_of_their_side() {
-        let (ours, theirs) = (Side::Ours, Side::Theirs);
-        let pick = |lines: &[(Side, usize)], line| toggled(lines.to_vec(), line);
-        assert_eq!(
-            pick(&[(theirs, 1), (ours, 2)], (ours, 0)),
-            Some(Choice::Lines(vec![(theirs, 1), (ours, 0), (ours, 2)]))
-        );
-        assert_eq!(
-            pick(&[(theirs, 1), (ours, 2)], (theirs, 3)),
-            Some(Choice::Lines(vec![(theirs, 1), (theirs, 3), (ours, 2)]))
-        );
-        assert_eq!(pick(&[(ours, 2)], (ours, 2)), None);
-    }
-
-    #[test]
-    fn the_result_has_a_place_for_what_is_open() {
-        let found = Conflicts {
-            parts: vec![
-                Part::Agreed(vec!["1".into()]),
-                Part::Conflict {
-                    ours: vec!["a".into(), "b".into()],
-                    theirs: vec!["c".into()],
-                },
-                Part::Agreed(vec!["2".into()]),
-            ],
-            ..Conflicts::default()
-        };
-        let numbers = |choice| {
-            let rows = result(&found, &[choice]);
-            rows.iter().map(|row| row.number).collect::<Vec<_>>()
-        };
-        assert_eq!(numbers(None), [Some(1), None, Some(2)]);
-        assert_eq!(numbers(Some(Choice::Both)).last(), Some(&Some(5)));
     }
 }

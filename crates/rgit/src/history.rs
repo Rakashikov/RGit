@@ -62,6 +62,8 @@ const PULSE: Duration = Duration::from_millis(33);
 pub struct HistoryList {
     repository: Entity<Repository>,
     selected: Option<Selection>,
+    /// The commit that was selected last, to come back to from the page with the changes.
+    last: Option<ObjectId>,
     /// The row of `HEAD`, once it was read.
     head: Option<usize>,
     filter: Entity<InputState>,
@@ -157,8 +159,12 @@ impl HistoryList {
                 if this.matches.is_some() && this.found_in != repository.read(cx).history().len() {
                     this.find(false, cx);
                 }
-                if this.selected.is_none() && repository.read(cx).refs().is_some() {
-                    this.select(0, cx);
+                if this.selected.is_none()
+                    && repository.read(cx).refs().is_some()
+                    && let Some(home) = this.home(cx)
+                {
+                    this.select(home, cx);
+                    this.scroll.scroll_to_item(home, ScrollStrategy::Nearest);
                 }
                 this.keep_pulse(cx);
                 cx.notify();
@@ -178,6 +184,7 @@ impl HistoryList {
         Self {
             repository,
             selected: None,
+            last: None,
             head: None,
             filter,
             matches: None,
@@ -237,7 +244,7 @@ impl HistoryList {
             }
         }
         if gone {
-            self.select(0, cx);
+            self.select(self.home(cx).unwrap_or(0), cx);
         }
         if self.matches.is_some() {
             self.find(false, cx);
@@ -249,7 +256,7 @@ impl HistoryList {
         if !session::settings(cx).motion {
             return;
         }
-        let top = graph::first_visible(&self.scroll, theme::ROW_HEIGHT);
+        let top = graph::first_visible(&self.scroll, theme::row_height());
         let history = self.repository.read(cx).history();
         let rows = top.saturating_sub(MAX_TRAVEL)..top + 3 * MAX_TRAVEL;
         self.settling = Some(Settling {
@@ -342,7 +349,7 @@ impl HistoryList {
             return None;
         }
         let offset = self.scroll.0.borrow().base_handle.offset().y;
-        let place = (at.y - bounds.top() - offset) / theme::ROW_HEIGHT;
+        let place = (at.y - bounds.top() - offset) / theme::row_height();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -363,7 +370,7 @@ impl HistoryList {
         let drift = drift.unwrap_or_default().of(node.color.index());
         let place = self.place(cx);
         #[expect(clippy::cast_precision_loss, reason = "a row near the screen")]
-        let y = theme::ROW_HEIGHT * ((row + place.first) as f32 + 0.5) - place.offset;
+        let y = theme::row_height() * ((row + place.first) as f32 + 0.5) - place.offset;
         Some(point(
             place.bounds.left() + theme::LANE_WIDTH * (f32::from(node.lane) + 0.75) + drift,
             place.bounds.top() + y,
@@ -464,7 +471,7 @@ impl HistoryList {
                     cx.background_executor().timer(PULSE).await;
                     let updated = this.update(cx, |this, cx| {
                         let is_visible = motion::is_awake(cx)
-                            && graph::first_visible(&this.scroll, theme::ROW_HEIGHT) < MAX_TRAVEL;
+                            && graph::first_visible(&this.scroll, theme::row_height()) < MAX_TRAVEL;
                         if is_visible {
                             this.phase = (this.phase + 0.06) % 1.;
                             cx.notify();
@@ -503,6 +510,34 @@ impl HistoryList {
         self.announce(cx);
     }
 
+    /// Back to the commit that was selected last. `false` when there are no commits.
+    pub fn go_to_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let repository = self.repository.read(cx);
+        let history = repository.history();
+        let head = repository.refs().and_then(|refs| refs.head.id());
+        let id = [self.last, head]
+            .into_iter()
+            .flatten()
+            .find(|id| history.row_of(*id).is_some())
+            .or_else(|| history.commit(0).map(|commit| commit.id));
+        if let Some(id) = id {
+            self.reveal(id, window, cx);
+        }
+        id.is_some()
+    }
+
+    /// The item to begin with. `None` while it has not been read.
+    fn home(&self, cx: &App) -> Option<usize> {
+        let history = self.repository.read(cx).history();
+        if !session::settings(cx).separate_changes || self.matches.is_some() {
+            Some(0)
+        } else if !history.is_empty() {
+            Some(self.head.unwrap_or(0) + self.first(cx))
+        } else {
+            history.is_complete().then_some(0)
+        }
+    }
+
     fn scroll_to_selected(&self, strategy: ScrollStrategy, cx: &App) {
         if let Some(ix) = self.selected_ix(cx) {
             self.scroll.scroll_to_item(ix, strategy);
@@ -528,6 +563,12 @@ impl HistoryList {
         let ix = self
             .selected_ix(cx)
             .map_or(0, |ix| ix.saturating_add_signed(delta).min(last));
+        // The changes are another page then. An arrow key does not turn pages.
+        let ix = if session::settings(cx).separate_changes {
+            ix.max(self.first(cx)).min(last)
+        } else {
+            ix
+        };
         self.select(ix, cx);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
@@ -551,6 +592,9 @@ impl HistoryList {
 
     fn announce(&mut self, cx: &mut Context<Self>) {
         if let Some(selected) = self.selected {
+            if let Selection::Commit { id, .. } = selected {
+                self.last = Some(id);
+            }
             cx.emit(HistoryEvent::Selected(selected));
         }
         cx.notify();
@@ -673,7 +717,7 @@ impl HistoryList {
                 let element = self
                     .render_row(id, ix, selection, cx)
                     .relative()
-                    .top(theme::ROW_HEIGHT * self.travel(commit.id, row))
+                    .top(theme::row_height() * self.travel(commit.id, row))
                     .opacity(self.presence(commit.id, row))
                     .child(
                         div()
@@ -763,7 +807,7 @@ impl HistoryList {
             .id(id)
             .test_support()
             .w_full()
-            .h(theme::ROW_HEIGHT)
+            .h(theme::row_height())
             .pr_3()
             .gap_2()
             .pl_0p5()
@@ -1174,13 +1218,13 @@ impl Render for HistoryList {
                                     |_, _, _| (),
                                     move |bounds, (), window, _| {
                                         let offset = scroll.0.borrow().base_handle.offset().y;
-                                        let top = bounds.top() + theme::ROW_HEIGHT * row + offset;
+                                        let top = bounds.top() + theme::row_height() * row + offset;
                                         let place = Bounds::new(
                                             point(bounds.left(), top),
-                                            size(bounds.size.width, theme::ROW_HEIGHT),
+                                            size(bounds.size.width, theme::row_height()),
                                         );
                                         window.paint_quad(fill(place, back));
-                                        let edge = size(theme::MARK_WIDTH, theme::ROW_HEIGHT);
+                                        let edge = size(theme::MARK_WIDTH, theme::row_height());
                                         let edge = Bounds::new(place.origin, edge);
                                         window.paint_quad(fill(edge, line));
                                     },
@@ -1202,6 +1246,8 @@ impl Render for HistoryList {
                                 list.child(
                                     v_flex()
                                         .absolute()
+                                        .top_0()
+                                        .left_0()
                                         .size_full()
                                         .items_center()
                                         .justify_center()
@@ -1211,9 +1257,10 @@ impl Render for HistoryList {
                                 )
                             }),
                     )
-                    .when(!is_filtered, |row| {
-                        row.child(graph::map(pages, self.scroll.clone(), first, selected))
-                    }),
+                    .when(
+                        !is_filtered && session::settings(cx).look.shows_map,
+                        |row| row.child(graph::map(pages, self.scroll.clone(), first, selected)),
+                    ),
             )
     }
 }

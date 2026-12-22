@@ -12,7 +12,7 @@ The rules behind the look of RGit, so that new screens look like they belong. Va
 6. **Selection** is a light layer with a 2 px white bar on the left, everywhere.
 7. **Geist** for the interface. **Geist Mono** only for code and hashes.
 8. **Motion explains a change:** a commit joins the graph, a branch moves. Only unpushed commits run along a line. Reduced motion switches it off, and what moves by itself rests when nobody has touched the window for 20 seconds.
-9. Dark only. Sentence case. Name the object and the verb: "Delete branch".
+9. Dark only: black, graphite or midnight. Sentence case. Name the object and the verb: "Delete branch".
 
 ## Tokens
 
@@ -22,13 +22,39 @@ The rules behind the look of RGit, so that new screens look like they belong. Va
 | Text / dim text | `#eceff4` / `#939aa8` |
 | Line / strong line | `#dfe8ff17` / `#dfe8ff2b` |
 | Hover / selected / selected in focus | `#dfe8ff0f` / `#dfe8ff14` / `#dfe8ff24` |
-| Accent / text on accent / accent text | `#6fd6ff` / `#00171f` / `#8adeff` |
+| Accent | `#6fd6ff`, or one of the branch colours. The branches then share the rest |
 | Branches | `#6fd6ff` `#f0c274` `#a897ff` `#e39be8` `#7f9dff` `#c5cbd6` |
 | Added / removed | `#7ee2a8` / `#ff8b7d` |
 
 Radius 6 px, chips 4 px. History row 29 px, lanes 20 px apart, background dots every 20 px.
 
 Controls are 32 px high in the toolbar and in forms, 26 px in panel headers, segments 22 px. Sizes are constants in `theme.rs`.
+
+The values are the usual look. People choose the accent, the background, the size of text and code, and
+the height of rows in the settings: `Look` in `theme.rs`. Ask `theme.rs` for a colour or a row height
+when drawing, never keep one.
+
+## The sign
+
+An R made of two branches. One runs straight, the other comes back and goes on to a hollow commit.
+`logo.rs` draws it in the colours of the look, `assets/rgit.svg` and `rgit.ico` are the same letter for
+the system. In "About" it draws itself once.
+
+## Where the accent is
+
+It says "this is on", "this is waiting" or "this can be done here". One filled button at a time is the next
+step (`main_action`). A tool that is on, or has something to do, is tinted (`lit`): Push with commits, Overview,
+the next conflict. Words that do something where they stand are in the accent (`text`): Stage, Start over,
+Use both. Numbers of what waits are, too. Everything else is grey.
+
+## Several files, and Shift
+
+- A click selects a file, Shift + click everything up to it, Ctrl + click one more. There are no boxes to tick
+  for it: selected rows look selected. Whatever is done to one of them is done to all, and the button says to how
+  many. The file clicked last is the one on the screen.
+- While Shift is held, a button offers its bigger step and says so: Stage becomes "Stage all", Commit "Commit and
+  push", Push "Push tags", Undo "Redo" (`controls::has_shift`). The bigger step never destroys work.
+- The button keeps its width, so nothing beside it moves. Capital letters in a message do not switch it.
 
 ## Nothing jumps
 
@@ -52,12 +78,39 @@ sight are drawn. The selected layer comes into sight by itself.
 
 ## Conflicts
 
-Two versions side by side, the result below, and a line from each that lights up when its code goes
-into the result. Blue is always the version that is here, the second colour is the one that comes in.
+Both versions as whole files side by side, the result below, the same place of the file in all three.
+They scroll as one, down and sideways. A row stands for the same line everywhere: where a text has
+nothing, its row is hatched. Inside the file:
+
+- A conflict has a bar with its number and the colours of both versions. The colour of the current branch
+  is the version that is here, the second colour is the one that comes in. In the result the bar is red until
+  the conflict is decided.
+- Green and red are lines that Git has added or taken out by itself. They need no answer.
+- A strip on the right shows the whole file: red marks are open conflicts. A click goes there.
+
+A checkbox takes a line, a whole version of one conflict, or, beside the name, a version in every
+conflict. What is ticked first stands above. A choice does not move the lines after it.
 Keys: `1` ours, `2` theirs, `3` both. One button in one place leads on: next conflict, then
 "Resolve file", then the next file opens by itself.
 
+## Motion
+
+It answers something the user did, shows where things went, and is over in a quarter of a second.
+
+- A page, a tab, a section of the settings: comes in from below (`Entrance`). Rows follow one another.
+- The mark of a chosen tab, segment or section slides to the next one (`Slider`).
+- Rows below a folded heading glide to their place. The code glides to the next conflict, and chosen lines glow
+  in the result.
+- Who leafs through quickly sees the content at once. "Animations" in the settings turns everything off.
+
 ## Window
+
+The branches on the left stay on every page, also beside a conflict. Only the user hides them.
 
 Title bar with menu and project tabs, toolbar, branches on the left with collapsible sections,
 graph and history on top, file layers to the right of the graph, files and diff below, status bar.
+
+Uncommitted changes stand below the graph, or on a page of their own: a setting, off at first. The page
+has two lists, unstaged above staged, the code in full height and the message below it. Two entries at
+the top of the sidebar lead to it and back. A file that was staged makes room for the next one, so one
+key goes through them all. With single lines staged a file is in both lists, and shows the same code.

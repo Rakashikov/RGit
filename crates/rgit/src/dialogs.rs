@@ -438,7 +438,7 @@ impl Render for Plan {
             let highlight = colors.list_active;
             h_flex()
                 .id(SharedString::from(step.commit.to_string()))
-                .h(theme::SIDEBAR_ROW_HEIGHT * 1.25)
+                .h(theme::sidebar_row_height() * 1.25)
                 .px_2()
                 .gap_2()
                 .text_sm()

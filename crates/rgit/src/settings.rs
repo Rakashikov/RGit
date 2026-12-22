@@ -1,0 +1,687 @@
+//! The settings. Every change is visible at once in the window behind them.
+
+use std::sync::Arc;
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+        h_flex,
+        menu::{DropdownMenu as _, PopupMenuItem},
+        scroll::ScrollableElement as _,
+        switch::Switch,
+        v_flex,
+    },
+    div, fill,
+    prelude::FluentBuilder as _,
+};
+use rgit_core::{Commit, ObjectId, Page};
+use rgit_graph::Layout;
+
+use crate::{
+    actions::ConnectAccount,
+    controls::{self, OnPick},
+    graph::{self, Drift, Uncommitted},
+    motion,
+    session::{self, Settings},
+    syntax::Token,
+    theme::{self, Accent, Look, TextSize, Tone},
+};
+
+/// Fonts for code that many people have. Only those on this computer are offered.
+const CODE_FONTS: [&str; 12] = [
+    "Cascadia Code",
+    "Cascadia Mono",
+    "Consolas",
+    "Fira Code",
+    "Hack",
+    "IBM Plex Mono",
+    "Iosevka",
+    "JetBrains Mono",
+    "Menlo",
+    "SF Mono",
+    "Source Code Pro",
+    "Ubuntu Mono",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    General,
+    Appearance,
+    Code,
+    Git,
+    Accounts,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Code,
+        Self::Git,
+        Self::Accounts,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Code => "Code",
+            Self::Git => "Git",
+            Self::Accounts => "Accounts",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings2,
+            Self::Appearance => IconName::Palette,
+            Self::Code => IconName::Code,
+            Self::Git => IconName::GitBranch,
+            Self::Accounts => IconName::CircleUser,
+        }
+    }
+}
+
+struct SettingsView {
+    section: Section,
+    slider: motion::Slider,
+    entrance: motion::Entrance<Section>,
+    code_fonts: Vec<SharedString>,
+    sample: Arc<Page>,
+}
+
+pub fn open(window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| SettingsView::new(cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title("Settings")
+            .w(theme::WIDE_DIALOG_WIDTH)
+            .child(view.clone())
+    });
+}
+
+fn change(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+    session::update(cx, |session| change(&mut session.settings));
+}
+
+/// One choice of several, for a setting.
+fn choice(
+    label: impl Into<SharedString>,
+    is_chosen: bool,
+    set: impl Fn(&mut Settings) + 'static,
+) -> (SharedString, bool, OnPick) {
+    let pick: OnPick = Box::new(move |_, _, cx| change(cx, &set));
+    (label.into(), is_chosen, pick)
+}
+
+/// A line of the page: what it is about on the left, the control on the right.
+fn setting(
+    title: &'static str,
+    hint: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme();
+    h_flex()
+        .flex_none()
+        .min_h(theme::SETTING_HEIGHT)
+        .py_1p5()
+        .gap_4()
+        .text_sm()
+        .border_b_1()
+        .border_color(colors.border)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().font_medium().child(title))
+                .when(!hint.is_empty(), |text| {
+                    text.child(
+                        div()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .child(hint),
+                    )
+                }),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+fn toggle(
+    title: &'static str,
+    hint: &'static str,
+    value: bool,
+    set: fn(&mut Settings, bool),
+    cx: &App,
+) -> AnyElement {
+    let switch = Switch::new(title)
+        .accessibility_label(title)
+        .checked(value)
+        .on_click(move |checked, _, cx| {
+            let checked = *checked;
+            change(cx, |settings| set(settings, checked));
+        });
+    setting(title, hint, switch, cx)
+}
+
+impl SettingsView {
+    fn new(cx: &App) -> Self {
+        let installed = cx.text_system().all_font_names();
+        Self {
+            section: Section::General,
+            code_fonts: CODE_FONTS
+                .into_iter()
+                .filter(|font| installed.iter().any(|name| name == font))
+                .map(SharedString::from)
+                .collect(),
+            slider: motion::Slider::default(),
+            entrance: motion::Entrance::default(),
+            sample: Arc::new(sample()),
+        }
+    }
+
+    fn render_nav(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let back = cx.theme().list_active;
+        v_flex()
+            .flex_none()
+            .w(theme::SETTINGS_NAV_WIDTH)
+            .gap_0p5()
+            .relative()
+            .child(self.slider.mark(move |bounds, window| {
+                window.paint_quad(fill(bounds, back).corner_radii(theme::CHIP_RADIUS));
+            }))
+            .children(Section::ALL.map(|section| {
+                let is_shown = self.section == section;
+                let colors = cx.theme();
+                let button = controls::tool(section.name())
+                    .w_full()
+                    .accessibility_label(section.name())
+                    .child(
+                        // A button centres what is in it. Names in a list begin at one edge.
+                        h_flex()
+                            .flex_none()
+                            .w(theme::SETTINGS_NAV_WIDTH - theme::NAV_PADDING)
+                            .gap_2()
+                            .child(Icon::new(section.icon()).small())
+                            .child(section.name()),
+                    )
+                    .text_color(if is_shown {
+                        colors.foreground
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }));
+                div()
+                    .relative()
+                    .when(is_shown, |place| place.child(self.slider.target()))
+                    .child(button)
+            }))
+    }
+
+    fn general(settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        vec![
+            toggle(
+                "Reopen tabs on start",
+                "Begin with the repositories that were open the last time",
+                settings.reopens,
+                |settings, value| settings.reopens = value,
+                cx,
+            ),
+            toggle(
+                "Animations",
+                "Branches glide, and commits that wait for a push run along their line",
+                settings.motion,
+                |settings, value| settings.motion = value,
+                cx,
+            ),
+        ]
+    }
+
+    fn appearance(&self, settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        let look = &settings.look;
+        let colors = cx.theme();
+        let accents = Accent::ALL.map(|accent| {
+            let is_chosen = look.accent == accent;
+            controls::icon(SharedString::from(format!("accent {accent:?}")))
+                .p_0()
+                .rounded_full()
+                .border_1()
+                .border_color(if is_chosen {
+                    theme::ring()
+                } else {
+                    colors.transparent
+                })
+                .child(div().flex_none().size_4().rounded_full().bg(accent.color()))
+                .tooltip(format!("{accent:?}"))
+                .on_click(move |_, _, cx| change(cx, |settings| settings.look.accent = accent))
+        });
+        let tones = Tone::ALL.map(|tone| {
+            choice(format!("{tone:?}"), look.tone == tone, move |settings| {
+                settings.look.tone = tone;
+            })
+        });
+        let texts = TextSize::ALL.map(|text| {
+            choice(format!("{text:?}"), look.text == text, move |settings| {
+                settings.look.text = text;
+            })
+        });
+        let rows = [("Comfortable", false), ("Compact", true)].map(|(label, is_compact)| {
+            choice(label, look.is_compact == is_compact, move |settings| {
+                settings.look.is_compact = is_compact;
+            })
+        });
+        let reset = controls::text("reset appearance", has_own_look(look), cx)
+            .label("Reset appearance")
+            .on_click(|_, _, cx| {
+                change(cx, |settings| {
+                    // The font of the code is on another page, and stays.
+                    let old = std::mem::take(&mut settings.look);
+                    settings.look.code_font = old.code_font;
+                    settings.look.code_size = old.code_size;
+                });
+            });
+        vec![
+            self.render_sample(cx).into_any_element(),
+            setting(
+                "Accent",
+                "The current branch, the main button and links",
+                h_flex().gap_1().children(accents),
+                cx,
+            ),
+            setting("Background", "", controls::segments(tones, cx), cx),
+            setting("Text size", "", controls::segments(texts, cx), cx),
+            setting(
+                "Rows",
+                "Compact rows put more commits and files on the screen",
+                controls::segments(rows, cx),
+                cx,
+            ),
+            toggle(
+                "Show local changes on their own page",
+                "Unstaged and staged files apart, and the code in full height",
+                settings.separate_changes,
+                |settings, value| settings.separate_changes = value,
+                cx,
+            ),
+            toggle(
+                "Grid behind the graph",
+                "",
+                look.has_grid,
+                |settings, value| settings.look.has_grid = value,
+                cx,
+            ),
+            toggle(
+                "Branches panel",
+                "",
+                look.shows_sidebar,
+                |settings, value| settings.look.shows_sidebar = value,
+                cx,
+            ),
+            toggle(
+                "File layers",
+                "The files of a commit as a stack beside the graph",
+                look.shows_layers,
+                |settings, value| settings.look.shows_layers = value,
+                cx,
+            ),
+            toggle(
+                "History map",
+                "The narrow strip with the whole history",
+                look.shows_map,
+                |settings, value| settings.look.shows_map = value,
+                cx,
+            ),
+            h_flex().flex_none().py_3().child(reset).into_any_element(),
+        ]
+    }
+
+    /// A small history in the chosen look: the window behind may show none.
+    fn render_sample(&self, cx: &App) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let rows = self.sample.commits.iter().enumerate().map(|(ix, commit)| {
+            let look = graph::Look {
+                uncommitted: Uncommitted::None,
+                is_selected: ix == 0,
+                is_alone: false,
+                phase: None,
+                highlighted: None,
+                files: 3,
+                drift: Drift::default(),
+            };
+            h_flex()
+                .flex_none()
+                .h(theme::row_height())
+                .when(ix == 0, |row| row.bg(colors.list_active))
+                .child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(graph::width(self.sample.graph.width()))
+                        .child(graph::row(self.sample.clone(), ix, look)),
+                )
+                .child(
+                    div()
+                        .pl_3()
+                        .text_sm()
+                        .child(SharedString::from(commit.summary.to_string())),
+                )
+        });
+        div()
+            .relative()
+            .flex_none()
+            .h(theme::PREVIEW_HEIGHT)
+            .mb_2()
+            .overflow_hidden()
+            .rounded(colors.radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .child(graph::backdrop())
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .justify_center()
+                    .children(rows),
+            )
+    }
+
+    fn code(&self, settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        let look = &settings.look;
+        let size = look.code_size;
+        let fonts = self.code_fonts.clone();
+        let chosen = look.code_font.clone();
+        let font = controls::action("code font")
+            .label(chosen.clone().unwrap_or_else(|| theme::FONT_MONO.into()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let own = [None].into_iter();
+                own.chain(fonts.iter().cloned().map(Some))
+                    .fold(menu, |menu, font| {
+                        let font = font.map(|font| font.to_string());
+                        let label = font.clone().unwrap_or_else(|| theme::FONT_MONO.into());
+                        menu.item(PopupMenuItem::new(label).checked(chosen == font).on_click(
+                            move |_, _, cx| {
+                                let font = font.clone();
+                                change(cx, |settings| settings.look.code_font = font);
+                            },
+                        ))
+                    })
+            });
+        let step = |id: &'static str, name: &'static str, icon, to: u8| {
+            controls::icon(id)
+                .icon(icon)
+                .tooltip(name)
+                .disabled(!theme::CODE_SIZES.contains(&to))
+                .on_click(move |_, _, cx| change(cx, |settings| settings.look.code_size = to))
+        };
+        let sizes = h_flex()
+            .child(step(
+                "smaller code",
+                "Smaller",
+                IconName::Minus,
+                size.saturating_sub(1),
+            ))
+            .child(
+                div()
+                    .w(theme::CODE_SIZE_WIDTH)
+                    .text_center()
+                    .child(format!("{size} px")),
+            )
+            .child(step(
+                "bigger code",
+                "Bigger",
+                IconName::Plus,
+                size.saturating_add(1),
+            ));
+        vec![
+            render_code(cx).into_any_element(),
+            setting("Font", "", font, cx),
+            setting("Size", "", sizes, cx),
+            toggle(
+                "Diff in two columns",
+                "The old code on the left, the new code on the right",
+                settings.split_diff,
+                |settings, value| settings.split_diff = value,
+                cx,
+            ),
+        ]
+    }
+
+    fn git(settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        let intervals = [(0, "Never"), (5, "5 min"), (15, "15 min"), (60, "1 hour")];
+        let intervals = intervals.map(|(minutes, label)| {
+            choice(label, settings.fetch_minutes == minutes, move |settings| {
+                settings.fetch_minutes = minutes
+            })
+        });
+        vec![
+            setting(
+                "Fetch in the background",
+                "Looks for new commits on the remote",
+                controls::segments(intervals, cx),
+                cx,
+            ),
+            toggle(
+                "Pull with rebase",
+                "Puts your commits after the new ones instead of making a merge",
+                settings.pull_with_rebase,
+                |settings, value| settings.pull_with_rebase = value,
+                cx,
+            ),
+        ]
+    }
+
+    fn accounts(cx: &App) -> Vec<AnyElement> {
+        let colors = cx.theme();
+        let accounts = &session::session(cx).accounts;
+        let mut rows: Vec<_> = accounts
+            .iter()
+            .map(|account| {
+                let host = account.host.clone();
+                h_flex()
+                    .flex_none()
+                    .min_h(theme::SETTING_HEIGHT)
+                    .gap_4()
+                    .text_sm()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_medium().child(account.name.clone()))
+                            .child(
+                                div()
+                                    .text_size(theme::SMALL_TEXT)
+                                    .text_color(colors.muted_foreground)
+                                    .child(account.host.clone()),
+                            ),
+                    )
+                    .child(
+                        controls::text(SharedString::from(format!("disconnect {host}")), true, cx)
+                            .label("Disconnect")
+                            .on_click(move |_, _, cx| {
+                                session::update(cx, |session| {
+                                    session.accounts.retain(|account| account.host != host);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(
+                        "Connect GitHub, GitLab or Gitea to see pull requests and to clone your \
+                         repositories. Everything else works without an account.",
+                    )
+                    .into_any_element(),
+            );
+        }
+        let connect = controls::action("connect")
+            .label("Connect account")
+            .on_click(|_, window, cx| {
+                window.close_dialog(cx);
+                window.dispatch_action(Box::new(ConnectAccount), cx);
+            });
+        rows.push(
+            h_flex()
+                .flex_none()
+                .py_3()
+                .child(connect)
+                .into_any_element(),
+        );
+        rows
+    }
+}
+
+/// Whether something on the page about the appearance was changed.
+fn has_own_look(look: &Look) -> bool {
+    let usual = Look {
+        code_font: look.code_font.clone(),
+        code_size: look.code_size,
+        ..Look::default()
+    };
+    *look != usual
+}
+
+fn render_code(cx: &App) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let line = |change: Option<bool>, words: &[(Option<Token>, &'static str)]| {
+        h_flex()
+            .flex_none()
+            .h(theme::code_row_height())
+            .px_3()
+            .when_some(change, |line, is_added| {
+                line.bg(theme::changed(is_added, false))
+            })
+            .children(words.iter().map(|(token, text)| {
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(token.map_or(colors.foreground, theme::code))
+                    .child(*text)
+            }))
+    };
+    v_flex()
+        .flex_none()
+        .h(theme::PREVIEW_HEIGHT)
+        .mb_2()
+        .py_2()
+        .overflow_hidden()
+        .rounded(colors.radius)
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.background)
+        .font_family(colors.mono_font_family.clone())
+        .text_size(colors.mono_font_size)
+        .child(line(
+            None,
+            &[
+                (Some(Token::Keyword), "fn "),
+                (Some(Token::Call), "greet"),
+                (None, "(name: &"),
+                (Some(Token::Type), "str"),
+                (None, ") {"),
+            ],
+        ))
+        .child(line(
+            Some(false),
+            &[
+                (None, "    println!("),
+                (Some(Token::Text), "\"Hello\""),
+                (None, ");"),
+            ],
+        ))
+        .child(line(
+            Some(true),
+            &[
+                (None, "    println!("),
+                (Some(Token::Text), "\"Hello, {name}\""),
+                (None, ");"),
+            ],
+        ))
+        .child(line(None, &[(None, "}")]))
+}
+
+/// Four commits on two branches.
+fn sample() -> Page {
+    let id = |number: u8| ObjectId::from([number; 20]);
+    let commits = [
+        (4, vec![3, 2], "Merge the new menu", false),
+        (3, vec![1], "Fix the frame rate on start", true),
+        (2, vec![1], "Draw the menu", true),
+        (1, vec![], "Load the map in the background", true),
+    ];
+    let mut page = Page::default();
+    let mut layout = Layout::new(Some(id(4)));
+    for (number, parents, summary, is_published) in commits {
+        let parents: Vec<_> = parents.into_iter().map(id).collect();
+        layout.push(&mut page.graph, id(number), &parents);
+        page.commits.push(Commit {
+            id: id(number),
+            parents: parents.into(),
+            summary: summary.into(),
+            author: "".into(),
+            time: 0,
+            is_published,
+            is_current: true,
+            is_stash: false,
+        });
+    }
+    page
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.entrance.update(self.section, window, cx);
+        let settings = session::settings(cx).clone();
+        let rows = match self.section {
+            Section::General => Self::general(&settings, cx),
+            Section::Appearance => self.appearance(&settings, cx),
+            Section::Code => self.code(&settings, cx),
+            Section::Git => Self::git(&settings, cx),
+            Section::Accounts => Self::accounts(cx),
+        };
+        // One setting after another.
+        let rows = rows.into_iter().enumerate().map(|(ix, row)| {
+            let part = self.entrance.part(ix * 2);
+            div()
+                .relative()
+                .left(theme::ENTRY * (1. - part))
+                .opacity(part)
+                .child(row)
+        });
+        let rows: Vec<_> = rows.collect();
+        h_flex()
+            .h(theme::SETTINGS_HEIGHT)
+            .items_start()
+            .gap_5()
+            .child(self.render_nav(cx))
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    v_flex()
+                        // Another section begins at its top.
+                        .id(self.section.name())
+                        .size_full()
+                        .pr_3()
+                        .overflow_y_scrollbar()
+                        .children(rows),
+                ),
+            )
+    }
+}

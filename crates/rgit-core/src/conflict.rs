@@ -1,6 +1,6 @@
 use std::hash::{DefaultHasher, Hasher as _};
 
-use crate::{Error, GitCommand, Repo, Result, diff::display, error::read};
+use crate::{Aligned, Error, GitCommand, Repo, Result, aligned::align, diff::display, error::read};
 
 /// One of the two versions that meet in a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +27,8 @@ pub enum Choice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conflicts {
     pub parts: Vec<Part>,
+    /// The same with both whole files beside it, to be drawn.
+    pub rows: Vec<Aligned>,
     /// What Git calls the two versions, usually by their branches. Empty when it does not say.
     pub ours: String,
     pub theirs: String,
@@ -49,11 +51,10 @@ impl Seen {
     }
 }
 
-/// A piece of a file that Git could not merge by itself.
+/// A piece of the file, as exact lines without their ends. For the screen there is [`shown`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Agreed(Vec<Box<str>>),
-    /// Exact lines without their ends. For the screen there is [`shown`].
     Conflict {
         ours: Vec<Box<str>>,
         theirs: Vec<Box<str>>,
@@ -101,19 +102,13 @@ impl Repo {
                 })
                 .collect()
         };
-        let lines = |bytes: &[u8]| {
-            bytes
-                .split_inclusive(|&byte| byte == b'\n')
-                .map(|line| display(line.strip_suffix(b"\n").unwrap_or(line)))
-                .collect()
-        };
         let mut parts: Vec<Part> = Vec::new();
         for raw in parse(&content) {
             match (raw, parts.last_mut()) {
                 (Raw::Agreed(line), Some(Part::Agreed(agreed))) => {
-                    agreed.extend::<Vec<_>>(lines(line));
+                    agreed.extend::<Vec<_>>(exact(line));
                 }
-                (Raw::Agreed(line), _) => parts.push(Part::Agreed(lines(line))),
+                (Raw::Agreed(line), _) => parts.push(Part::Agreed(exact(line))),
                 (Raw::Conflict { ours, theirs }, _) => parts.push(Part::Conflict {
                     ours: exact(&ours),
                     theirs: exact(&theirs),
@@ -140,8 +135,22 @@ impl Repo {
             let named = String::from_utf8_lossy(&named);
             named.lines().next().unwrap_or_default().to_owned()
         };
+        // The whole files, with line ends and filters as they would be on disk.
+        let whole = |stage: &str| {
+            let file = GitCommand::new(["cat-file", "--filters"]).arg(format!(":{stage}:{path}"));
+            file.run(&self.root()).unwrap_or_default()
+        };
+        let has_conflicts = parts
+            .iter()
+            .any(|part| matches!(part, Part::Conflict { .. }));
+        let rows = if has_conflicts {
+            align(&parts, &whole("2"), &whole("3"))
+        } else {
+            Vec::new()
+        };
         Ok(Conflicts {
             parts,
+            rows,
             ours: label(b"<<<<<<< "),
             theirs: Some(label(b">>>>>>> "))
                 .filter(|name| !name.is_empty())

@@ -7063,6 +7063,7 @@ name = "rgit"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui-kit",
  "rgit-core",
  "rgit-graph",
@@ -7081,6 +7082,7 @@ version = "0.1.0"
 dependencies = [
  "gix",
  "rgit-graph",
+ "similar",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

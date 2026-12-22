@@ -248,6 +248,20 @@ fn conflicts_are_settled_one_by_one_and_the_merge_is_undone_as_one() {
         .iter()
         .filter(|part| matches!(part, Part::Conflict { .. }));
     assert_eq!(conflicts.count(), 2);
+    let rows = found.rows.iter().map(|row| {
+        let side = |line: &Option<rgit_core::Numbered>| {
+            let line = line.as_ref().unwrap();
+            (line.number.unwrap(), line.text.to_string())
+        };
+        (side(&row.ours), side(&row.theirs), row.conflict)
+    });
+    let rows: Vec<_> = rows.collect();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(
+        rows[1],
+        ((2, "ours 2".into()), (2, "theirs 2".into()), Some(0))
+    );
+    assert_eq!(rows[2], ((3, "3".into()), (3, "3".into()), None));
     let settle = Operation::Settle {
         path: "file".into(),
         seen: found.seen,

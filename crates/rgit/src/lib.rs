@@ -4,7 +4,9 @@
 //! screen, [`repository`] runs it in the background and publishes the result, and the views draw
 //! what they find there.
 
+mod about;
 pub mod actions;
+mod conflict;
 pub mod controls;
 mod dialogs;
 pub mod diff;
@@ -13,6 +15,7 @@ mod graph;
 pub mod history;
 mod hosting;
 mod lettering;
+mod logo;
 pub mod merge;
 mod motion;
 mod overview;
@@ -22,6 +25,7 @@ pub mod project;
 mod push;
 pub mod repository;
 pub mod session;
+mod settings;
 mod sidebar;
 mod stage;
 mod start;

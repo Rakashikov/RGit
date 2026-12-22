@@ -6,10 +6,10 @@ use std::{
 };
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
+    Entity, EntityId, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -19,16 +19,17 @@ use gpui_kit::{
         menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
         notification::Notification,
         status_bar::StatusBar,
-        switch::Switch,
         v_flex,
     },
-    div,
+    div, fill,
     prelude::FluentBuilder as _,
+    size,
 };
 use rgit_core::Operation;
 use rgit_hosting::Service;
 
 use crate::{
+    about,
     actions::{
         self, AddRemote, Ask, CONTEXT, CloneFrom, CloneRepository, CloseTab, Commit, CommitAndPush,
         ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory, ForcePush, GoToChanges,
@@ -36,16 +37,18 @@ use crate::{
         OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange,
         PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo, Refresh, ReopenTab,
         ShowAbout, ShowBlame, ShowDiff, ShowHistory, ShowLog, ShowOnly, ShowPalette, ShowSettings,
-        ShowShortcuts, ShowStart, StashAll, ToggleLayers, ToggleOverview, ToggleSidebar,
-        ToggleSplit, TrustFolder, Undo,
+        ShowShortcuts, ShowStart, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
+        ToggleSidebar, ToggleSplit, TrustFolder, Undo,
     },
     controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
-    hosting, motion, palette,
+    hosting,
+    logo::logo,
+    motion, palette,
     project::Project,
     repository::{self, folder_name},
-    session,
+    session, settings,
     start::{Start, commits},
     theme, time,
 };
@@ -58,6 +61,9 @@ pub struct Workspace {
     shows_panels: bool,
     start: Entity<Start>,
     menu_bar: Entity<AppMenuBar>,
+    /// The mark of the open tab, and the page that comes in under it.
+    slider: motion::Slider,
+    entrance: motion::Entrance<Option<EntityId>>,
     focus: FocusHandle,
     _fetching: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -103,6 +109,12 @@ impl Workspace {
                 }
             }),
             cx.observe_keystrokes(|_, _, _, cx| motion::touch(cx)),
+            // The panel with the focus has gone, with a page or a dialog: shortcuts would go nowhere.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if let Some(project) = this.project().cloned() {
+                    project.focus_handle(cx).focus(window, cx);
+                }
+            }),
         ];
         let fetching = cx.spawn(async move |this, cx| {
             let minute = std::time::Duration::from_secs(60);
@@ -121,6 +133,8 @@ impl Workspace {
             closed: Vec::new(),
             shows_panels: false,
             start: cx.new(|cx| Start::new(window, cx)),
+            slider: motion::Slider::default(),
+            entrance: motion::Entrance::default(),
             menu_bar: AppMenuBar::new(cx),
             focus,
             _fetching: fetching,
@@ -521,97 +535,9 @@ impl Workspace {
     }
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, |dialog, _, cx| {
-            let settings = session::settings(cx).clone();
-            let toggle = |id: &'static str,
-                          label: &'static str,
-                          value: bool,
-                          set: fn(&mut session::Settings, bool)| {
-                Switch::new(id)
-                    .label(label)
-                    .checked(value)
-                    .on_click(move |checked, _, cx| {
-                        let checked = *checked;
-                        session::update(cx, |session| set(&mut session.settings, checked));
-                    })
-            };
-            let accounts = session::session(cx).accounts.clone();
-            let accounts: Vec<_> = accounts
-                .into_iter()
-                .map(|account| {
-                    let host = account.host.clone();
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(format!("{} on {}", account.name, account.host)),
-                        )
-                        .child(
-                            controls::action(SharedString::from(format!("disconnect {host}")))
-                                .label("Disconnect")
-                                .on_click(move |_, _, cx| {
-                                    session::update(cx, |session| {
-                                        session.accounts.retain(|account| account.host != host);
-                                    });
-                                }),
-                        )
-                })
-                .collect();
-            let minutes = settings.fetch_minutes;
-            let intervals = [(0, "Never"), (5, "5 min"), (15, "15 min"), (60, "1 h")];
-            dialog.title("Settings").w(theme::DIALOG_WIDTH).child(
-                v_flex()
-                    .gap_4()
-                    .child(toggle(
-                        "motion",
-                        "Animate the graph",
-                        settings.motion,
-                        |settings, value| settings.motion = value,
-                    ))
-                    .child(toggle(
-                        "split",
-                        "Show diffs in two columns",
-                        settings.split_diff,
-                        |settings, value| settings.split_diff = value,
-                    ))
-                    .child(toggle(
-                        "rebase",
-                        "Pull with rebase instead of merge",
-                        settings.pull_with_rebase,
-                        |settings, value| settings.pull_with_rebase = value,
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().text_sm().child("Fetch in the background"))
-                            .children(intervals.map(|(value, label)| {
-                                controls::action(label)
-                                    .when(value == minutes, |button| {
-                                        button.bg(cx.theme().list_active)
-                                    })
-                                    .label(label)
-                                    .on_click(move |_, _, cx| {
-                                        session::update(cx, |session| {
-                                            session.settings.fetch_minutes = value;
-                                        });
-                                    })
-                            })),
-                    )
-                    .children(accounts)
-                    .child(
-                        h_flex().child(
-                            controls::action("connect")
-                                .label("Connect account")
-                                .on_click(|_, window, cx| {
-                                    window.close_dialog(cx);
-                                    window.dispatch_action(Box::new(ConnectAccount), cx);
-                                }),
-                        ),
-                    ),
-            )
-        });
+        if !window.has_active_dialog(cx) {
+            settings::open(window, cx);
+        }
     }
 
     fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
@@ -644,19 +570,15 @@ impl Workspace {
     }
 
     fn show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, |dialog, _, _| {
-            dialog
-                .title("About RGit")
-                .w(theme::DIALOG_WIDTH)
-                .child(format!(
-                    "RGit {}. A fast Git client built around the branch graph.",
-                    env!("CARGO_PKG_VERSION")
-                ))
-        });
+        if !window.has_active_dialog(cx) {
+            about::open(window, cx);
+        }
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
+        let slider = self.slider.clone();
+        let (back, edge) = (colors.list_active, colors.list_active_border);
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let repository = tab.project.read(cx).repository().read(cx);
             let name = folder_name(&tab.path);
@@ -683,7 +605,7 @@ impl Workspace {
                 .text_sm()
                 .map(|row| {
                     if is_active {
-                        row.bg(colors.list_active)
+                        row.child(slider.target())
                     } else {
                         row.text_color(colors.muted_foreground)
                             .hover(|row| row.bg(colors.list_hover))
@@ -728,17 +650,6 @@ impl Workspace {
                     .into_any_element()
                 })
                 .child(div().flex_1().min_w_0().truncate().child(name))
-                .when(is_active, |tab| {
-                    tab.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w_full()
-                            .h_0p5()
-                            .bg(colors.list_active_border),
-                    )
-                })
                 .child(
                     controls::icon(SharedString::from(format!("close {ix}")))
                         .size(theme::SEGMENT_HEIGHT)
@@ -777,6 +688,12 @@ impl Workspace {
             .overflow_hidden()
             .border_l_1()
             .border_color(colors.border)
+            .relative()
+            .child(self.slider.mark(move |bounds, window| {
+                window.paint_quad(fill(bounds, back));
+                let line = size(bounds.size.width, theme::MARK_WIDTH);
+                window.paint_quad(fill(Bounds::new(bounds.origin, line), edge));
+            }))
             .children(tabs)
             .child(
                 div().occlude().px_1().child(
@@ -829,7 +746,8 @@ impl Workspace {
         let command = repository.log().next().map(|entry| entry.command.clone());
         bar.left(note(state.into()))
             .when(ahead > 0, |bar| {
-                bar.left(note(format!("{ahead} to push").into()))
+                let waiting = note(format!("{ahead} to push").into());
+                bar.left(waiting.text_color(cx.theme().link))
             })
             .right(
                 Button::new("log")
@@ -983,6 +901,8 @@ fn ask_here(
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_focus_on_screen(window, cx);
+        let page = self.project().map(Entity::entity_id);
+        self.entrance.update(page, window, cx);
         let root = v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -1049,6 +969,11 @@ impl Render for Workspace {
                     session.settings.split_diff = !session.settings.split_diff;
                 });
             }))
+            .on_action(cx.listener(|_, _: &ToggleSeparateChanges, _, cx| {
+                session::update(cx, |session| {
+                    session.settings.separate_changes = !session.settings.separate_changes;
+                });
+            }))
             .on_action(|copy: &Copy, _, cx: &mut App| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.text().to_string()));
             });
@@ -1104,8 +1029,7 @@ impl Render for Workspace {
                 project.ask(&Ask(Question::AddRemote), window, cx);
             },
             FindInHistory => |project, _, window, cx| {
-                let filter = project.history().read(cx).filter().clone();
-                filter.update(cx, |filter, cx| filter.focus(window, cx));
+                project.find(window, cx);
             },
             GoToChanges => |project, _, _, cx| {
                 let history = project.history().clone();
@@ -1150,6 +1074,21 @@ impl Render for Workspace {
                     .min_w_0()
                     .flex_1()
                     .child(
+                        controls::icon("home")
+                            // Its own space would cut off both sides of the sign.
+                            .p_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(theme::LOGO_SIZE)
+                                    .child(logo(1., cx.theme().background).size_full()),
+                            )
+                            .tooltip("Repositories")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ShowStart), cx);
+                            }),
+                    )
+                    .child(
                         div()
                             .flex_none()
                             .w(theme::MENU_BAR_WIDTH)
@@ -1158,7 +1097,11 @@ impl Render for Workspace {
                     .child(self.render_tabs(cx)),
             ),
         )
-        .child(div().flex_1().min_h_0().child(self.render_page(cx)))
+        .child(
+            self.entrance
+                .page(div().flex_1().min_h_0())
+                .child(self.render_page(cx)),
+        )
         .child(self.render_status(cx))
     }
 }

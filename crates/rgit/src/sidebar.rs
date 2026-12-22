@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window,
     assets::IconName,
@@ -28,27 +28,36 @@ use rgit_hosting::{Checks, Service};
 
 use crate::{
     actions::{
-        Ask, Compare, Copy, NewBranchHere, OnRequest, OpenPage, Page, Perform, Question,
-        RequestStep, Scope, ShowOnly,
+        Ask, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, Page, Perform,
+        Question, RequestStep, Scope, ShowOnly,
     },
     controls,
-    files::header,
+    files::{header, selected},
     hosting::Requests,
     motion,
     repository::Repository,
     session, theme,
 };
 
-const TURN: Duration = Duration::from_millis(140);
+const TURN: Duration = Duration::from_millis(200);
+
+/// A heading that was clicked: its arrow turns, and the rows below it are on their way.
+struct Turning {
+    key: SharedString,
+    since: Instant,
+    added: usize,
+    removed: usize,
+}
 
 pub struct Sidebar {
     repository: Entity<Repository>,
     requests: Entity<Requests>,
     collapsed: HashSet<SharedString>,
-    /// The heading that was clicked last: its arrow still turns.
-    turning: Option<(SharedString, Instant)>,
+    turning: Option<Turning>,
     filter: Entity<InputState>,
     items: Vec<Item>,
+    /// The page with the uncommitted changes is on the screen.
+    is_on_changes: bool,
     scroll: UniformListScrollHandle,
     _subscriptions: [Subscription; 3],
 }
@@ -59,6 +68,8 @@ pub enum SidebarEvent {
     Reveal(ObjectId),
     /// Show what is in this stash. It has no row when only one branch is shown.
     ShowStash(ObjectId),
+    /// Leave the page with the changes.
+    ShowCommits,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
@@ -189,11 +200,75 @@ impl Sidebar {
             turning: None,
             filter,
             items: Vec::new(),
+            is_on_changes: false,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         this.rebuild(cx);
         this
+    }
+
+    pub fn set_on_changes(&mut self, is_on_changes: bool) {
+        self.is_on_changes = is_on_changes;
+    }
+
+    /// The two pages: what is not committed yet, and everything that is.
+    fn render_pages(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let repository = self.repository.read(cx);
+        let changes = repository.status().files.len();
+        let has_commits = !repository.history().is_empty();
+        let page = |id: &'static str, label: &'static str, icon, is_shown, is_enabled: bool| {
+            h_flex()
+                .id(id)
+                .test_support()
+                .w_full()
+                .h(theme::sidebar_row_height())
+                .pl_2p5()
+                .pr_3()
+                .gap_2()
+                .text_sm()
+                .border_l_2()
+                .border_color(colors.transparent)
+                .when(!is_enabled, |row| row.text_color(colors.muted_foreground))
+                .map(|row| selected(row, is_shown, cx))
+                .child(Icon::new(icon).small().text_color(colors.muted_foreground))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+        };
+        v_flex()
+            .flex_none()
+            .py_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                page(
+                    "local changes",
+                    "Local changes",
+                    IconName::CircleDashed,
+                    self.is_on_changes,
+                    true,
+                )
+                .when(changes > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.link)
+                            .child(changes.to_string()),
+                    )
+                })
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(GoToChanges), cx)),
+            )
+            .child(
+                page(
+                    "all commits",
+                    "All commits",
+                    IconName::Waypoints,
+                    !self.is_on_changes,
+                    has_commits,
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowCommits))),
+            )
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -301,10 +376,15 @@ impl Sidebar {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.clone());
         }
-        if session::settings(cx).motion {
-            self.turning = Some((key.clone(), Instant::now()));
-        }
+        let before = self.items.len();
         self.rebuild(cx);
+        let now = self.items.len();
+        self.turning = session::settings(cx).motion.then(|| Turning {
+            key: key.clone(),
+            since: Instant::now(),
+            added: now.saturating_sub(before),
+            removed: before.saturating_sub(now),
+        });
     }
 
     fn collapse_all(&mut self, collapse: bool, cx: &mut Context<Self>) {
@@ -330,35 +410,75 @@ impl Sidebar {
             .read(cx)
             .project()
             .map(|project| project.service);
+        // Rows below a heading that was clicked glide to their new place, and the new ones appear
+        // where they made room.
+        let moving = self.turning.as_ref().and_then(|turning| {
+            let is_it =
+                |item: &Item| matches!(item, Item::Group { key, .. } if *key == turning.key);
+            let from = self.items.iter().position(is_it)? + 1;
+            let part = motion::settle(motion::part(turning.since.elapsed(), TURN));
+            Some((from, turning, part))
+        });
+        let first = range.start;
         self.items
             .get(range)
             .unwrap_or_default()
             .iter()
-            .map(|item| match item {
-                Item::Group { .. } => self.render_group(item, cx),
-                Item::Name(name) => {
-                    let row = self.render_name(name, cx);
-                    let context = MenuContext {
-                        name: name.clone(),
-                        current: current.clone(),
-                        head,
-                        remote: remote.clone(),
-                        is_paused,
-                        service,
-                    };
-                    row.context_menu(move |menu, _, _| match context.name.section {
-                        Section::Branches => context.branch(menu),
-                        Section::Requests => context.request(menu),
-                        Section::Remotes => context.remote(menu),
-                        Section::Stashes => stash_menu(
-                            menu,
-                            context.name.id,
-                            context.name.stash.unwrap_or_default(),
-                        ),
-                        Section::Tags => context.tag(menu),
-                    })
+            .enumerate()
+            .map(|(ix, item)| {
+                let place = match moving {
+                    Some((from, turning, part)) if first + ix >= from => {
+                        if first + ix < from + turning.added {
+                            (part * part, Pixels::ZERO)
+                        } else {
+                            let rows = crate::conflict::as_f32(turning.removed)
+                                - crate::conflict::as_f32(turning.added);
+                            (1., theme::sidebar_row_height() * rows * (1. - part))
+                        }
+                    }
+                    _ => (1., Pixels::ZERO),
+                };
+                (place, item)
+            })
+            .map(|(place, item)| {
+                (
+                    place,
+                    match item {
+                        Item::Group { .. } => self.render_group(item, cx),
+                        Item::Name(name) => {
+                            let row = self.render_name(name, cx);
+                            let context = MenuContext {
+                                name: name.clone(),
+                                current: current.clone(),
+                                head,
+                                remote: remote.clone(),
+                                is_paused,
+                                service,
+                            };
+                            row.context_menu(move |menu, _, _| match context.name.section {
+                                Section::Branches => context.branch(menu),
+                                Section::Requests => context.request(menu),
+                                Section::Remotes => context.remote(menu),
+                                Section::Stashes => stash_menu(
+                                    menu,
+                                    context.name.id,
+                                    context.name.stash.unwrap_or_default(),
+                                ),
+                                Section::Tags => context.tag(menu),
+                            })
+                            .into_any_element()
+                        }
+                    },
+                )
+            })
+            .map(|((light, down), row)| {
+                div()
+                    .w_full()
+                    .relative()
+                    .top(down)
+                    .opacity(light)
+                    .child(row)
                     .into_any_element()
-                }
             })
             .collect()
     }
@@ -377,7 +497,7 @@ impl Sidebar {
         };
         let colors = cx.theme();
         let turned = match &self.turning {
-            Some((turning, since)) if turning == key => motion::part(since.elapsed(), TURN),
+            Some(turning) if turning.key == *key => motion::part(turning.since.elapsed(), TURN),
             _ => 1.,
         };
         // A quarter to the left of "down" is "right".
@@ -388,7 +508,7 @@ impl Sidebar {
             .id(key.clone())
             .test_support()
             .w_full()
-            .h(theme::SIDEBAR_ROW_HEIGHT)
+            .h(theme::sidebar_row_height())
             .px_2()
             .gap_1p5()
             .text_color(if *hides_current {
@@ -463,7 +583,7 @@ impl Sidebar {
             )))
             .test_support()
             .w_full()
-            .h(theme::SIDEBAR_ROW_HEIGHT)
+            .h(theme::sidebar_row_height())
             .pl_3()
             .when(name.is_nested, gpui_kit::Styled::pl_6)
             .pr_3()
@@ -836,10 +956,12 @@ fn title_case(words: &str) -> String {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.turning {
-            Some((_, since)) if since.elapsed() < TURN => window.request_animation_frame(),
+            Some(turning) if turning.since.elapsed() < TURN => window.request_animation_frame(),
             _ => self.turning = None,
         }
         v_flex()
+            .id("branches")
+            .test_support()
             .size_full()
             .child(
                 header(cx)
@@ -859,6 +981,9 @@ impl Render for Sidebar {
                             }),
                     ),
             )
+            .when(session::settings(cx).separate_changes, |panel| {
+                panel.child(self.render_pages(cx))
+            })
             .child(
                 div()
                     .relative()

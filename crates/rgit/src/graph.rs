@@ -175,6 +175,9 @@ pub fn backdrop() -> impl IntoElement {
 }
 
 pub fn dots(window: &mut Window, bounds: Bounds<Pixels>) {
+    if !theme::has_grid() {
+        return;
+    }
     let step = theme::LANE_WIDTH;
     let dot = size(theme::DOT_SIZE, theme::DOT_SIZE);
     let mut y = bounds.top() + step * 0.75;
@@ -244,8 +247,8 @@ pub fn map(
                 clippy::cast_precision_loss,
                 reason = "a pixel more or less does not matter"
             )]
-            let top = first_visible(&scroll, theme::ROW_HEIGHT) as f32;
-            let visible = bounds.size.height / theme::ROW_HEIGHT;
+            let top = first_visible(&scroll, theme::row_height()) as f32;
+            let visible = bounds.size.height / theme::row_height();
             let view = Bounds::from_corners(
                 point(bounds.left(), y_of(top)),
                 point(bounds.right(), y_of(top + visible).min(bounds.bottom())),

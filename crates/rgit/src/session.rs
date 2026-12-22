@@ -3,12 +3,19 @@
 //! The only file of the interface that touches the disk, and only in the background.
 
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 
 use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
 use rgit_hosting::Service;
 use serde::{Deserialize, Serialize};
 
-use crate::diff::FileView;
+use crate::{
+    diff::FileView,
+    theme::{self, Look},
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,12 +55,17 @@ pub struct Settings {
     /// Lines run and things move. Off for people who prefer a calm screen.
     pub motion: bool,
     pub split_diff: bool,
+    /// Uncommitted changes have a page of their own instead of a place below the graph.
+    pub separate_changes: bool,
     /// Changes, authors or history: how the last file was looked at.
     pub file_view: FileView,
     pub pull_with_rebase: bool,
     /// Fetch in the background every so many minutes. 0 is never.
     pub fetch_minutes: u32,
     pub clone_into: Option<PathBuf>,
+    /// Start with the repositories that were open the last time.
+    pub reopens: bool,
+    pub look: Look,
 }
 
 impl Default for Settings {
@@ -61,10 +73,13 @@ impl Default for Settings {
         Self {
             motion: true,
             split_diff: false,
+            separate_changes: false,
             file_view: FileView::Diff,
             pull_with_rebase: false,
             fetch_minutes: 0,
             clone_into: None,
+            reopens: true,
+            look: Look::default(),
         }
     }
 }
@@ -82,7 +97,7 @@ pub fn init(file: Option<PathBuf>, cx: &mut App) {
         })
         .unwrap_or_default();
     session.file = file;
-    calm(&session.settings, cx);
+    show(&session.settings, cx);
     cx.set_global(session);
 }
 
@@ -109,10 +124,15 @@ pub fn settings(cx: &App) -> &Settings {
     &session(cx).settings
 }
 
-/// The components of the framework move by themselves. They have to know, too.
-fn calm(settings: &Settings, cx: &mut App) {
+/// The components of the framework look and move by themselves. They have to know, too.
+fn show(settings: &Settings, cx: &mut App) {
     cx.set_reduce_motion(!settings.motion);
+    theme::apply(&settings.look, cx);
 }
+
+/// How often the session has changed, and which of these states was written last.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+static SAVED: Mutex<u64> = Mutex::new(0);
 
 /// Changes the session and saves it.
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Session)) {
@@ -122,9 +142,16 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Session)) {
         (*session != before).then(|| session.clone())
     });
     if let Some(session) = session {
-        calm(&session.settings, cx);
+        show(&session.settings, cx);
         cx.refresh_windows();
+        let number = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
         cx.background_spawn(async move {
+            // One after another, and an older state never replaces a newer one.
+            let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+            if *saved > number {
+                return;
+            }
+            *saved = number;
             if let Err(error) = session.save() {
                 tracing::warn!(%error, "could not save the session");
             }

@@ -2,13 +2,16 @@
 //!
 //! This is the only file that may contain raw colours, font names and pixel sizes.
 
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, ops::Range, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, FontFeatures, Hsla, Pixels, SharedString, TextRun, Window, WindowBounds,
+    Anchor, App, Background, FontFeatures, Hsla, Pixels, SharedString, TextRun, Window,
+    WindowBounds,
     component::{ActiveTheme as _, Theme, ThemeMode},
-    font, px, rgb, rgba, size,
+    font, pattern_slash, px, rgb, rgba, size,
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::syntax::Token;
 
@@ -17,7 +20,6 @@ pub const REGULAR_FACE: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.tt
 pub const STRONG_FACE: &[u8] = include_bytes!("../assets/fonts/Geist-SemiBold.ttf");
 pub const FONT_MONO: &str = "Geist Mono";
 
-pub const ROW_HEIGHT: Pixels = px(29.);
 pub const LANE_WIDTH: Pixels = px(20.);
 pub const NODE_RADIUS: Pixels = px(4.);
 pub const LINE_WIDTH: Pixels = px(2.);
@@ -50,6 +52,19 @@ pub const CARD_WIDTH: Pixels = px(680.);
 /// The hint beside the card needs a window at least this wide.
 pub const HINT_FROM: Pixels = px(1120.);
 pub const DIALOG_WIDTH: Pixels = px(520.);
+/// The settings: sections on the left, one of them on the right. Their size does not change with
+/// what is in them.
+pub const SETTINGS_HEIGHT: Pixels = px(470.);
+pub const SETTINGS_NAV_WIDTH: Pixels = px(148.);
+/// What is free on both sides of a name in it.
+pub const NAV_PADDING: Pixels = px(20.);
+pub const SETTING_HEIGHT: Pixels = px(52.);
+pub const PREVIEW_HEIGHT: Pixels = px(116.);
+pub const LOGO_SIZE: Pixels = px(18.);
+pub const BIG_LOGO_SIZE: Pixels = px(104.);
+pub const ABOUT_STAGE: Pixels = px(168.);
+pub const ABOUT_WIDTH: Pixels = px(440.);
+pub const CODE_SIZE_WIDTH: Pixels = px(48.);
 pub const WIDE_DIALOG_WIDTH: Pixels = px(760.);
 pub const LIST_HEIGHT: Pixels = px(420.);
 pub const START_WIDTH: Pixels = px(440.);
@@ -81,11 +96,16 @@ pub const AUTHOR_FROM: Pixels = px(500.);
 pub const LAYERS_FROM: Pixels = px(1000.);
 /// A button with a number keeps its width when the number goes.
 pub const COUNTED_WIDTH: Pixels = px(88.);
+/// These two change their word while Shift is held, and nothing beside them moves.
+pub const PUSH_WIDTH: Pixels = px(104.);
+pub const UNDO_WIDTH: Pixels = px(76.);
 /// The bar of a file in conflict, and its button that leads on.
 pub const MERGE_HEADER: Pixels = px(46.);
 pub const RESOLVE_WIDTH: Pixels = px(124.);
-/// Where the lines of two versions meet.
-pub const MEETING_HEIGHT: Pixels = px(52.);
+/// How much of that page both versions take. The rest is the result.
+pub const VERSIONS_PART: f32 = 0.54;
+/// Beside them: the whole file at a glance.
+pub const STRIP_WIDTH: Pixels = px(12.);
 /// Labels beside the fields of a form.
 pub const LABEL_WIDTH: Pixels = px(56.);
 pub const HAIRLINE: Pixels = px(1.);
@@ -101,7 +121,6 @@ pub const MAX_LANES: u16 = 14;
 
 pub const SIDEBAR_WIDTH: Pixels = px(232.);
 pub const SIDEBAR_RANGE: Range<Pixels> = px(160.)..px(420.);
-pub const SIDEBAR_ROW_HEIGHT: Pixels = px(28.);
 pub const CHIP_RADIUS: Pixels = px(4.);
 /// Fits the menus of `actions::init`. The menu bar scrolls, so it has no width of its own.
 pub const MENU_BAR_WIDTH: Pixels = px(424.);
@@ -114,6 +133,8 @@ pub const FILTER_HEIGHT: Pixels = px(26.);
 pub const ICON_BUTTON: Pixels = px(28.);
 pub const SEGMENT_HEIGHT: Pixels = px(22.);
 pub const DESCRIPTION_HEIGHT: Pixels = px(58.);
+/// Fits "Commit all 999 files": the button beside it stays where it is.
+pub const COMMIT_WIDTH: Pixels = px(172.);
 pub const SEARCH_WIDTH: Pixels = px(308.);
 pub const TITLE_BAR_HEIGHT: Pixels = px(38.);
 /// The longest text in the status bar besides the command.
@@ -124,8 +145,6 @@ pub const SMALL_TEXT: Pixels = px(12.);
 pub const AUTHOR_WIDTH: Pixels = px(110.);
 pub const HASH_WIDTH: Pixels = px(58.);
 pub const AGE_WIDTH: Pixels = px(76.);
-pub const FILE_ROW_HEIGHT: Pixels = px(28.);
-pub const CODE_ROW_HEIGHT: Pixels = px(20.);
 pub const LINE_NUMBER_WIDTH: Pixels = px(44.);
 /// Between the line number and the code: plus, minus or nothing.
 pub const SIGN_WIDTH: Pixels = px(20.);
@@ -137,12 +156,12 @@ pub const BLAME_WIDTH: Pixels = px(300.);
 pub const STAGE_WIDTH: Pixels = px(316.);
 pub const STAGE_RANGE: Range<Pixels> = px(200.)..px(520.);
 pub const HISTORY_HEIGHT: Pixels = px(360.);
+/// The list of staged files on the page with the uncommitted changes.
+pub const STAGED_HEIGHT: Pixels = px(250.);
+pub const STAGED_RANGE: Range<Pixels> = px(100.)..px(700.);
 pub const FILES_WIDTH: Pixels = px(320.);
 pub const FILES_RANGE: Range<Pixels> = px(220.)..px(620.);
 
-const BACKGROUND: u32 = 0x07080a;
-const RAISED: u32 = 0x14161b;
-const FIELD: u32 = 0x0e1014;
 const TEXT: u32 = 0xeceff4;
 const TEXT_DIM: u32 = 0x939aa8;
 const LINE: u32 = 0xdfe8ff17;
@@ -150,12 +169,10 @@ const LINE_STRONG: u32 = 0xdfe8ff2b;
 const TRANSPARENT: u32 = 0x0000_0000;
 const HOVER: u32 = 0xdfe8ff0f;
 const SELECTED: u32 = 0xdfe8ff24;
-const ACCENT: u32 = 0x6fd6ff;
-const ON_ACCENT: u32 = 0x00171f;
-const ACCENT_TEXT: u32 = 0x8adeff;
 const REMOVED: u32 = 0xff8b7d;
 const ADDED: u32 = 0x7ee2a8;
-const BRANCHES: [u32; 6] = [ACCENT, 0xf0c274, 0xa897ff, 0xe39be8, 0x7f9dff, 0xc5cbd6];
+/// The accent is one of them, the branches share the rest: no two meanings have one colour.
+const BRANCHES: [u32; 6] = [0x6fd6ff, 0xf0c274, 0xa897ff, 0xe39be8, 0x7f9dff, 0xc5cbd6];
 
 const CODE_COMMENT: u32 = 0x7d8594;
 const CODE_TEXT: u32 = 0xe8c98d;
@@ -163,6 +180,146 @@ const CODE_NUMBER: u32 = 0xe6b17e;
 const CODE_KEYWORD: u32 = 0x8fc8ff;
 const CODE_TYPE: u32 = 0xc3b5ff;
 const CODE_CALL: u32 = 0xeceff4;
+
+/// What people choose about the look, in the settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub accent: Accent,
+    pub tone: Tone,
+    pub text: TextSize,
+    /// Lower rows: more commits and files on the screen.
+    pub is_compact: bool,
+    /// The grid behind the graph.
+    pub has_grid: bool,
+    pub shows_sidebar: bool,
+    pub shows_layers: bool,
+    /// The narrow strip with the whole history.
+    pub shows_map: bool,
+    /// `None` is the font that comes with RGit.
+    pub code_font: Option<String>,
+    /// In pixels.
+    pub code_size: u8,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            accent: Accent::Ice,
+            tone: Tone::Black,
+            text: TextSize::Normal,
+            is_compact: false,
+            has_grid: true,
+            shows_sidebar: true,
+            shows_layers: true,
+            shows_map: true,
+            code_font: None,
+            code_size: 12,
+        }
+    }
+}
+
+/// The colour of the current branch, the main action, checkboxes and links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accent {
+    Ice,
+    Amber,
+    Violet,
+    Rose,
+    Blue,
+    Silver,
+}
+
+impl Accent {
+    /// In the order of `BRANCHES`.
+    pub const ALL: [Self; 6] = [
+        Self::Ice,
+        Self::Amber,
+        Self::Violet,
+        Self::Rose,
+        Self::Blue,
+        Self::Silver,
+    ];
+
+    pub fn color(self) -> Hsla {
+        rgb(BRANCHES[self as usize]).into()
+    }
+}
+
+/// How dark the background is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tone {
+    Black,
+    Graphite,
+    Midnight,
+}
+
+impl Tone {
+    pub const ALL: [Self; 3] = [Self::Black, Self::Graphite, Self::Midnight];
+
+    /// The background, what lies on it, and fields.
+    fn colors(self) -> [u32; 3] {
+        match self {
+            Self::Black => [0x07080a, 0x14161b, 0x0e1014],
+            Self::Graphite => [0x131417, 0x212328, 0x1b1c20],
+            Self::Midnight => [0x080d18, 0x151d2e, 0x0f1624],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextSize {
+    Small,
+    Normal,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Normal, Self::Large];
+}
+
+/// The sizes code can have.
+pub const CODE_SIZES: std::ops::RangeInclusive<u8> = 10..=18;
+
+thread_local! {
+    /// The look that is on the screen. Everything is drawn on one thread, and painting asks for
+    /// a colour or a height many times a frame.
+    static LOOK: RefCell<Look> = RefCell::default();
+}
+
+fn look<T>(read: impl FnOnce(&Look) -> T) -> T {
+    LOOK.with_borrow(read)
+}
+
+fn row(comfortable: f32, compact: f32) -> Pixels {
+    px(if look(|look| look.is_compact) {
+        compact
+    } else {
+        comfortable
+    })
+}
+
+/// A commit in the history.
+pub fn row_height() -> Pixels {
+    row(29., 24.)
+}
+
+pub fn sidebar_row_height() -> Pixels {
+    row(28., 24.)
+}
+
+pub fn file_row_height() -> Pixels {
+    row(28., 24.)
+}
+
+/// A line of code, in proportion to its letters.
+pub fn code_row_height() -> Pixels {
+    px((f32::from(look(|look| look.code_size)) * 5. / 3.).round())
+}
+
+pub fn has_grid() -> bool {
+    look(|look| look.has_grid)
+}
 
 /// A bigger commit is a bigger dot.
 pub fn node_radius(files: u16) -> Pixels {
@@ -191,6 +348,11 @@ pub fn code(token: Token) -> Hsla {
     .into()
 }
 
+/// Where a text has nothing and the one beside it has a line.
+pub fn hatching(color: Hsla) -> Background {
+    pattern_slash(color, 1.5, 5.)
+}
+
 /// Behind an added or removed line. `is_strong` marks the part that really differs.
 pub fn changed(is_added: bool, is_strong: bool) -> Hsla {
     let color: Hsla = rgb(if is_added { ADDED } else { REMOVED }).into();
@@ -199,10 +361,13 @@ pub fn changed(is_added: bool, is_strong: bool) -> Hsla {
 
 /// Colour of a line in the graph. Line 0 is the current branch, and only it has the accent.
 pub fn branch(line: usize) -> Hsla {
-    let [head, others @ ..] = BRANCHES;
+    let accent = look(|look| look.accent) as usize;
     let color = match line.checked_sub(1) {
-        Some(other) => others[other % others.len()],
-        None => head,
+        Some(other) => {
+            let other = other % (BRANCHES.len() - 1);
+            BRANCHES[if other < accent { other } else { other + 1 }]
+        }
+        None => BRANCHES[accent],
     };
     rgb(color).into()
 }
@@ -269,35 +434,68 @@ pub fn init(cx: &mut App) {
         theme.notification.margins.bottom = STATUS_BAR_HEIGHT + px(16.);
         theme.notification.margins.right = px(20.);
         theme.notification.width = px(340.);
-        theme.mono_font_family = FONT_MONO.into();
-        theme.font_size = px(15.);
-        theme.mono_font_size = px(12.);
         theme.radius = px(6.);
         theme.radius_lg = px(6.);
         theme.shadow = false;
+    });
+    draw(&Look::default(), cx);
+}
+
+/// Changes the look of all windows, if it is another one.
+pub fn apply(new: &Look, cx: &mut App) {
+    if look(|old| old != new) {
+        draw(new, cx);
+    }
+}
+
+fn draw(look: &Look, cx: &mut App) {
+    LOOK.set(look.clone());
+    let [background, raised, field] = look.tone.colors().map(|color| rgb(color).into());
+    let accent = look.accent.color();
+    // A little lighter, so that thin letters are as bright as the areas.
+    let accent_text = Hsla {
+        l: accent.l + (1. - accent.l) * 0.18,
+        ..accent
+    };
+    let on_accent = Hsla {
+        s: accent.s.min(0.6),
+        l: 0.06,
+        ..accent
+    };
+    Theme::update(cx, |theme| {
+        theme.font_size = px(match look.text {
+            TextSize::Small => 14.,
+            TextSize::Normal => 15.,
+            TextSize::Large => 16.5,
+        });
+        theme.mono_font_size = px(look.code_size.into());
+        theme.mono_font_family = match &look.code_font {
+            Some(font) => font.clone().into(),
+            None => FONT_MONO.into(),
+        };
 
         let colors = &mut theme.colors;
-        colors.background = rgb(BACKGROUND).into();
+        colors.background = background;
         colors.foreground = rgb(TEXT).into();
-        colors.muted = rgb(FIELD).into();
+        colors.muted = field;
         colors.muted_foreground = rgb(TEXT_DIM).into();
-        colors.popover = rgb(RAISED).into();
+        colors.popover = raised;
         colors.popover_foreground = rgb(TEXT).into();
-        colors.title_bar = rgb(BACKGROUND).into();
+        colors.title_bar = background;
         colors.title_bar_border = rgba(LINE).into();
-        colors.status_bar = rgb(BACKGROUND).into();
+        colors.status_bar = background;
         colors.status_bar_border = rgba(LINE).into();
         colors.border = rgba(LINE).into();
         colors.input = rgba(LINE_STRONG).into();
         colors.list_hover = rgba(HOVER).into();
         colors.list_active = rgba(SELECTED).into();
         colors.list_active_border = rgb(TEXT).into();
-        colors.primary = rgb(ACCENT).into();
-        colors.primary_foreground = rgb(ON_ACCENT).into();
-        colors.button_primary = rgb(ACCENT).into();
-        colors.button_primary_hover = rgb(ACCENT_TEXT).into();
-        colors.button_primary_active = rgb(ACCENT).into();
-        colors.button_primary_foreground = rgb(ON_ACCENT).into();
+        colors.primary = accent;
+        colors.primary_foreground = on_accent;
+        colors.button_primary = accent;
+        colors.button_primary_hover = accent_text;
+        colors.button_primary_active = accent;
+        colors.button_primary_foreground = on_accent;
         colors.secondary = rgba(HOVER).into();
         colors.secondary_hover = rgba(SELECTED).into();
         colors.secondary_active = rgba(SELECTED).into();
@@ -311,8 +509,10 @@ pub fn init(cx: &mut App) {
         colors.scrollbar = rgba(TRANSPARENT).into();
         colors.scrollbar_thumb = rgba(LINE_STRONG).into();
         colors.scrollbar_thumb_hover = rgb(TEXT_DIM).into();
-        colors.link = rgb(ACCENT_TEXT).into();
-        colors.ring = rgb(ACCENT).into();
+        colors.link = accent_text;
+        colors.ring = accent;
+        // The edge of a panel while it is pulled.
+        colors.drag_border = accent;
         colors.danger = rgb(REMOVED).into();
         colors.success = rgb(ADDED).into();
     });
@@ -324,8 +524,16 @@ mod tests {
 
     #[test]
     fn only_the_current_branch_has_the_accent() {
-        let accent: Hsla = rgb(ACCENT).into();
-        assert_eq!(branch(0), accent);
-        assert!((1..100).all(|line| branch(line) != accent));
+        for accent in Accent::ALL {
+            LOOK.set(Look {
+                accent,
+                ..Look::default()
+            });
+            assert_eq!(branch(0), accent.color());
+            assert!((1..100).all(|line| branch(line) != accent.color()));
+            // The five others all take part.
+            let others: Vec<_> = (1..6).map(branch).collect();
+            assert!((1..5).all(|ix| !others[..ix].contains(&others[ix])));
+        }
     }
 }

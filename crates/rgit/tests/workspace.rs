@@ -8,13 +8,16 @@
 use std::path::Path;
 
 use gpui_kit::{
-    Action, AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, Window,
-    WindowOptions, component::WindowExt as _, point, px, test::TestWindowExt as _,
+    Action, AnyWindowHandle, App, AppContext as _, Entity, Modifiers, ScrollDelta, TestAppContext,
+    Window, WindowOptions, component::WindowExt as _, point, px, test::TestWindowExt as _,
 };
 use rgit::{
-    actions::{self, Perform, PushWithTags, Redo, SelectNext, Undo},
+    actions::{
+        self, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext, SelectPrevious,
+        ToggleFile, ToggleSeparateChanges, Undo,
+    },
     diff::FileView,
-    files::Showing,
+    files::{Part, Showing},
     history::Selection,
     project::Project,
     repository::{LabelKind, Repository},
@@ -275,6 +278,91 @@ fn disagreement() -> tempfile::TempDir {
     dir
 }
 
+/// The same with a long file, in which `main` has removed the lines that `side` has changed.
+fn long_disagreement() -> tempfile::TempDir {
+    let dir = repository();
+    let write = |middle: &str, last: &str| {
+        let lines = |from: usize| (from..from + 60).map(|line| format!("line {line}\n"));
+        let (before, after) = (lines(0), lines(60));
+        let text: String = before
+            .chain([middle.to_owned()])
+            .chain(after)
+            .chain([last.to_owned()])
+            .collect();
+        std::fs::write(dir.path().join("first"), text).unwrap();
+    };
+    write("old\n", "end\n");
+    git(dir.path(), ["commit", "-am", "long"]);
+    git(dir.path(), ["switch", "side"]);
+    git(dir.path(), ["reset", "--hard", "main"]);
+    write("new 1\nnew 2\nnew 3\n", "their end\n");
+    git(dir.path(), ["commit", "-am", "theirs"]);
+    git(dir.path(), ["switch", "main"]);
+    write("", "our end\n");
+    git(dir.path(), ["commit", "-am", "ours"]);
+    assert!(GitCommand::new(["merge", "side"]).run(dir.path()).is_err());
+    dir
+}
+
+#[gpui_kit::test]
+async fn a_conflict_is_shown_in_its_place_in_all_three_texts(cx: &mut TestAppContext) {
+    let f = Fixture::open(long_disagreement(), cx).await;
+    // A click has to find what it is for where it is, not on its way.
+    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    let choices =
+        |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).merge().read(cx).choices().to_vec());
+    // The branches stay beside it.
+    f.in_window(cx, |window, _| {
+        assert!(window.find("branches").bounds().size.width > px(100.));
+    });
+    let positions =
+        |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).merge().read(cx).positions());
+    let (above, below) = positions(cx);
+    assert!(above > 40., "the conflict has to be in view: {above}");
+    // The lower half is not as high, so its first row is another one.
+    assert!((above - below).abs() < 12., "{above} and {below}");
+
+    // The wheel over one half moves the other one with it.
+    for id in ["two versions", "the result"] {
+        let before = positions(cx);
+        f.in_window(cx, |window, cx| {
+            let up = ScrollDelta::Pixels(point(px(0.), px(100.)));
+            window.scroll(id, up, cx);
+        });
+        let (above, below) = positions(cx);
+        assert!(above < before.0 - 2., "{id}: {before:?} to {above}");
+        assert!(below < before.1 - 2., "{id}: {before:?} to {below}");
+    }
+
+    for (by, is_top) in [(9000., true), (-9000., false)] {
+        f.in_window(cx, |window, cx| {
+            let far = ScrollDelta::Pixels(point(px(0.), px(by)));
+            window.scroll("two versions", far, cx);
+        });
+        let (above, below) = positions(cx);
+        assert_eq!(above < 0.1 && below < 0.1, is_top, "{above} and {below}");
+    }
+    f.in_window(cx, |window, cx| {
+        window.scroll(
+            "two versions",
+            ScrollDelta::Pixels(point(px(0.), px(9000.))),
+            cx,
+        )
+    });
+
+    // The bar of a conflict takes a version, also the one without lines. Both can be in.
+    f.in_window(cx, |window, cx| window.press("1", cx));
+    assert_eq!(choices(cx), [Some(Choice::Take(Side::Ours)), None]);
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.press("up", cx));
+    f.in_window(cx, |window, cx| window.click("theirs conflict 0", cx));
+    assert_eq!(choices(cx)[0], Some(Choice::Both));
+    f.in_window(cx, |window, cx| window.click("ours conflict 0", cx));
+    assert_eq!(choices(cx)[0], Some(Choice::Take(Side::Theirs)));
+    f.in_window(cx, |window, cx| window.click("all theirs", cx));
+    assert_eq!(choices(cx), [const { Some(Choice::Take(Side::Theirs)) }; 2]);
+}
+
 #[gpui_kit::test]
 async fn a_conflict_is_decided_with_one_key(cx: &mut TestAppContext) {
     let f = Fixture::open(disagreement(), cx).await;
@@ -494,4 +582,195 @@ async fn a_stash_joins_the_history_and_leaves_it(cx: &mut TestAppContext) {
     };
     f.dispatch(Perform(pop), cx);
     cx.update(|cx| assert_eq!(f.repository(cx).history().len(), 2));
+}
+
+/// A window on three changed files, with the changes on their own page.
+async fn on_changes(cx: &mut TestAppContext) -> Fixture {
+    let dir = repository();
+    for name in ["first", "second", "third"] {
+        std::fs::write(dir.path().join(name), "new\n").unwrap();
+    }
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(ToggleSeparateChanges, cx);
+    f.dispatch(GoToChanges, cx);
+    f
+}
+
+/// The part and the file that are selected, and how many files each part has.
+fn parts(f: &Fixture, cx: &mut TestAppContext) -> (Option<Part>, Option<String>, usize, usize) {
+    cx.update(|cx| {
+        let files = f.project(cx).files().read(cx);
+        (
+            files.selected_part(),
+            files.selected().map(ToOwned::to_owned),
+            files.listed(Part::Unstaged).len(),
+            files.listed(Part::Staged).len(),
+        )
+    })
+}
+
+#[gpui_kit::test]
+async fn changes_have_a_page_of_their_own(cx: &mut TestAppContext) {
+    let f = on_changes(cx).await;
+    let is_on_changes =
+        |f: &Fixture, cx: &mut TestAppContext| cx.update(|cx| f.project(cx).is_on_changes(cx));
+    assert!(is_on_changes(&f, cx));
+    // The keys work although the history, which had the focus, has gone.
+    f.in_window(cx, |_, _| ());
+    f.dispatch(SelectNext, cx);
+    assert_eq!(parts(&f, cx).1.as_deref(), Some("second"));
+
+    f.in_window(cx, |window, cx| window.click("all commits", cx));
+    assert!(!is_on_changes(&f, cx));
+    f.in_window(cx, |_, _| ());
+    // The arrow keys belong to the graph again, and do not turn the page.
+    let row = |f: &Fixture, cx: &mut TestAppContext| {
+        cx.update(|cx| match f.project(cx).history().read(cx).selected() {
+            Some(Selection::Commit { row, .. }) => Some(row),
+            _ => None,
+        })
+    };
+    f.dispatch(SelectNext, cx);
+    assert_eq!(row(&f, cx), Some(1));
+    for _ in 0..3 {
+        f.dispatch(SelectPrevious, cx);
+    }
+    assert_eq!(row(&f, cx), Some(0));
+    assert!(!is_on_changes(&f, cx));
+    f.in_window(cx, |window, cx| window.click("local changes", cx));
+    assert!(is_on_changes(&f, cx));
+
+    f.dispatch(FindInHistory, cx);
+    assert!(!is_on_changes(&f, cx));
+    f.in_window(cx, |window, cx| {
+        let filter = f.project(cx).history().read(cx).filter().clone();
+        assert!(gpui_kit::Focusable::focus_handle(&filter, cx).is_focused(window));
+    });
+
+    f.dispatch(GoToChanges, cx);
+    f.dispatch(ToggleSeparateChanges, cx);
+    assert!(!is_on_changes(&f, cx));
+}
+
+/// The selected files, in the order of their names.
+fn marked(f: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        let files = f.project(cx).files().read(cx);
+        let rows = files.rows().iter().map(|row| row.path.clone());
+        rows.filter(|path| files.is_marked(path)).collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn several_files_are_staged_at_once(cx: &mut TestAppContext) {
+    let f = on_changes(cx).await;
+    let staged = |f: &Fixture| f.git(["diff", "--cached", "--name-only"]);
+    let (shift, ctrl) = (Modifiers::shift(), Modifiers::control());
+    let click = |id: &'static str, keys: Modifiers, cx: &mut TestAppContext| {
+        f.in_window(cx, |window, cx| window.click_with_modifiers(id, keys, cx));
+    };
+    click("unstaged first", Modifiers::default(), cx);
+    click("unstaged third", shift, cx);
+    assert_eq!(marked(&f, cx), ["first", "second", "third"]);
+    // The selection still begins where it began.
+    click("unstaged second", shift, cx);
+    assert_eq!(marked(&f, cx), ["first", "second"]);
+    f.in_window(cx, |window, cx| window.press("space", cx));
+    assert_eq!(staged(&f), "first\nsecond");
+    assert_eq!(marked(&f, cx), ["third"]);
+
+    click("staged first", Modifiers::default(), cx);
+    click("staged second", ctrl, cx);
+    assert_eq!(marked(&f, cx), ["first", "second"]);
+    click("staged second", ctrl, cx);
+    assert_eq!(marked(&f, cx), ["first"]);
+    f.in_window(cx, |window, cx| window.press("shift-down", cx));
+    assert_eq!(marked(&f, cx), ["first", "second"]);
+    // The button beside one of them is for all of them.
+    click("Unstage second", Modifiers::default(), cx);
+    assert_eq!(staged(&f), "");
+
+    // The button above the list is for the selection, and with Shift for the whole list.
+    click("unstaged second", Modifiers::default(), cx);
+    click("stage", Modifiers::default(), cx);
+    assert_eq!(staged(&f), "second");
+    click("stage", shift, cx);
+    assert_eq!(staged(&f), "first\nsecond\nthird");
+    f.in_window(cx, |window, cx| window.press("shift-space", cx));
+    assert_eq!(staged(&f), "");
+    f.in_window(cx, |window, cx| window.press("ctrl-a", cx));
+    assert_eq!(marked(&f, cx), ["first", "second", "third"]);
+    click("unstaged second", Modifiers::default(), cx);
+    assert_eq!(marked(&f, cx), ["second"]);
+}
+
+#[gpui_kit::test]
+async fn shift_commits_and_pushes(cx: &mut TestAppContext) {
+    let f = on_changes(cx).await;
+    let server = tempfile::tempdir().unwrap();
+    git(server.path(), ["init", "--bare", "-b", "main"]);
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    f.git(["push", "-u", "origin", "HEAD"]);
+    f.dispatch(actions::Refresh, cx);
+    let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
+    f.in_window(cx, |window, cx| {
+        subject.update(cx, |subject, cx| subject.set_value("sent", window, cx));
+    });
+    f.in_window(cx, |window, cx| {
+        window.click_with_modifiers("commit", Modifiers::shift(), cx);
+    });
+    assert_eq!(f.git(["log", "-1", "--format=%s", "@{upstream}"]), "sent");
+}
+
+#[gpui_kit::test]
+async fn files_move_between_unstaged_and_staged(cx: &mut TestAppContext) {
+    let f = on_changes(cx).await;
+    let unstaged = Some(Part::Unstaged);
+    assert_eq!(parts(&f, cx), (unstaged, Some("first".into()), 3, 0));
+    f.in_window(cx, |_, _| ());
+    // The next file takes its turn, so the same key stages one after another.
+    f.dispatch(ToggleFile, cx);
+    assert_eq!(parts(&f, cx), (unstaged, Some("second".into()), 2, 1));
+    f.in_window(cx, |window, cx| window.click("Stage second", cx));
+    assert_eq!(parts(&f, cx), (unstaged, Some("third".into()), 1, 2));
+    assert_eq!(f.git(["diff", "--cached", "--name-only"]), "first\nsecond");
+    f.in_window(cx, |window, cx| window.click("Unstage first", cx));
+    assert_eq!(f.git(["diff", "--cached", "--name-only"]), "second");
+    // Changed again after it was staged: it stands in both parts.
+    std::fs::write(f.dir.path().join("second"), "newer\n").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    let (_, _, left, right) = parts(&f, cx);
+    assert_eq!((left, right), (3, 1));
+
+    let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
+    f.in_window(cx, |window, cx| {
+        subject.update(cx, |subject, cx| subject.set_value("third", window, cx));
+    });
+    f.in_window(cx, |window, cx| window.click("commit", cx));
+    assert_eq!(f.git(["log", "-1", "--format=%s"]), "third");
+    assert_eq!(f.git(["show", "HEAD:second"]), "new");
+    let (_, _, left, right) = parts(&f, cx);
+    assert_eq!((left, right), (3, 0));
+}
+
+#[gpui_kit::test]
+async fn the_look_changes_at_once_and_can_be_reset(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let f = Fixture::open(repository(), cx).await;
+    let usual = cx.update(|cx| (cx.theme().primary, theme::row_height()));
+    f.dispatch(actions::ShowSettings, cx);
+    f.in_window(cx, |window, cx| window.click("Appearance", cx));
+    f.in_window(cx, |window, cx| window.click("accent Violet", cx));
+    f.in_window(cx, |window, cx| window.click("Compact", cx));
+    cx.update(|cx| {
+        assert_eq!(cx.theme().primary, theme::Accent::Violet.color());
+        assert_eq!(theme::branch(0), theme::Accent::Violet.color());
+        assert!(theme::row_height() < usual.1);
+        // Settings of an older version know nothing of a look: they are read all the same.
+        let old = serde_json::from_str::<session::Settings>(r#"{"motion":false}"#).unwrap();
+        assert!(!old.motion && old.look == theme::Look::default());
+        session::update(cx, |session| session.settings.look = theme::Look::default());
+        assert_eq!((cx.theme().primary, theme::row_height()), usual);
+    });
 }

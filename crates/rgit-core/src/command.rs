@@ -53,6 +53,13 @@ impl GitCommand {
             .input(paths.join("\0"))
     }
 
+    /// Which Git does the work, as in `2.51.0.windows.1`. Blocks.
+    pub fn version() -> Result<String> {
+        let said = Self::new(["version"]).run(&std::env::temp_dir())?;
+        let said = String::from_utf8_lossy(&said);
+        Ok(said.trim().trim_start_matches("git version ").to_owned())
+    }
+
     /// Runs in `dir` and returns stdout. No shell is involved: arguments arrive as they are.
     pub fn run(&self, dir: &Path) -> Result<Vec<u8>> {
         tracing::debug!(command = %self, "run");

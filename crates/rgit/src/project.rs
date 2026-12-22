@@ -8,7 +8,7 @@ use gpui_kit::{
     Subscription, Task, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Selectable as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _, DropdownButton},
         h_flex,
         menu::DropdownMenu as _,
@@ -25,7 +25,7 @@ use rgit_hosting::Request;
 use crate::{
     actions::{
         Ask, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform, Pull, Push,
-        PushOptions, PushWithTags, Question, RequestStep, ShowFile, ShowPalette, StashAll,
+        PushOptions, PushWithTags, Question, Redo, RequestStep, ShowFile, ShowPalette, StashAll,
         TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
     },
     controls,
@@ -35,6 +35,7 @@ use crate::{
     history::{HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
     merge::{MergeEvent, MergeView},
+    motion,
     overview::{Overview, OverviewEvent},
     push,
     repository::{Repository, RepositoryEvent},
@@ -61,8 +62,11 @@ pub struct Project {
     has_appeared: bool,
     /// Something that waits for the repository to be read.
     waiting: Option<Subscription>,
-    shows_sidebar: bool,
-    shows_layers: bool,
+    /// The filter gets the focus as soon as the history is on the screen.
+    finds: bool,
+    was_on_changes: bool,
+    /// By page: whether it is the one with the changes, and whether a conflict has it all.
+    entrance: motion::Entrance<(bool, bool)>,
     _subscriptions: Vec<Subscription>,
     _looking: Task<()>,
 }
@@ -90,6 +94,11 @@ impl Project {
             }),
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
                 SidebarEvent::Reveal(id) => this.reveal(*id, window, cx),
+                SidebarEvent::ShowCommits => {
+                    this.history.update(cx, |history, cx| {
+                        history.go_to_commits(window, cx);
+                    });
+                }
                 SidebarEvent::ShowStash(id) => {
                     let history = this.repository.read(cx).history();
                     if history.row_of(*id).is_some() {
@@ -103,6 +112,11 @@ impl Project {
                 let RequestsEvent::Failed(problem) = event;
                 window.push_notification(Notification::warning(problem.clone()), cx);
             }),
+            cx.observe_global_in::<session::Session>(window, Self::page_turned),
+            cx.observe_in(&files, window, |this, _, window, cx| {
+                this.page_turned(window, cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&files, window, |this, _, event, window, cx| match event {
                 FilesEvent::Selected(target) => {
                     this.show_target(target.clone(), window, cx);
@@ -110,9 +124,9 @@ impl Project {
                 FilesEvent::Reveal(id) => this.reveal(*id, window, cx),
                 FilesEvent::Push => this.push(false, window, cx),
             }),
-            cx.subscribe_in(&diff, window, |this, _, event, window, cx| {
-                let DiffEvent::Reveal(id) = event;
-                this.reveal(*id, window, cx);
+            cx.subscribe_in(&diff, window, |this, _, event, window, cx| match event {
+                DiffEvent::Reveal(id) => this.reveal(*id, window, cx),
+                DiffEvent::MakeRoom => this.merge.update(cx, |merge, cx| merge.set_wide(false, cx)),
             }),
             cx.subscribe(&merge, |_, _, _: &MergeEvent, cx| cx.notify()),
             cx.subscribe(&stage, |this, _, event, cx| {
@@ -147,8 +161,9 @@ impl Project {
             overview: None,
             has_appeared: false,
             waiting: None,
-            shows_sidebar: true,
-            shows_layers: true,
+            finds: false,
+            entrance: motion::Entrance::default(),
+            was_on_changes: false,
             _subscriptions: subscriptions,
             _looking: looking,
         }
@@ -163,19 +178,59 @@ impl Project {
             .map(|target| target.path.clone());
         let is_active = conflict.is_some();
         self.merge.update(cx, |merge, cx| merge.show(conflict, cx));
-        if !is_active {
-            self.diff.update(cx, |diff, cx| diff.show(target, cx));
-        }
+        // The file from before must not show up again when the conflict goes.
+        let target = target.filter(|_| !is_active);
+        self.diff.update(cx, |diff, cx| diff.show(target, cx));
         // The panel with the focus has gone: shortcuts would go nowhere.
         if is_active != was_active {
-            let focus = if is_active {
-                self.merge.focus_handle(cx)
-            } else {
-                self.history.focus_handle(cx)
-            };
-            focus.focus(window, cx);
+            self.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// Whether the uncommitted changes have the screen for themselves.
+    pub fn is_on_changes(&self, cx: &App) -> bool {
+        session::settings(cx).separate_changes && *self.files.read(cx).showing() == Showing::Working
+    }
+
+    /// Whether the files have the place of the history: two versions side by side need all the room
+    /// there is. It depends on the repository and not on the chosen file, so going from file to file
+    /// moves nothing.
+    fn is_wide(&self, cx: &App) -> bool {
+        let mut files = self.repository.read(cx).status().files.iter();
+        !self.is_on_changes(cx)
+            && self.merge.read(cx).is_wide()
+            && *self.files.read(cx).showing() == Showing::Working
+            && files.any(rgit_core::FileStatus::is_conflicted)
+    }
+
+    /// The keys go with the page: its list gets them, whatever was clicked to turn it.
+    fn page_turned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_on_changes = self.is_on_changes(cx);
+        if std::mem::replace(&mut self.was_on_changes, is_on_changes) == is_on_changes {
+            return;
+        }
+        if !is_on_changes && std::mem::take(&mut self.finds) {
+            self.focus_filter(window, cx);
+        } else if !window.has_active_dialog(cx) {
+            self.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// Leads to the filter of the history, from whatever page.
+    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_on_changes(cx) {
+            self.finds = self
+                .history
+                .update(cx, |history, cx| history.go_to_commits(window, cx));
+        } else {
+            self.focus_filter(window, cx);
+        }
+    }
+
+    fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = self.history.read(cx).filter().clone();
+        filter.update(cx, |filter, cx| filter.focus(window, cx));
     }
 
     fn decide(&self, choice: Choice, cx: &mut Context<Self>) {
@@ -997,7 +1052,7 @@ impl Project {
             self.show_overview(overview, window, cx);
         } else if let Some(overview) = &self.overview {
             overview.update(cx, |overview, cx| overview.set_open(false, cx));
-            self.history.focus_handle(cx).focus(window, cx);
+            self.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -1037,17 +1092,21 @@ impl Project {
             .is_some_and(|overview| overview.read(cx).is_open())
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.shows_sidebar = !self.shows_sidebar;
-        cx.notify();
+    pub fn toggle_sidebar(&self, cx: &mut Context<Self>) {
+        session::update(cx, |session| {
+            let look = &mut session.settings.look;
+            look.shows_sidebar = !look.shows_sidebar;
+        });
     }
 
-    pub fn toggle_layers(&mut self, cx: &mut Context<Self>) {
-        self.shows_layers = !self.shows_layers;
-        cx.notify();
+    pub fn toggle_layers(&self, cx: &mut Context<Self>) {
+        session::update(cx, |session| {
+            let look = &mut session.settings.look;
+            look.shows_layers = !look.shows_layers;
+        });
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let repository = self.repository.read(cx);
         let is_busy = repository.busy().is_some();
         let is_paused = repository.progress().is_some();
@@ -1057,7 +1116,12 @@ impl Project {
             Some(head) => head.branch().unwrap_or_default().to_owned(),
             None => String::new(),
         };
-        let undo = repository.journal().next_undo();
+        let has_shift = controls::has_shift(window);
+        let undo = if has_shift {
+            repository.journal().next_redo()
+        } else {
+            repository.journal().next_undo()
+        };
         let divergence = repository.divergence().unwrap_or_default();
         let is_new = repository
             .refs()
@@ -1130,18 +1194,24 @@ impl Project {
                             "push now",
                             if is_new && has_remote {
                                 "Publish".into()
+                            } else if has_shift && has_remote {
+                                "Push tags".into()
                             } else {
                                 counted("Push", divergence.ahead)
                             },
                             IconName::ArrowUp,
                         )
-                        .min_w(theme::COUNTED_WIDTH)
+                        .min_w(theme::PUSH_WIDTH)
                         .when(divergence.ahead > 0, |button| {
-                            button
-                                .bg(cx.theme().primary.opacity(0.16))
-                                .text_color(cx.theme().link)
+                            controls::lit(button, cx).font_semibold()
                         })
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(Push), cx)),
+                        .on_click(move |event, window, cx| {
+                            if event.modifiers().shift && has_remote && !is_new {
+                                window.dispatch_action(Box::new(PushWithTags), cx);
+                            } else {
+                                window.dispatch_action(Box::new(Push), cx);
+                            }
+                        }),
                     )
                     .h(theme::CONTROL_HEIGHT)
                     .menu_accessibility_label("Push options")
@@ -1164,16 +1234,32 @@ impl Project {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(StashAll), cx)),
             )
             .child(
-                tool("undo", "Undo".into(), IconName::Undo2)
-                    .disabled(undo.is_none() || is_busy)
-                    .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
-                        button.tooltip(format!("Undo: {title}"))
-                    })
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Undo), cx)),
+                tool(
+                    "undo",
+                    if has_shift { "Redo" } else { "Undo" }.into(),
+                    if has_shift {
+                        IconName::Redo2
+                    } else {
+                        IconName::Undo2
+                    },
+                )
+                .min_w(theme::UNDO_WIDTH)
+                .disabled(undo.is_none() || is_busy)
+                .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
+                    let verb = if has_shift { "Redo" } else { "Undo" };
+                    button.tooltip(format!("{verb}: {title}"))
+                })
+                .on_click(|event, window, cx| {
+                    if event.modifiers().shift {
+                        window.dispatch_action(Box::new(Redo), cx);
+                    } else {
+                        window.dispatch_action(Box::new(Undo), cx);
+                    }
+                }),
             )
             .child(
                 tool("overview", "Overview".into(), IconName::Waypoints)
-                    .selected(self.has_overview(cx))
+                    .when(self.has_overview(cx), |button| controls::lit(button, cx))
                     .tooltip_with_action(
                         "The whole history at a glance",
                         &ToggleOverview,
@@ -1260,9 +1346,11 @@ fn done(operation: &Operation) -> Option<String> {
 impl Focusable for Project {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.overview {
-            Some(overview) => overview.focus_handle(cx),
-            None if self.merge.read(cx).is_active() => self.merge.focus_handle(cx),
-            None => self.history.focus_handle(cx),
+            // One that folds away has nothing more to say.
+            Some(overview) if overview.read(cx).is_open() => overview.focus_handle(cx),
+            _ if self.merge.read(cx).is_active() => self.merge.focus_handle(cx),
+            _ if self.is_on_changes(cx) => self.files.focus_handle(cx),
+            _ => self.history.focus_handle(cx),
         }
     }
 }
@@ -1278,7 +1366,26 @@ impl Render for Project {
             let overview = overview.read(cx);
             (panels, is_covered) = (overview.panels(), overview.covers());
         }
-        let page = v_flex().size_full().child(self.render_toolbar(cx));
+        let is_on_changes = self.is_on_changes(cx);
+        let is_wide = self.is_wide(cx);
+        self.merge
+            .update(cx, |merge, _| merge.set_alone(is_on_changes));
+        self.diff.update(cx, |diff, _| diff.set_alone(is_wide));
+        self.entrance.update((is_on_changes, is_wide), window, cx);
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.set_on_changes(is_on_changes));
+        self.files
+            .update(cx, |files, _| files.set_composer_apart(is_on_changes));
+        let panels_now = if is_on_changes {
+            self.render_changes(window, cx)
+        } else {
+            self.render_panels(window, cx)
+        };
+        let page = v_flex()
+            .size_full()
+            // Buttons say what they do while Shift is held.
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            .child(self.render_toolbar(window, cx));
         // The list of files has the focus: the keys still decide the conflict beside it.
         let page = page
             .on_action(cx.listener(|this, _: &TakeOurs, _, cx| {
@@ -1295,10 +1402,20 @@ impl Render for Project {
                 .min_h_0()
                 .when(!is_covered, |page| {
                     page.child(
-                        div()
-                            .size_full()
-                            .opacity(panels)
-                            .child(self.render_panels(window, cx)),
+                        div().size_full().opacity(panels).child(
+                            // The branches stay where they are, whatever is beside them.
+                            h_resizable("columns")
+                                .child(
+                                    resizable_panel()
+                                        .size(theme::SIDEBAR_WIDTH)
+                                        .size_range(theme::SIDEBAR_RANGE)
+                                        .visible(session::settings(cx).look.shows_sidebar)
+                                        .child(self.sidebar.clone()),
+                                )
+                                .child(resizable_panel().child(
+                                    self.entrance.page(div().size_full()).child(panels_now),
+                                )),
+                        ),
                     )
                 })
                 .children(overview.map(|overview| {
@@ -1314,10 +1431,43 @@ impl Render for Project {
 }
 
 impl Project {
+    /// The page with the uncommitted changes: files, and beside them the code in full height.
+    fn render_changes(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let composer = self.files.update(cx, |files, cx| {
+            files.render_composer(window, cx).into_any_element()
+        });
+        let file = if self.merge.read(cx).is_active() {
+            self.merge.clone().into_any_element()
+        } else {
+            self.diff.clone().into_any_element()
+        };
+        h_resizable("changes")
+            .child(
+                resizable_panel()
+                    .size(theme::FILES_WIDTH)
+                    .size_range(theme::FILES_RANGE)
+                    .child(self.files.clone()),
+            )
+            .child(
+                resizable_panel().child(
+                    v_flex()
+                        .size_full()
+                        .min_w_0()
+                        .child(div().flex_1().min_h_0().child(file))
+                        .child(composer),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_panels(&self, window: &Window, cx: &App) -> AnyElement {
         let merge = self.merge.read(cx);
-        if merge.is_wide() {
-            // Two versions side by side need all the room there is.
+        let file = if merge.is_active() {
+            self.merge.clone().into_any_element()
+        } else {
+            self.diff.clone().into_any_element()
+        };
+        if self.is_wide(cx) {
             return h_resizable("merging")
                 .child(
                     resizable_panel()
@@ -1325,54 +1475,36 @@ impl Project {
                         .size_range(theme::FILES_RANGE)
                         .child(self.files.clone()),
                 )
-                .child(resizable_panel().child(self.merge.clone()))
+                .child(resizable_panel().child(file))
                 .into_any_element();
         }
-        let file = if merge.is_active() {
-            self.merge.clone().into_any_element()
-        } else {
-            self.diff.clone().into_any_element()
-        };
-        h_resizable("columns")
+        v_resizable("rows")
             .child(
-                resizable_panel()
-                    .size(theme::SIDEBAR_WIDTH)
-                    .size_range(theme::SIDEBAR_RANGE)
-                    .visible(self.shows_sidebar)
-                    .child(self.sidebar.clone()),
+                resizable_panel().size(theme::HISTORY_HEIGHT).child(
+                    h_resizable("above")
+                        .child(resizable_panel().child(self.history.clone()))
+                        .child(
+                            resizable_panel()
+                                .size(theme::STAGE_WIDTH)
+                                .size_range(theme::STAGE_RANGE)
+                                .visible(
+                                    session::settings(cx).look.shows_layers
+                                        && window.viewport_size().width >= theme::LAYERS_FROM,
+                                )
+                                .child(self.stage.clone()),
+                        ),
+                ),
             )
             .child(
                 resizable_panel().child(
-                    v_resizable("rows")
+                    h_resizable("below")
                         .child(
-                            resizable_panel().size(theme::HISTORY_HEIGHT).child(
-                                h_resizable("above")
-                                    .child(resizable_panel().child(self.history.clone()))
-                                    .child(
-                                        resizable_panel()
-                                            .size(theme::STAGE_WIDTH)
-                                            .size_range(theme::STAGE_RANGE)
-                                            .visible(
-                                                self.shows_layers
-                                                    && window.viewport_size().width
-                                                        >= theme::LAYERS_FROM,
-                                            )
-                                            .child(self.stage.clone()),
-                                    ),
-                            ),
+                            resizable_panel()
+                                .size(theme::FILES_WIDTH)
+                                .size_range(theme::FILES_RANGE)
+                                .child(self.files.clone()),
                         )
-                        .child(
-                            resizable_panel().child(
-                                h_resizable("below")
-                                    .child(
-                                        resizable_panel()
-                                            .size(theme::FILES_WIDTH)
-                                            .size_range(theme::FILES_RANGE)
-                                            .child(self.files.clone()),
-                                    )
-                                    .child(resizable_panel().child(file)),
-                            ),
-                        ),
+                        .child(resizable_panel().child(file)),
                 ),
             )
             .into_any_element()
