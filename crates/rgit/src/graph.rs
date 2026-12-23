@@ -53,6 +53,8 @@ pub struct Look {
     pub flow: Option<f32>,
     /// The branch under the mouse, by the number of its colour.
     pub highlighted: Option<(usize, f32)>,
+    /// Whether it was made by the author who stands out, and how strong the light is.
+    pub author: Option<(bool, f32)>,
     /// How many files it has changed. A bigger commit is a bigger dot.
     pub files: u16,
     pub drift: Drift,
@@ -74,11 +76,14 @@ pub fn row(page: Arc<Page>, ix: usize, look: Look) -> impl IntoElement {
             };
             let x = lane_x(bounds, lane) + drift.of(row.color.index());
             let node = point(x, bounds.center().y);
+            // The lines of the others stay readable: they show where a commit belongs.
+            let rest = look.author.map_or(1., |(_, part)| 1. - 0.5 * part);
             let color = |color: Color| match look.highlighted {
                 Some((highlighted, part)) if highlighted != color.index() => {
-                    theme::branch(color.index()).opacity(1. - 0.78 * part)
+                    theme::branch(color.index()).opacity((1. - 0.78 * part) * rest)
                 }
-                _ => theme::branch(color.index()),
+                Some(_) => theme::branch(color.index()),
+                None => theme::branch(color.index()).opacity(rest),
             };
             for edge in row.edges.iter().filter(|_| !look.is_alone) {
                 let x = lane_x(bounds, edge.lane) + drift.of(edge.color.index());
@@ -120,13 +125,20 @@ pub fn row(page: Arc<Page>, ix: usize, look: Look) -> impl IntoElement {
             if let Some(end) = end {
                 dashes(window, point(head, bounds.top()), point(head, end));
             }
-            let color = color(row.color);
+            let color = match look.author {
+                Some((true, _)) => theme::branch(row.color.index()),
+                _ => color(row.color),
+            };
             let background = cx.theme().background;
             let radius = theme::node_radius(look.files);
             if look.is_selected {
                 halo(window, node, theme::NODE_RADIUS * 5., color);
             } else {
                 halo(window, node, theme::NODE_RADIUS * 2.8, color);
+            }
+            if let Some((true, part)) = look.author {
+                let light = theme::author().opacity(part);
+                circle(window, node, radius + theme::HAIRLINE * 4. * part, light);
             }
             circle(window, node, radius + theme::HAIRLINE * 2., background);
             let color = if look.is_selected {
@@ -210,6 +222,8 @@ pub fn map(
     scroll: UniformListScrollHandle,
     first: usize,
     selected: Option<usize>,
+    theirs: Rc<Vec<usize>>,
+    light: f32,
 ) -> impl IntoElement {
     let count = first + pages.iter().map(|page| page.commits.len()).sum::<usize>();
     canvas(
@@ -253,6 +267,24 @@ pub fn map(
                         mark(edge.lane, edge.color, line, 0.45);
                     }
                     mark(row.lane, row.color, lane * 0.7, 0.9);
+                }
+                at += 1.;
+            }
+            let mut at = 0.;
+            while light > 0. && at < lines {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "both factors are positive and below the number of rows"
+                )]
+                let [from, to] =
+                    [at, at + 1.].map(|at| ((at * rows_per_line) as usize).saturating_sub(first));
+                let next = theirs.partition_point(|row| *row < from);
+                if theirs.get(next).is_some_and(|row| *row < to) {
+                    let width = bounds.size.width * 0.4;
+                    let origin = point(bounds.right() - width, bounds.top() + line * at);
+                    let mark = Bounds::new(origin, size(width, line));
+                    window.paint_quad(fill(mark, theme::author().opacity(light)));
                 }
                 at += 1.;
             }

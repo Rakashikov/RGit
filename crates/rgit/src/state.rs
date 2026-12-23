@@ -43,6 +43,9 @@ pub struct ProjectState {
     pub collapsed: BTreeSet<String>,
     /// The commit that was selected last.
     pub commit: Option<String>,
+    /// Whose commits stand out in the history.
+    #[serde(deserialize_with = "lenient")]
+    pub author: Option<String>,
     /// The uncommitted changes were on the screen, and not that commit.
     pub is_on_changes: bool,
     /// The summary was on the screen.

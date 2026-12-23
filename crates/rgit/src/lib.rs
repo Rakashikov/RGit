@@ -33,6 +33,7 @@ pub mod repository;
 pub mod session;
 mod settings;
 mod sidebar;
+mod spotlight;
 mod stage;
 mod start;
 pub mod state;

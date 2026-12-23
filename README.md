@@ -75,6 +75,8 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+Shift+P` / `Ctrl+Shift+L` | Push / pull |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
+| `A` | Highlight the author of the selected commit |
+| `Alt+Down` / `Alt+Up` | Next / previous commit of that author |
 | `G` | Overview |
 | `M` | Summary |
 | `Ctrl+H` | Command history |

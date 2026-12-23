@@ -73,6 +73,12 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 ended as a sign, the wish in words, the command in the code font, duration and time. All about the selected one stands
 below, in a place of fixed height. Clearing asks in the same line.
 
+## The highlighted author
+
+One author at a time stands out, in the colour of a text marker, which means nothing else. Their rows have a stroke behind
+them and a ring around the commit, the map shows where they are in the whole history. The others step back but stay
+readable, and no row moves or disappears: that is what the filter is for.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output

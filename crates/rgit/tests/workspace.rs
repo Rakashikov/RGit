@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use rgit::{
     actions::{
-        self, CheckForUpdates, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext,
-        SelectPrevious, ShowLog, ToggleFile, ToggleSeparateChanges, ToggleSummary, ToggleTerminal,
-        Undo,
+        self, CheckForUpdates, FindInHistory, GoToChanges, Highlight, HighlightAuthor,
+        NextOfAuthor, Perform, PushWithTags, Redo, SelectNext, SelectPrevious, ShowLog, ToggleFile,
+        ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo,
     },
     commands::{self, End},
     diff::FileView,
@@ -1466,4 +1466,42 @@ async fn the_terminal_remembers_and_completes(cx: &mut TestAppContext) {
     // A second time it closes.
     f.dispatch(ToggleTerminal, cx);
     cx.update(|cx| assert!(!session::settings(cx).shows_terminal));
+}
+
+#[gpui_kit::test]
+async fn an_author_stands_out_until_nobody_does(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let dir = repository();
+    git(dir.path(), ["config", "user.name", "Bob"]);
+    for name in ["third", "fourth"] {
+        git(dir.path(), ["commit", "--allow-empty", "-m", name]);
+    }
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    f.dispatch(Highlight("Ada".into()), cx);
+    let row = |f: &Fixture, cx: &mut TestAppContext| {
+        cx.update(|cx| match f.project(cx).history().read(cx).selected() {
+            Some(Selection::Commit { row, .. }) => Some(row),
+            _ => None,
+        })
+    };
+    let author = |f: &Fixture, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let history = f.project(cx).history().read(cx);
+            history.highlighted_author().map(str::to_owned)
+        })
+    };
+    // It does not take anybody away from where they are.
+    assert_eq!(row(&f, cx), Some(0));
+    f.dispatch(NextOfAuthor, cx);
+    assert_eq!(row(&f, cx), Some(2));
+    f.dispatch(NextOfAuthor, cx);
+    f.dispatch(NextOfAuthor, cx);
+    assert_eq!(row(&f, cx), Some(3));
+    let f = f.restart(&file, cx).await;
+    assert_eq!(author(&f, cx).as_deref(), Some("Ada"));
+    // The selected commit is hers, so the key ends it.
+    f.dispatch(HighlightAuthor, cx);
+    assert_eq!(author(&f, cx), None);
 }

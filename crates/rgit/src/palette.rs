@@ -14,14 +14,14 @@ use rgit_core::Operation;
 use crate::{
     actions::{
         AddRemote, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
-        ForcePush, GoToChanges, GoToHead, NewBranchHere, NewRepository, NewTagHere, OpenPath,
-        OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh, ShowLog,
-        ShowSettings, ShowShortcuts, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSplit, ToggleSummary, ToggleTerminal, Undo,
+        ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository, NewTagHere,
+        OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh,
+        ShowLog, ShowSettings, ShowShortcuts, StashAll, ToggleLayers, ToggleOverview,
+        ToggleSeparateChanges, ToggleSidebar, ToggleSplit, ToggleSummary, ToggleTerminal, Undo,
     },
     project::Project,
     repository::folder_name,
-    session, theme,
+    session, spotlight, theme,
 };
 
 struct Entry {
@@ -66,6 +66,12 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
             });
             groups.push(("Merge", merge.collect()));
         }
+        let authors = spotlight::authors(repository.history()).into_iter();
+        let authors = authors.map(|(author, _)| {
+            let label = format!("Highlight commits of {author}");
+            entry(label, IconName::Highlighter, Highlight(author))
+        });
+        groups.push(("Authors", authors.collect()));
     }
     let recent = session::session(cx).recent.iter().map(|recent| {
         entry(

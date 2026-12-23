@@ -33,13 +33,14 @@ use crate::{
     actions::{
         self, AddRemote, Ask, CONTEXT, CheckForUpdates, CloneFrom, CloneRepository, CloseTab,
         Commit, CommitAndPush, ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory,
-        ForcePush, GoToChanges, GoToHead, GoToTab, NewBranchHere, NewRepository, NewTagHere,
-        NextChange, NextTab, OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page,
-        Perform, PreviousChange, PreviousTab, Pull, Push, PushOptions, PushWithTags, Question,
-        Redo, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory,
-        ShowLog, ShowOnly, ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll,
-        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        ToggleSummary, ToggleTerminal, TrustFolder, Undo,
+        ForcePush, GoToChanges, GoToHead, GoToTab, Highlight, HighlightAuthor, NewBranchHere,
+        NewRepository, NewTagHere, NextChange, NextOfAuthor, NextTab, OnRequest, OpenOnline,
+        OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange, PreviousOfAuthor,
+        PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo, Refresh, ReopenTab,
+        RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory, ShowLog, ShowOnly,
+        ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll, ToggleLayers,
+        ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit, ToggleSummary,
+        ToggleTerminal, TrustFolder, Undo,
     },
     command_history, commands, controls,
     dialogs::{self, Field, Questions},
@@ -1125,6 +1126,22 @@ impl Render for Workspace {
             TrustFolder => |project, _, _, cx| {
                 let repository = project.repository().clone();
                 repository.update(cx, |repository, cx| repository.trust(cx));
+            },
+            Highlight => |project, author, _, cx| {
+                let history = project.history().clone();
+                history.update(cx, |history, cx| history.highlight(&author.0, cx));
+            },
+            HighlightAuthor => |project, _, _, cx| {
+                let history = project.history().clone();
+                history.update(cx, |history, cx| history.highlight_selected(cx));
+            },
+            NextOfAuthor => |project, _, _, cx| {
+                let history = project.history().clone();
+                history.update(cx, |history, cx| history.step_author(true, cx));
+            },
+            PreviousOfAuthor => |project, _, _, cx| {
+                let history = project.history().clone();
+                history.update(cx, |history, cx| history.step_author(false, cx));
             },
             Undo => |project, _, _, cx| project.undo(cx),
             Redo => |project, _, _, cx| project.redo(cx),

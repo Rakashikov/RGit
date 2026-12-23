@@ -1395,13 +1395,21 @@ impl FilePanel {
                             .child(
                                 div()
                                     .id("author")
+                                    .cursor_pointer()
+                                    .hover(|author| author.text_color(theme::author()))
+                                    .on_click({
+                                        let author = SharedString::from(details.author.clone());
+                                        move |_, window, cx| {
+                                            let light = crate::actions::Highlight(author.clone());
+                                            window.dispatch_action(Box::new(light), cx);
+                                        }
+                                    })
                                     .tooltip({
                                         let email = SharedString::from(details.email.clone());
                                         move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                email.clone(),
-                                            )
-                                            .build(window, cx)
+                                            let hint = format!("{email}. Click to highlight");
+                                            gpui_kit::component::tooltip::Tooltip::new(hint)
+                                                .build(window, cx)
                                         }
                                     })
                                     .child(details.author.clone()),

@@ -74,6 +74,11 @@ pub struct ShowFile {
 #[action(namespace = rgit, no_json)]
 pub struct ShowOnly(pub Scope);
 
+/// Lets the commits of this author stand out, or no longer if they do already.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct Highlight(pub SharedString);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Scope {
     #[default]
@@ -217,6 +222,10 @@ gpui_kit::actions!(
         FindInHistory,
         GoToHead,
         GoToChanges,
+        /// The author of the selected commit stands out, or nobody any more.
+        HighlightAuthor,
+        NextOfAuthor,
+        PreviousOfAuthor,
         ToggleOverview,
         ToggleSummary,
         ToggleSidebar,
@@ -296,6 +305,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendPrevious, list),
         KeyBinding::new("ctrl-a", SelectAllFiles, list),
         KeyBinding::new("ctrl-c", CopySelection, list),
+        KeyBinding::new("a", HighlightAuthor, list),
+        KeyBinding::new("alt-down", NextOfAuthor, list),
+        KeyBinding::new("alt-up", PreviousOfAuthor, list),
         KeyBinding::new("g", ToggleOverview, list),
         KeyBinding::new("m", ToggleSummary, list),
         // The files are not on this page, so their keys must not reach them.
@@ -370,6 +382,13 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Find in history", Box::new(FindInHistory), all),
         ("Uncommitted changes", Box::new(GoToChanges), all),
         ("Current branch", Box::new(GoToHead), all),
+        ("Highlight the author", Box::new(HighlightAuthor), list),
+        ("Next commit of the author", Box::new(NextOfAuthor), list),
+        (
+            "Previous commit of the author",
+            Box::new(PreviousOfAuthor),
+            list,
+        ),
         ("Overview", Box::new(ToggleOverview), list),
         ("Summary", Box::new(ToggleSummary), list),
         ("Stage or unstage files", Box::new(ToggleFile), list),
@@ -429,6 +448,8 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Show Changes", ShowDiff),
             MenuItem::action("Show Blame", ShowBlame),
             MenuItem::action("Show File History", ShowHistory),
+            line(),
+            MenuItem::action("Highlight the Author", HighlightAuthor),
             line(),
             MenuItem::action("Go to Uncommitted Changes", GoToChanges),
             MenuItem::action("Go to Current Branch", GoToHead),

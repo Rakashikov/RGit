@@ -18,12 +18,14 @@ use gpui_kit::{
     assets::IconName,
     canvas,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+        button::Button,
+        h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _},
         v_flex,
     },
-    div, fill, point,
+    div, fill, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _,
     size, uniform_list,
 };
@@ -31,8 +33,8 @@ use rgit_core::{Commit, ObjectId, Operation, PAGE_ROWS, Page, ResetMode};
 
 use crate::{
     actions::{
-        self, Ask, Compare, Copy, GoToChanges, GoToHead, LIST, OpenPage, Perform, Question, Scope,
-        SelectNext, SelectPrevious, ShowOnly,
+        self, Ask, Compare, Copy, GoToChanges, GoToHead, Highlight, LIST, NextOfAuthor, OpenPage,
+        Perform, PreviousOfAuthor, Question, Scope, SelectNext, SelectPrevious, ShowOnly,
     },
     controls,
     files::{files, header},
@@ -41,7 +43,9 @@ use crate::{
     motion::{self, Charge, Motion, Wave},
     panorama::{self, ListPlace},
     repository::{Label, LabelKind, Repository, RepositoryEvent},
-    session, sidebar, theme, time,
+    session, sidebar,
+    spotlight::{self, Spotlight},
+    theme, time,
 };
 
 /// Labels per row. The rest is counted, because the message matters more.
@@ -96,6 +100,8 @@ pub struct HistoryList {
     highlighted: Option<usize>,
     /// The last highlighted branch, and how much the others have stepped back.
     dimmed: (usize, f32),
+    /// The author whose commits stand out.
+    spotlight: Spotlight,
     /// Where the mark of the selection comes from, as a list item.
     slide: Option<(f32, Instant)>,
     waves: Vec<(ObjectId, Instant)>,
@@ -176,6 +182,7 @@ impl HistoryList {
                 if this.selected.is_none() && repository.read(cx).refs().is_some() {
                     this.begin(cx);
                 }
+                this.spotlight.read(repository.read(cx).history());
                 this.keep_pulse(cx);
                 cx.notify();
             }),
@@ -215,6 +222,7 @@ impl HistoryList {
             pulse: None,
             highlighted: None,
             dimmed: (0, 0.),
+            spotlight: Spotlight::default(),
             slide: None,
             waves: Vec::new(),
             expects_wave: false,
@@ -229,7 +237,15 @@ impl HistoryList {
     }
 
     /// Goes back to where the user was, as soon as that has been read.
-    pub fn restore(&mut self, commit: Option<ObjectId>, is_on_changes: bool) {
+    pub fn restore(
+        &mut self,
+        commit: Option<ObjectId>,
+        is_on_changes: bool,
+        author: Option<SharedString>,
+        cx: &App,
+    ) {
+        let history = self.repository.read(cx).history();
+        self.spotlight.set(author, history);
         self.last = commit;
         self.wanted = if is_on_changes {
             Some(Selection::Uncommitted)
@@ -299,6 +315,8 @@ impl HistoryList {
         let repository = repository.read(cx);
         let history = repository.history();
         self.head = head_row(repository);
+        self.spotlight.forget();
+        self.spotlight.read(history);
         let mut gone = false;
         if let Some(Selection::Commit { id, .. }) = self.selected {
             let row = history.row_of(id);
@@ -468,6 +486,7 @@ impl HistoryList {
         }
         let wanted = if self.highlighted.is_some() { 1. } else { 0. };
         let mut goes_on = motion::approach(&mut self.dimmed.1, wanted, passed, 10., cx);
+        goes_on |= self.spotlight.animate(passed, cx);
         if self
             .slide
             .is_some_and(|(_, since)| since.elapsed() >= SLIDE)
@@ -599,6 +618,55 @@ impl HistoryList {
         });
         self.touching.clear();
         self.find(true, cx);
+    }
+
+    pub fn highlighted_author(&self) -> Option<&str> {
+        self.spotlight.author().map(|author| &**author)
+    }
+
+    /// Lets the commits of `author` stand out. A second time ends it.
+    pub fn highlight(&mut self, author: &SharedString, cx: &mut Context<Self>) {
+        let is_same = self.spotlight.author() == Some(author);
+        let author = (!is_same).then(|| author.clone());
+        let history = self.repository.read(cx).history();
+        self.spotlight.set(author, history);
+        cx.notify();
+    }
+
+    /// The same for whoever has made the selected commit.
+    pub fn highlight_selected(&mut self, cx: &mut Context<Self>) {
+        let commit = match self.selected {
+            Some(Selection::Commit { row, .. }) => self.repository.read(cx).history().commit(row),
+            _ => None,
+        };
+        let author = commit.map(|commit| SharedString::from(commit.author.clone()));
+        if let Some(author) = author.or_else(|| self.spotlight.author().cloned()) {
+            self.highlight(&author, cx);
+        }
+    }
+
+    /// Goes to the next commit of the highlighted author, below or above.
+    pub fn step_author(&mut self, is_down: bool, cx: &mut Context<Self>) {
+        let row = match self.selected {
+            Some(Selection::Commit { row, .. }) => Some(row),
+            _ => None,
+        };
+        let is_shown = |row: usize| {
+            let matches = self.matches.as_ref();
+            matches.is_none_or(|matches| matches.binary_search(&row).is_ok())
+        };
+        let Some(row) = self.spotlight.next(row, is_down, is_shown) else {
+            return;
+        };
+        let ix = match &self.matches {
+            Some(matches) => matches.binary_search(&row).ok(),
+            None => Some(row + self.first(cx)),
+        };
+        if let Some(ix) = ix {
+            self.select(ix, cx);
+            // Somewhere else in the history, its surroundings are worth seeing too.
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
     }
 
     pub fn go_to_changes(&mut self, cx: &mut Context<Self>) {
@@ -829,6 +897,12 @@ impl HistoryList {
                 };
                 let selection = Selection::Commit { id: commit.id, row };
                 let is_selected = self.selected == Some(selection);
+                let light = self.spotlight.on(&commit.author);
+                // The others step back, but can still be read.
+                let rest = match light {
+                    Some((false, part)) => 1. - 0.6 * part,
+                    _ => 1.,
+                };
                 let look = Look {
                     uncommitted,
                     is_selected,
@@ -836,6 +910,7 @@ impl HistoryList {
                     phase: self.runs.then_some(self.phase),
                     flow: self.flow(cx),
                     highlighted: (self.dimmed.1 > 0.).then_some(self.dimmed),
+                    author: light,
                     files: repository.size_of(commit.id),
                     drift: drift.clone(),
                 };
@@ -847,6 +922,10 @@ impl HistoryList {
                     .relative()
                     .top(theme::row_height() * self.travel(commit.id, row))
                     .opacity(self.presence(commit.id, row))
+                    .when_some(
+                        light.filter(|(is_theirs, _)| *is_theirs),
+                        |row, (_, part)| row.child(marker(part)),
+                    )
                     .child(
                         div()
                             .h_full()
@@ -862,18 +941,31 @@ impl HistoryList {
                             .min_w_0()
                             .truncate()
                             .text_sm()
+                            .opacity(rest)
                             .when(is_dim, |text| text.text_color(colors.muted_foreground))
                             .child(SharedString::from(commit.summary.to_string())),
                     )
-                    .children(render_details(
-                        commit,
-                        now,
-                        self.bounds.get().size.width,
-                        cx,
-                    ));
+                    .children(
+                        render_details(
+                            commit,
+                            now,
+                            self.bounds.get().size.width,
+                            light.is_some_and(|(is_theirs, _)| is_theirs),
+                            cx,
+                        )
+                        .into_iter()
+                        .map(|column| column.opacity(rest)),
+                    );
                 Some(
-                    commit_menu(element, commit, repository, current.clone(), cx)
-                        .into_any_element(),
+                    commit_menu(
+                        element,
+                        commit,
+                        repository,
+                        current.clone(),
+                        self.highlighted_author() == Some(&*commit.author),
+                        cx,
+                    )
+                    .into_any_element(),
                 )
             })
             .collect()
@@ -951,6 +1043,117 @@ impl HistoryList {
             }))
     }
 
+    /// Whose commits stand out, with the way to the next one. Without anybody: whom to choose.
+    fn render_authors(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let repository = self.repository.clone();
+        let author = self.spotlight.author().cloned();
+        let shown = author.clone();
+        let choose = move |button: Button| {
+            button.dropdown_menu(move |menu, _, cx| {
+                let authors = spotlight::authors(repository.read(cx).history());
+                let menu = menu.scrollable(true).max_h(theme::LIST_HEIGHT);
+                authors.into_iter().fold(menu, |menu, (author, count)| {
+                    menu.menu_with_check(
+                        format!("{author}  {count}"),
+                        shown.as_ref() == Some(&author),
+                        Box::new(Highlight(author)),
+                    )
+                })
+            })
+        };
+        let Some(author) = author else {
+            let button = controls::icon("authors")
+                .icon(IconName::Highlighter)
+                .accessibility_label("Highlight an author")
+                .tooltip("Highlight the commits of an author");
+            return choose(button).into_any_element();
+        };
+        let rows = self.spotlight.rows();
+        let at = match self.selected {
+            Some(Selection::Commit { row, .. }) => rows.binary_search(&row).ok(),
+            _ => None,
+        };
+        let count = match at {
+            Some(at) => format!("{} of {}", at + 1, rows.len()),
+            None => rows.len().to_string(),
+        };
+        let widest = format!("{0} of {0}", rows.len());
+        // The search needs the room more. The keys work without the buttons.
+        let is_wide = self.bounds.get().size.width >= theme::AUTHOR_FROM;
+        let color = theme::author();
+        let step = |id: &'static str, icon, hint, is_down| {
+            controls::icon(id)
+                .icon(Icon::new(icon).small())
+                .h(theme::FILTER_HEIGHT)
+                .accessibility_label(hint)
+                .on_click(cx.listener(move |this, _, _, cx| this.step_author(is_down, cx)))
+        };
+        let name = controls::tool("authors")
+            .h(theme::FILTER_HEIGHT)
+            .text_color(color)
+            .icon(Icon::new(IconName::Highlighter).small())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .max_w(theme::AUTHOR_WIDTH)
+                            .truncate()
+                            .child(author.clone()),
+                    )
+                    .children(is_wide.then(|| {
+                        // As wide as the longest count, so that a step moves nothing.
+                        div()
+                            .relative()
+                            .text_size(theme::SMALL_TEXT)
+                            .child(div().invisible().child(widest))
+                            .child(div().absolute().inset_0().text_right().child(count))
+                    })),
+            );
+        h_flex()
+            .flex_none()
+            .rounded(cx.theme().radius)
+            .bg(color.opacity(0.1))
+            .child(choose(name))
+            .when(is_wide, |chip| {
+                chip.child(
+                    step(
+                        "previous of author",
+                        IconName::ChevronUp,
+                        "Their commit above",
+                        false,
+                    )
+                    .tooltip_with_action(
+                        "Their commit above",
+                        &PreviousOfAuthor,
+                        Some(LIST),
+                    ),
+                )
+                .child(
+                    step(
+                        "next of author",
+                        IconName::ChevronDown,
+                        "Their commit below",
+                        true,
+                    )
+                    .tooltip_with_action(
+                        "Their commit below",
+                        &NextOfAuthor,
+                        Some(LIST),
+                    ),
+                )
+            })
+            .child(
+                controls::icon("no author")
+                    .icon(Icon::new(IconName::X).small())
+                    .h(theme::FILTER_HEIGHT)
+                    .accessibility_label("Stop highlighting")
+                    .tooltip("Stop highlighting")
+                    .on_click(cx.listener(move |this, _, _, cx| this.highlight(&author, cx))),
+            )
+            .into_any_element()
+    }
+
     fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let repository = self.repository.read(cx);
         let scope = repository.scope().clone();
@@ -980,6 +1183,7 @@ impl HistoryList {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("{count} found"))
             }))
+            .child(self.render_authors(cx))
             .child(
                 controls::tool("scope")
                     .h(theme::FILTER_HEIGHT)
@@ -1009,6 +1213,16 @@ impl HistoryList {
                     }),
             )
     }
+}
+
+/// Behind a row of the highlighted author, like the stroke of a text marker.
+fn marker(part: f32) -> impl IntoElement {
+    let color = theme::author();
+    div().absolute().inset_0().bg(linear_gradient(
+        90.,
+        linear_color_stop(color.opacity(0.16 * part), 0.),
+        linear_color_stop(color.opacity(0.02 * part), 1.),
+    ))
 }
 
 /// Rows whose commit contains `text`, or is one of `touching`.
@@ -1097,7 +1311,13 @@ fn render_labels(labels: &[Label], line: usize, cx: &App) -> Vec<AnyElement> {
 }
 
 /// Who, which and when. A narrow list keeps only the last of them.
-fn render_details(commit: &Commit, now: i64, width: Pixels, cx: &App) -> Vec<gpui_kit::Div> {
+fn render_details(
+    commit: &Commit,
+    now: i64,
+    width: Pixels,
+    is_lit: bool,
+    cx: &App,
+) -> Vec<gpui_kit::Div> {
     let colors = cx.theme();
     let column = || {
         div()
@@ -1114,6 +1334,9 @@ fn render_details(commit: &Commit, now: i64, width: Pixels, cx: &App) -> Vec<gpu
                 .w(theme::AUTHOR_WIDTH)
                 .text_sm()
                 .truncate()
+                .when(is_lit, |author| {
+                    author.font_medium().text_color(theme::author())
+                })
                 .child(SharedString::from(commit.author.clone()))
         }),
         hash.then(|| {
@@ -1139,9 +1362,11 @@ fn commit_menu(
     commit: &Commit,
     repository: &Repository,
     current: Option<SharedString>,
+    is_lit: bool,
     cx: &App,
 ) -> impl IntoElement {
     let id = commit.id;
+    let author = SharedString::from(commit.author.clone());
     let is_merge = commit.parents.len() > 1;
     let (is_current, is_published) = (commit.is_current, commit.is_published);
     let summary = commit.summary.clone();
@@ -1264,6 +1489,17 @@ fn commit_menu(
             ),
             None => menu,
         };
+        let verb = if is_lit {
+            "Stop Highlighting"
+        } else {
+            "Highlight"
+        };
+        let menu = menu
+            .menu(
+                format!("{verb} {author}"),
+                Box::new(Highlight(author.clone())),
+            )
+            .separator();
         menu.menu("Copy Hash", Box::new(Copy::new(id.to_string())))
             .menu("Copy Message", Box::new(Copy::new(&*summary)))
     })
@@ -1397,7 +1633,16 @@ impl Render for HistoryList {
                     )
                     .when(
                         !is_filtered && session::settings(cx).look.shows_map,
-                        |row| row.child(graph::map(pages, self.scroll.clone(), first, selected)),
+                        |row| {
+                            row.child(graph::map(
+                                pages,
+                                self.scroll.clone(),
+                                first,
+                                selected,
+                                self.spotlight.rows().clone(),
+                                self.spotlight.part(),
+                            ))
+                        },
                     ),
             )
     }

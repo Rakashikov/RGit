@@ -101,8 +101,9 @@ impl Project {
         let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
         let terminal = cx.new(|cx| Terminal::new(repository.clone(), window, cx));
         let commit = state.commit.as_ref().and_then(|id| id.parse().ok());
-        history.update(cx, |history, _| {
-            history.restore(commit, state.is_on_changes)
+        let author = state.author.clone().map(Into::into);
+        history.update(cx, |history, cx| {
+            history.restore(commit, state.is_on_changes, author, cx);
         });
         sidebar.update(cx, |sidebar, cx| sidebar.restore(&state, cx));
         let showing = match commit.filter(|_| !state.is_on_changes) {
@@ -229,6 +230,7 @@ impl Project {
             scope: repository.scope().clone(),
             collapsed: self.sidebar.read(cx).collapsed().collect(),
             commit: commit.map(|id| id.to_string()),
+            author: self.history.read(cx).highlighted_author().map(Into::into),
             is_on_changes,
             shows_summary: self.shows_summary,
             ..ProjectState::default()

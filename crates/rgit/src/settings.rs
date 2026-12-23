@@ -368,6 +368,7 @@ impl SettingsView {
                 phase: None,
                 flow: None,
                 highlighted: None,
+                author: None,
                 files: 3,
                 drift: Drift::default(),
             };

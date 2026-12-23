@@ -211,6 +211,9 @@ const ADDED: u32 = 0x7ee2a8;
 /// The accent is one of them, the branches share the rest: no two meanings have one colour.
 const BRANCHES: [u32; 6] = [0x6fd6ff, 0xf0c274, 0xa897ff, 0xe39be8, 0x7f9dff, 0xc5cbd6];
 
+/// Like a text marker. Nothing else has this colour.
+const AUTHOR: u32 = 0xfff07a;
+
 const CODE_COMMENT: u32 = 0x7d8594;
 const CODE_TEXT: u32 = 0xe8c98d;
 const CODE_NUMBER: u32 = 0xe6b17e;
@@ -388,6 +391,11 @@ pub fn code(token: Token) -> Hsla {
         Token::Call => CODE_CALL,
     })
     .into()
+}
+
+/// The commits of the author who stands out.
+pub fn author() -> Hsla {
+    rgb(AUTHOR).into()
 }
 
 /// Something will be lost, and nothing is yet.
