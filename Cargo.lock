@@ -7060,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "rgit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -7079,7 +7079,7 @@ dependencies = [
 
 [[package]]
 name = "rgit-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gix",
  "rgit-graph",
@@ -7091,11 +7091,11 @@ dependencies = [
 
 [[package]]
 name = "rgit-graph"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "rgit-hosting"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7105,7 +7105,7 @@ dependencies = [
 
 [[package]]
 name = "rgit-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ring",
  "semver",
