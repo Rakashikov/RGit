@@ -31,14 +31,15 @@ use rgit_hosting::Service;
 use crate::{
     about,
     actions::{
-        self, AddRemote, Ask, CONTEXT, CheckForUpdates, CloneFrom, CloneRepository, CloseTab,
-        Commit, CommitAndPush, ConnectAccount, Copy, CopyFullPath, Dismiss, FindInHistory,
-        ForcePush, GoToChanges, GoToHead, GoToTab, Highlight, HighlightAuthor, NewBranchHere,
-        NewRepository, NewTagHere, NextChange, NextOfAuthor, NextTab, OnRequest, OpenOnline,
-        OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange, PreviousOfAuthor,
-        PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo, Refresh, ReopenTab,
-        RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory, ShowLog, ShowOnly,
-        ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll, ToggleLayers,
+        self, AddRemote, Ask, Browse, CONTEXT, CheckForUpdates, CloneFrom, CloneRepository,
+        CloseTab, Commit, CommitAndPush, ConnectAccount, Copy, CopyFullPath, Dismiss,
+        FindInHistory, ForcePush, GoToChanges, GoToHead, GoToTab, Highlight, HighlightAuthor,
+        NewBranchHere, NewRepository, NewTagHere, NextChange, NextOfAuthor, NextTab, OnRequest,
+        OpenOnline, OpenPage, OpenPath, OpenRepository, Page, Perform, PreviousChange,
+        PreviousOfAuthor, PreviousTab, Pull, Push, PushOptions, PushWithTags, Question, Redo,
+        Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame, ShowContent, ShowDiff,
+        ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette, ShowSettings,
+        ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer, ToggleLayers,
         ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit, ToggleSummary,
         ToggleTerminal, TrustFolder, Undo,
     },
@@ -50,6 +51,7 @@ use crate::{
     logo::logo,
     motion, palette,
     project::Project,
+    rail::Screen,
     repository::{self, folder_name},
     session, settings,
     start::{Start, commits},
@@ -1007,7 +1009,7 @@ macro_rules! forward {
 }
 
 fn show_view(project: &mut Project, view: FileView, cx: &mut Context<Project>) {
-    let diff = project.diff().clone();
+    let diff = project.viewer(cx).clone();
     diff.update(cx, |diff, cx| diff.show_view(view, cx));
 }
 
@@ -1174,12 +1176,12 @@ impl Render for Workspace {
                 project.find(window, cx);
             },
             GoToChanges => |project, _, window, cx| {
-                project.close_summary(window, cx);
+                project.close_page(window, cx);
                 let history = project.history().clone();
                 history.update(cx, |history, cx| history.go_to_changes(cx));
             },
             GoToHead => |project, _, window, cx| {
-                project.close_summary(window, cx);
+                project.close_statistics(window, cx);
                 let refs = project.repository().read(cx).refs();
                 if let Some(head) = refs.and_then(|refs| refs.head.id()) {
                     let history = project.history().clone();
@@ -1187,11 +1189,11 @@ impl Render for Workspace {
                 }
             },
             NextChange => |project, _, _, cx| {
-                let diff = project.diff().clone();
+                let diff = project.viewer(cx).clone();
                 diff.update(cx, |diff, cx| diff.go_to_change(true, cx));
             },
             PreviousChange => |project, _, _, cx| {
-                let diff = project.diff().clone();
+                let diff = project.viewer(cx).clone();
                 diff.update(cx, |diff, cx| diff.go_to_change(false, cx));
             },
             ShowDiff => |project, _, _, cx| show_view(project, FileView::Diff, cx),
@@ -1200,16 +1202,24 @@ impl Render for Workspace {
             ToggleOverview => |project, action, window, cx| {
                 project.toggle_overview(action, window, cx);
             },
+            ShowGit => |project, _, window, cx| project.show_screen(Screen::Git, window, cx),
+            ShowFiles => |project, _, window, cx| project.show_screen(Screen::Files, window, cx),
+            ShowSummary => |project, _, window, cx| {
+                project.show_screen(Screen::Summary, window, cx);
+            },
             ToggleSummary => |project, _, window, cx| project.toggle_summary(window, cx),
-            ToggleSidebar => |project, _, _, cx| project.toggle_sidebar(cx),
+            ToggleExplorer => |project, _, window, cx| project.toggle_explorer(window, cx),
+            Browse => |project, browse, window, cx| project.browse(browse, window, cx),
+            ShowContent => |project, _, window, cx| project.show_content(window, cx),
+            ToggleSidebar => |project, _, window, cx| project.toggle_sidebar(window, cx),
             ToggleLayers => |project, _, _, cx| project.toggle_layers(cx),
             ToggleTerminal => |project, _, window, cx| project.toggle_terminal(window, cx),
             // Escape leads back to the list, from wherever the focus is.
             Dismiss => |project, _, window, cx| {
                 if project.has_overview(cx) {
                     project.toggle_overview(&ToggleOverview, window, cx);
-                } else if project.shows_summary() {
-                    project.close_summary(window, cx);
+                } else if project.shows_summary() || project.shows_explorer() {
+                    project.close_page(window, cx);
                 } else {
                     if project.is_wide(cx) {
                         let merge = project.merge().clone();

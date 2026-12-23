@@ -156,6 +156,11 @@ pub const MAP_LANES: u16 = 7;
 /// Lanes past this one are cut off, so a tangled history leaves room for the messages.
 pub const MAX_LANES: u16 = 14;
 
+/// The bar with the screens. Its items are squares.
+pub const RAIL_WIDTH: Pixels = px(48.);
+pub const BADGE_HEIGHT: Pixels = px(15.);
+pub const BADGE_TEXT: Pixels = px(10.);
+pub const BADGE_EDGE: Pixels = px(6.);
 pub const SIDEBAR_WIDTH: Pixels = px(232.);
 pub const SIDEBAR_RANGE: Range<Pixels> = px(160.)..px(420.);
 pub const CHIP_RADIUS: Pixels = px(4.);
@@ -196,6 +201,10 @@ pub const HISTORY_HEIGHT: Pixels = px(360.);
 /// The list of staged files on the page with the uncommitted changes.
 pub const STAGED_HEIGHT: Pixels = px(250.);
 pub const STAGED_RANGE: Range<Pixels> = px(100.)..px(700.);
+/// One level deeper in a tree of files, and the line that leads down there.
+pub const TREE_INDENT: Pixels = px(16.);
+pub const TREE_GUIDE: Pixels = px(7.);
+pub const SIZE_WIDTH: Pixels = px(60.);
 pub const FILES_WIDTH: Pixels = px(320.);
 pub const FILES_RANGE: Range<Pixels> = px(220.)..px(620.);
 

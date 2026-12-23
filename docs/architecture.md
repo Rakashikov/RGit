@@ -69,6 +69,10 @@ from memory in the same frame. Commits never change, so that is always right. Un
 their text is shown from memory and read again at once. Never start Git once per step of the user: holding a key
 would outrun it, and nothing would be shown at all.
 
+**A tree is a flat list.** `Repo::tree` returns all files of a commit in the order of the screen, and every folder knows
+where its content ends. Closing a folder skips to that place, so only open rows cost anything. Commits with the same tree
+are not read again. The explorer follows the selection of the history, and shows a file with a second `DiffView`.
+
 **The summary reads once and counts often.** `Repo::statistics` lists the commits, `Repo::count_lines` adds their
 lines a part at a time, because Git has to compare files for that, and only for the newest 10,000. Commits that
 were counted are never read again. `Statistics::digest` counts one period and person without Git, in the

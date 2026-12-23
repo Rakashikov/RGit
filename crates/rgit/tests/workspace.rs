@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use rgit::{
     actions::{
-        self, CheckForUpdates, FindInHistory, GoToChanges, Highlight, HighlightAuthor,
-        NextOfAuthor, Perform, PushWithTags, Redo, SelectNext, SelectPrevious, ShowLog, ToggleFile,
-        ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo,
+        self, Browse, CheckForUpdates, FindInHistory, GoToChanges, Highlight, HighlightAuthor,
+        NextOfAuthor, Perform, PushWithTags, Redo, SelectNext, SelectPrevious, ShowLog,
+        ToggleExplorer, ToggleFile, ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo,
     },
     commands::{self, End},
     diff::FileView,
@@ -26,6 +26,7 @@ use rgit::{
     history::Selection,
     motion::Motion,
     project::Project,
+    rail::Screen,
     repository::{LabelKind, Repository},
     session,
     summary::Period,
@@ -33,7 +34,7 @@ use rgit::{
     update::{self, State},
     workspace::Workspace,
 };
-use rgit_core::{Choice, GitCommand, Operation, ResetMode, Side};
+use rgit_core::{Change, Choice, GitCommand, Operation, ResetMode, Side};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -1288,6 +1289,33 @@ async fn the_summary_counts_and_leads_back_to_the_graph(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn every_screen_has_the_window_for_itself(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let screen = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).screen());
+    assert_eq!(screen(cx), Screen::Git);
+    for (keys, shown) in [
+        ("ctrl-shift-e", Screen::Files),
+        // Once more changes nothing: it is no switch.
+        ("ctrl-shift-e", Screen::Files),
+        ("ctrl-shift-m", Screen::Summary),
+        ("ctrl-shift-g", Screen::Git),
+        ("ctrl-shift-g", Screen::Git),
+    ] {
+        f.in_window(cx, |window, cx| window.press(keys, cx));
+        assert_eq!(screen(cx), shown);
+    }
+    // The branches are on the first screen. Asking for them leads there, and does not hide them.
+    f.dispatch(actions::ShowFiles, cx);
+    f.dispatch(actions::ToggleSidebar, cx);
+    assert_eq!(screen(cx), Screen::Git);
+    let shows_sidebar =
+        |cx: &mut TestAppContext| cx.update(|cx| rgit::session::settings(cx).look.shows_sidebar);
+    assert!(shows_sidebar(cx));
+    f.dispatch(actions::ToggleSidebar, cx);
+    assert!(!shows_sidebar(cx));
+}
+
+#[gpui_kit::test]
 async fn an_open_summary_is_there_again_after_a_restart(cx: &mut TestAppContext) {
     let saved = tempfile::tempdir().unwrap();
     let file = saved.path().join("session.json");
@@ -1504,4 +1532,154 @@ async fn an_author_stands_out_until_nobody_does(cx: &mut TestAppContext) {
     // The selected commit is hers, so the key ends it.
     f.dispatch(HighlightAuthor, cx);
     assert_eq!(author(&f, cx), None);
+}
+
+/// Two commits with folders: the second one changes `src/main.rs`.
+fn project_with_folders() -> tempfile::TempDir {
+    let dir = repository();
+    std::fs::create_dir_all(dir.path().join("src/net")).unwrap();
+    for (file, text) in [
+        ("src/main.rs", "one\ntwo\n"),
+        ("src/net/client.rs", "client\n"),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "folders"]);
+    std::fs::write(dir.path().join("src/main.rs"), "one\nnew\ntwo\n").unwrap();
+    git(dir.path(), ["commit", "-am", "change"]);
+    dir
+}
+
+fn shown_text(f: &Fixture, cx: &mut TestAppContext) -> Option<Vec<String>> {
+    cx.update(|cx| {
+        let viewer = f.project(cx).explorer().read(cx).viewer().read(cx);
+        let lines = viewer.text()?.iter().map(ToString::to_string);
+        Some(lines.collect())
+    })
+}
+
+fn tree_rows(f: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        let explorer = f.project(cx).explorer().read(cx);
+        explorer.rows().into_iter().map(str::to_owned).collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn all_files_of_a_commit_can_be_browsed(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_folders(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    f.dispatch(ToggleExplorer, cx);
+    assert_eq!(tree_rows(&f, cx), ["src", "first", "second"]);
+    cx.update(|cx| {
+        let explorer = f.project(cx).explorer().read(cx);
+        assert_eq!(explorer.listed(), ["src", "first", "second"]);
+        assert_eq!(explorer.change_of("src/main.rs"), Some(Change::Modified));
+    });
+
+    // With the keys: into the folder, and down to the file.
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.press("right", cx));
+    assert_eq!(
+        tree_rows(&f, cx),
+        ["src", "src/net", "src/main.rs", "first", "second"]
+    );
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    assert_eq!(shown_text(&f, cx).unwrap(), ["one", "new", "two"]);
+
+    // The same file in the commit before, and in one that does not have it yet.
+    f.in_window(cx, |window, cx| window.press("alt-down", cx));
+    assert_eq!(shown_text(&f, cx).unwrap(), ["one", "two"]);
+    f.in_window(cx, |window, cx| window.press("alt-down", cx));
+    assert_eq!(shown_text(&f, cx), None);
+    assert_eq!(tree_rows(&f, cx), ["first", "second"]);
+    f.in_window(cx, |window, cx| window.press("alt-up", cx));
+    assert_eq!(shown_text(&f, cx).unwrap(), ["one", "two"]);
+
+    // Left leads out of the folder and closes it.
+    f.in_window(cx, |window, cx| window.press("left", cx));
+    f.in_window(cx, |window, cx| window.press("left", cx));
+    assert_eq!(tree_rows(&f, cx), ["src", "first", "second"]);
+
+    f.dispatch(actions::Dismiss, cx);
+    cx.update(|cx| {
+        assert!(!f.project(cx).shows_explorer());
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(matches!(selected, Some(Selection::Commit { row: 1, .. })));
+    });
+}
+
+#[gpui_kit::test]
+async fn a_commit_without_a_row_can_be_browsed(cx: &mut TestAppContext) {
+    let dir = project_with_folders();
+    git(dir.path(), ["switch", "-c", "hidden", "HEAD~1"]);
+    std::fs::write(dir.path().join("only here"), "text\n").unwrap();
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "hidden"]);
+    let hidden = git(dir.path(), ["rev-parse", "HEAD"]).parse().unwrap();
+    git(dir.path(), ["switch", "main"]);
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::ShowOnly(actions::Scope::Branch("main".into())), cx);
+    let browse = Browse {
+        commit: Some(hidden),
+        path: String::new(),
+    };
+    f.dispatch(browse, cx);
+    assert!(tree_rows(&f, cx).contains(&"only here".to_owned()));
+    // It stays when something else changes in the repository.
+    f.git(["tag", "new"]);
+    f.dispatch(actions::Refresh, cx);
+    assert!(tree_rows(&f, cx).contains(&"only here".to_owned()));
+    // The next commit is one of the history again.
+    f.in_window(cx, |window, cx| window.press("alt-down", cx));
+    assert!(!tree_rows(&f, cx).contains(&"only here".to_owned()));
+}
+
+#[gpui_kit::test]
+async fn a_file_is_found_by_its_name(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_folders(), cx).await;
+    f.dispatch(ToggleExplorer, cx);
+    f.dispatch(actions::FindInHistory, cx);
+    f.in_window(cx, |window, cx| window.input("cli", cx));
+    assert_eq!(tree_rows(&f, cx), ["src/net/client.rs"]);
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    assert_eq!(shown_text(&f, cx).unwrap(), ["client"]);
+    // Escape takes the filter away. The file stays, and its folders are open now.
+    f.dispatch(actions::Dismiss, cx);
+    assert!(tree_rows(&f, cx).contains(&"src/net/client.rs".to_owned()));
+    cx.update(|cx| assert!(f.project(cx).shows_explorer()));
+}
+
+#[gpui_kit::test]
+async fn the_explorer_opens_on_a_file_and_is_there_after_a_restart(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(project_with_folders(), Some(file.clone()), cx).await;
+    let old = f.git(["rev-parse", "HEAD~1"]).parse().unwrap();
+    f.dispatch(
+        Browse {
+            commit: Some(old),
+            path: "src/main.rs".into(),
+        },
+        cx,
+    );
+    assert_eq!(shown_text(&f, cx).unwrap(), ["one", "two"]);
+    // Nothing can be staged from here.
+    std::fs::write(f.dir.path().join("first"), "changed").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    f.in_window(cx, |window, cx| window.press("space", cx));
+    assert_eq!(f.git(["diff", "--cached", "--name-only"]), "");
+
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        let explorer = f.project(cx).explorer().read(cx);
+        assert!(f.project(cx).shows_explorer());
+        assert_eq!(
+            (explorer.commit(), explorer.path()),
+            (Some(old), "src/main.rs")
+        );
+    });
+    assert_eq!(shown_text(&f, cx).unwrap(), ["one", "two"]);
 }

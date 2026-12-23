@@ -707,12 +707,6 @@ impl Summary {
                     )
             }))
             .child(controls::segments(periods, cx))
-            .child(
-                controls::icon("close summary")
-                    .icon(IconName::X)
-                    .tooltip("Back to graph")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SummaryEvent::Close))),
-            )
     }
 
     fn render_tiles(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {

@@ -31,6 +31,7 @@ installed when you close RGit. You can switch this off in the settings.
   See what each side has changed, take a version, both or single lines, or write your own.
 - **Rewrite history.** Reorder, squash, reword and drop commits.
 - **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
+- **Browse any commit.** All its files in a tree: search by name, read, compare, blame, and go through time commit by commit.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
@@ -77,8 +78,11 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
 | `A` | Highlight the author of the selected commit |
 | `Alt+Down` / `Alt+Up` | Next / previous commit of that author |
+| `Ctrl+Shift+G` / `Ctrl+Shift+E` / `Ctrl+Shift+M` | The screens: Git / Files / Summary |
 | `G` | Overview |
-| `M` | Summary |
+| `E` | All files of the commit, and back |
+| `F` | The whole file instead of its changes |
+| `M` | Summary, and back |
 | `Ctrl+H` | Command history |
 | `` Ctrl+` `` | Terminal |
 | `F1` | All shortcuts |

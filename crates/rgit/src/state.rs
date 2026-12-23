@@ -50,6 +50,13 @@ pub struct ProjectState {
     pub is_on_changes: bool,
     /// The summary was on the screen.
     pub shows_summary: bool,
+    /// All files of a commit were on the screen.
+    pub shows_explorer: bool,
+    /// The file or folder that was chosen there, and the open folders.
+    #[serde(deserialize_with = "lenient")]
+    pub browsed: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub unfolded: BTreeSet<String>,
     pub file: Option<String>,
     /// The message that was begun.
     pub subject: String,

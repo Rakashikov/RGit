@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell as Shared,
+    collections::HashSet,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -10,10 +11,10 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
-    Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task,
+    Focusable, HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Subscription, Task,
     TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     combine_highlights,
@@ -25,12 +26,13 @@ use gpui_kit::{
         scroll::{ScrollableElement as _, Scrollbar, ScrollbarHandle, ScrollbarMode},
         v_flex,
     },
-    div, point,
+    div, img, point,
     prelude::FluentBuilder as _,
     uniform_list,
 };
 use rgit_core::{
-    BlameLine, Comparison, FileDiff, FileVersion, Line, LineKind, ObjectId, Operation, StageLines,
+    BlameLine, Comparison, FileBody, FileContent, FileDiff, FileVersion, Line, LineKind, ObjectId,
+    Operation, StageLines,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +42,7 @@ use crate::{
         ToggleFile,
     },
     controls::{self, OnPick},
+    explorer,
     files::{header, render_counts, selected},
     graph,
     motion::{self, Motion},
@@ -82,6 +85,10 @@ pub struct DiffView {
     is_new: bool,
     /// The content comes with that of all uncommitted files.
     is_waiting: bool,
+    /// It shows any file of a commit, changed or not, and as a whole. The other one shows changes.
+    is_browsing: bool,
+    /// Lines of the whole file that its commit has written.
+    added: Rc<HashSet<u32>>,
     _subscription: Subscription,
 }
 
@@ -97,6 +104,8 @@ pub struct Target {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileView {
+    /// The whole file. Only for a view that browses.
+    Content,
     Diff,
     Blame,
     History,
@@ -104,6 +113,12 @@ pub enum FileView {
 
 pub enum DiffEvent {
     Reveal(ObjectId),
+    /// The same, and the file had this name back then.
+    Version(ObjectId, String),
+    /// To this folder of the commit. An empty path is the root.
+    OpenFolder(String),
+    /// The file on the screen should be saved somewhere.
+    Save,
     /// The history should come back beside the file.
     MakeRoom,
 }
@@ -112,9 +127,21 @@ impl EventEmitter<DiffEvent> for DiffView {}
 
 enum Content {
     Empty,
+    Text(Rc<Text>),
+    Picture(Arc<Image>, u64),
+    /// Why there is nothing to see, and how big it is.
+    Note(SharedString, u64),
     Diff(Rc<Prepared>),
     Blame(Rc<Vec<BlameLine>>),
     History(Rc<Vec<FileVersion>>),
+}
+
+/// A whole file.
+struct Text {
+    lines: Vec<Box<str>>,
+    widest: usize,
+    size: u64,
+    language: Option<Language>,
 }
 
 /// How far the code in two columns is scrolled to the side. Both columns share it, so the same
@@ -405,8 +432,57 @@ impl DiffView {
             appeared: None,
             is_new: false,
             is_waiting: false,
+            is_browsing: false,
+            added: Rc::default(),
             _subscription: subscription,
         }
+    }
+
+    /// A view for any file of a commit.
+    pub fn browsing(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        Self {
+            is_browsing: true,
+            view: FileView::Content,
+            ..Self::new(repository, cx)
+        }
+    }
+
+    /// What there is for every file.
+    fn usual(&self) -> FileView {
+        if self.is_browsing {
+            FileView::Content
+        } else {
+            FileView::Diff
+        }
+    }
+
+    /// The lines of the whole file on the screen, or nothing while something else is shown.
+    pub fn text(&self) -> Option<&[Box<str>]> {
+        match &self.content {
+            Content::Text(text) => Some(&text.lines),
+            _ => None,
+        }
+    }
+
+    /// Marks what the commit has written, as soon as that is known.
+    pub fn find_added(&mut self, cx: &mut Context<Self>) {
+        let target = self.shown.as_ref().filter(|_| self.is_browsing);
+        let diff = target.and_then(|target| {
+            let Comparison::Commit(id) = target.comparison else {
+                return None;
+            };
+            self.repository.read(cx).content(id)?.diff(&target.path)
+        });
+        let lines = diff.iter().flat_map(|diff| &diff.hunks);
+        let lines = lines.flat_map(|hunk| &hunk.lines);
+        let added: HashSet<_> = lines
+            .filter(|line| line.kind == LineKind::Added)
+            .filter_map(|line| line.new)
+            .collect();
+        // In a new file that would be all of them, which says nothing.
+        let is_new = self.text().is_some_and(|text| text.len() <= added.len());
+        self.added = Rc::new(if is_new { HashSet::new() } else { added });
+        cx.notify();
     }
 
     pub fn view(&self) -> FileView {
@@ -442,7 +518,15 @@ impl DiffView {
             (None, None) => return,
             _ => false,
         };
-        if !is_same {
+        let has_same_name = match (&self.target, &target) {
+            (Some(old), Some(new)) => old.path == new.path,
+            _ => false,
+        };
+        if !is_same && self.is_browsing {
+            // The same file in another commit: the eye stays where it is.
+            self.starts_over |= !has_same_name;
+            self.is_carried = true;
+        } else if !is_same {
             self.starts_over = true;
             self.is_carried = true;
             self.view = match &target {
@@ -452,7 +536,7 @@ impl DiffView {
         }
         let comparison = |target: &Option<Target>| target.as_ref().map(|target| target.comparison);
         // Only another commit makes an entrance. Going through its files stays quiet.
-        self.is_new |= comparison(&self.target) != comparison(&target);
+        self.is_new |= !self.is_browsing && comparison(&self.target) != comparison(&target);
         self.target = target;
         if !is_same {
             self.marked = None;
@@ -470,7 +554,9 @@ impl DiffView {
     }
 
     pub fn show_view(&mut self, view: FileView, cx: &mut Context<Self>) {
-        session::update(cx, |session| session.settings.file_view = view);
+        if !self.is_browsing {
+            session::update(cx, |session| session.settings.file_view = view);
+        }
         if self.view != view {
             self.view = view;
             self.is_carried = false;
@@ -524,6 +610,13 @@ impl DiffView {
         let read = self.repository.read(cx).read(
             move |repo| {
                 Ok(match view {
+                    FileView::Content => {
+                        let Some(at) = at else {
+                            return Ok(Read::Diff(FileDiff::default()));
+                        };
+                        let is_picture = picture_format(&target.path).is_some();
+                        Read::Content(repo.file(&target.path, at, is_picture)?)
+                    }
                     FileView::Diff => Read::Diff(repo.diff(
                         target.comparison,
                         &target.path,
@@ -581,8 +674,8 @@ impl DiffView {
             Err(_) => true,
         };
         // A deleted file has no authors, for example. Its changes are always there.
-        if is_nothing && self.is_carried && view != FileView::Diff {
-            self.view = FileView::Diff;
+        if is_nothing && self.is_carried && view != self.usual() {
+            self.view = self.usual();
             return self.read(cx);
         }
         self.shown.clone_from(&self.target);
@@ -606,6 +699,11 @@ impl DiffView {
                 let is_split = session::settings(cx).split_diff;
                 Content::Diff(Rc::new(Prepared::new(diff, path, is_split)))
             }
+            Ok(Read::Content(content)) => {
+                self.marked = None;
+                self.drawn = Some(path.to_owned());
+                whole(content, path)
+            }
             Ok(Read::Blame(lines)) => Content::Blame(Rc::new(lines)),
             Ok(Read::History(versions)) => Content::History(Rc::new(versions)),
             Err(error) => {
@@ -613,12 +711,28 @@ impl DiffView {
                 Content::Empty
             }
         };
+        if self.is_browsing {
+            self.find_added(cx);
+        }
         cx.notify();
     }
 
     fn is_working(&self) -> bool {
         let target = self.target.as_ref();
         target.is_some_and(|target| target.comparison == Comparison::Working)
+    }
+
+    /// An arrow key: to the next change, or some lines on where there are none.
+    fn go_on(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Diff(_)) {
+            return self.go_to_change(forward, cx);
+        }
+        let at = self.scroll.offset();
+        let step = theme::code_row_height() * if forward { -3. } else { 3. };
+        let lowest = -self.scroll.0.borrow().base_handle.max_offset().y;
+        self.scroll
+            .set_offset(point(at.x, (at.y + step).clamp(lowest, Pixels::ZERO)));
+        cx.notify();
     }
 
     /// Jumps to the next or the previous group of changes.
@@ -640,11 +754,12 @@ impl DiffView {
     }
 
     fn mark(&mut self, ix: usize, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Content::Diff(prepared) = &self.content else {
-            return;
+        let lines = match &self.content {
+            Content::Diff(prepared) => prepared.changed_lines(std::iter::once(ix)),
+            Content::Text(_) => Vec::new(),
+            _ => return,
         };
         self.focus.focus(window, cx);
-        let lines = prepared.changed_lines(std::iter::once(ix));
         let stage = (stage && self.is_working() && !lines.is_empty())
             .then(|| lines.iter().any(|line| !line.is_staged));
         self.marked = Some(Marked {
@@ -706,6 +821,11 @@ impl DiffView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
+        if let (Content::Text(text), Some(marked)) = (&self.content, self.marked) {
+            let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
+            let lines = text.lines.get(rows).unwrap_or_default().join("\n");
+            cx.write_to_clipboard(ClipboardItem::new_string(lines));
+        }
         if let (Content::Diff(prepared), Some(marked)) = (&self.content, self.marked) {
             let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
             let lines = rows
@@ -732,6 +852,59 @@ impl DiffView {
             };
             (label.into(), is_split == split, Box::new(pick))
         };
+        if self.is_browsing {
+            let about = match &self.content {
+                Content::Text(text) => {
+                    let lines = text.lines.len();
+                    let word = if lines == 1 { "line" } else { "lines" };
+                    Some(format!("{lines} {word}, {}", explorer::bytes(text.size)))
+                }
+                Content::Picture(_, size) => Some(explorer::bytes(*size)),
+                Content::Note(_, size) if *size > 0 => Some(explorer::bytes(*size)),
+                _ => None,
+            };
+            // The name and the views need the room more. `S` works without the buttons.
+            let width = self.scroll.viewport_bounds().size.width;
+            let is_wide = width == Pixels::ZERO || width >= theme::AUTHOR_FROM;
+            let root = self.repository.read(cx).name();
+            let view_of = cx.entity();
+            let open = move |folder: &str, _: &mut Window, cx: &mut App| {
+                let folder = folder.to_owned();
+                view_of.update(cx, |_, cx| cx.emit(DiffEvent::OpenFolder(folder)));
+            };
+            return header(cx)
+                .child(explorer::crumbs(root, &target.path, open, cx))
+                .children(about.filter(|_| is_wide).map(|about| {
+                    div()
+                        .flex_none()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(about)
+                }))
+                .children(self.diff().map(|diff| render_counts(diff.counts(), cx)))
+                .child(div().flex_1())
+                .when(is_diff && is_wide, |header| {
+                    header.child(controls::segments(
+                        [columns("Unified", false), columns("Split", true)],
+                        cx,
+                    ))
+                })
+                .child(controls::segments(
+                    [
+                        view("File", FileView::Content),
+                        view("Diff", FileView::Diff),
+                        view("Blame", FileView::Blame),
+                        view("History", FileView::History),
+                    ],
+                    cx,
+                ))
+                .child(
+                    controls::icon("save version")
+                        .icon(IconName::Download)
+                        .tooltip("Save this version of the file as…")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffEvent::Save))),
+                );
+        }
         header(cx)
             .child(
                 h_flex()
@@ -1146,6 +1319,70 @@ impl DiffView {
             .collect()
     }
 
+    fn render_text(
+        &self,
+        text: &Text,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = cx.theme();
+        range
+            .filter_map(|ix| {
+                let line = text.lines.get(ix)?;
+                let is_added = u32::try_from(ix + 1).is_ok_and(|line| self.added.contains(&line));
+                let is_marked = self.marked.is_some_and(|marked| marked.contains(ix));
+                let row = h_flex()
+                    .id(ix)
+                    .min_w_full()
+                    .h(theme::code_row_height())
+                    .font_family(colors.mono_font_family.clone())
+                    .when(is_marked, |row| row.bg(colors.list_active))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.mark(ix, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            if !this.marked.is_some_and(|marked| marked.contains(ix)) {
+                                this.mark(ix, false, window, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event, _, cx| this.drag(ix, event, cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .w(theme::LINE_NUMBER_WIDTH)
+                            .pr_2()
+                            .text_right()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .border_l_2()
+                            .border_color(if is_added {
+                                colors.success
+                            } else {
+                                colors.transparent
+                            })
+                            .child((ix + 1).to_string()),
+                    )
+                    .child(
+                        div()
+                            .pl_2()
+                            .pr(theme::CODE_END)
+                            .text_size(colors.mono_font_size)
+                            .whitespace_nowrap()
+                            .child(colored(line, text.language, None)),
+                    )
+                    .context_menu(|menu, _, _| menu.menu("Copy Lines", Box::new(CopySelection)));
+                Some(row.into_any_element())
+            })
+            .collect()
+    }
+
     fn render_versions(
         &self,
         versions: &[FileVersion],
@@ -1174,7 +1411,16 @@ impl DiffView {
                     .border_l_2()
                     .border_color(colors.transparent)
                     .map(|row| selected(row, false, cx))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiffEvent::Reveal(id))))
+                    .on_click(cx.listener({
+                        let path = version.path.clone();
+                        move |this, _, _, cx| {
+                            cx.emit(if this.is_browsing {
+                                DiffEvent::Version(id, path.clone())
+                            } else {
+                                DiffEvent::Reveal(id)
+                            });
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -1211,9 +1457,50 @@ impl DiffView {
         }
         match &self.content {
             Content::Empty if self.target.is_some() => div().into_any_element(),
+            Content::Note(text, _) => note(text.clone()),
+            Content::Picture(picture, _) => {
+                let muted = cx.theme().muted_foreground;
+                v_flex()
+                    .size_full()
+                    .p_6()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(picture.clone())
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::ScaleDown)
+                            .with_fallback(move || {
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("This picture cannot be shown")
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            }
+            Content::Text(text) if text.lines.is_empty() => note("This file is empty".into()),
+            Content::Text(text) => {
+                let text = text.clone();
+                let widest = text.widest;
+                uniform_list(
+                    "content",
+                    text.lines.len(),
+                    cx.processor(move |this, range, _, cx| this.render_text(&text, range, cx)),
+                )
+                .with_width_from_item(Some(widest))
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
             Content::Empty => note("Select a file to see its changes".into()),
             Content::Diff(prepared) if prepared.diff.is_binary => {
                 note("This file is not text, so there are no lines to compare".into())
+            }
+            Content::Diff(prepared) if prepared.rows.is_empty() && self.is_browsing => {
+                note("This commit has changed no lines of this file".into())
             }
             Content::Diff(prepared) if prepared.rows.is_empty() => {
                 note("The content is the same. Only the name or the mode has changed".into())
@@ -1274,9 +1561,52 @@ impl DiffView {
 }
 
 enum Read {
+    Content(FileContent),
     Diff(FileDiff),
     Blame(Vec<BlameLine>),
     History(Vec<FileVersion>),
+}
+
+fn whole(content: FileContent, path: &str) -> Content {
+    let size = content.size;
+    let note = |text: &str| Content::Note(text.to_owned().into(), size);
+    match content.body {
+        FileBody::Text(lines) => Content::Text(Rc::new(Text {
+            widest: (0..lines.len())
+                .max_by_key(|ix| lines[*ix].chars().count())
+                .unwrap_or(0),
+            lines,
+            size,
+            language: Language::of(path),
+        })),
+        FileBody::Binary(bytes) => match picture_format(path) {
+            Some(format) => Content::Picture(Arc::new(Image::from_bytes(format, bytes)), size),
+            None => note("This file is not text. Save it to open it in another program"),
+        },
+        FileBody::TooBig => {
+            note("This file is too big to be shown. Save it to open it in another program")
+        }
+        FileBody::Link(to) => note(&format!("A link to {to}")),
+        FileBody::Module(id) => note(&format!(
+            "A submodule: another repository at commit {}",
+            id.to_hex_with_len(7)
+        )),
+        FileBody::Missing => note("This file is not in this commit"),
+    }
+}
+
+fn picture_format(path: &str) -> Option<ImageFormat> {
+    let (_, extension) = path.rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        "gif" => ImageFormat::Gif,
+        "bmp" => ImageFormat::Bmp,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "ico" => ImageFormat::Ico,
+        _ => return None,
+    })
 }
 
 fn render_code(
@@ -1413,20 +1743,25 @@ impl Render for DiffView {
             }
             _ => false,
         };
-        let has_code = matches!(self.content, Content::Diff(_) | Content::Blame(_));
+        let has_code = matches!(
+            self.content,
+            Content::Diff(_) | Content::Blame(_) | Content::Text(_)
+        );
         v_flex()
             .size_full()
             .min_w_0()
-            .key_context(LIST)
+            .key_context(if self.is_browsing {
+                explorer::KEYS
+            } else {
+                LIST
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &NextChange, _, cx| this.go_to_change(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
                 this.go_to_change(false, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.go_to_change(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
-                this.go_to_change(false, cx);
-            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.go_on(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.go_on(false, cx)))
             .on_action(cx.listener(|this, _: &ToggleFile, window, cx| {
                 this.toggle_marked(window, cx);
             }))

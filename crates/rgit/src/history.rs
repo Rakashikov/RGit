@@ -620,6 +620,21 @@ impl HistoryList {
         self.find(true, cx);
     }
 
+    /// To the commit above or below. Never to the uncommitted changes.
+    pub fn step_commit(&mut self, is_up: bool, cx: &mut Context<Self>) {
+        let first = self.first(cx);
+        let ix = match self.selected_ix(cx) {
+            Some(ix) if is_up => ix.saturating_sub(1).max(first),
+            // From the uncommitted changes: they stand for the newest commit.
+            Some(ix) => ix.max(self.head.map_or(first, |head| head + first)) + 1,
+            None => first,
+        };
+        if ix < self.len(cx) && self.selected_ix(cx) != Some(ix) {
+            self.select(ix, cx);
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
     pub fn highlighted_author(&self) -> Option<&str> {
         self.spotlight.author().map(|author| &**author)
     }
@@ -1383,7 +1398,7 @@ fn commit_menu(
             return sidebar::stash_menu(menu, id, index);
         }
         let short = SharedString::from(id.to_hex_with_len(7).to_string());
-        let mut menu = menu;
+        let mut menu = sidebar::browse_menu(menu, id).separator();
         for label in labels
             .iter()
             .filter(|label| label.kind == LabelKind::Branch)

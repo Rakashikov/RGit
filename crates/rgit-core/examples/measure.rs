@@ -33,5 +33,22 @@ fn main() -> rgit_core::Result<()> {
         "whole history  {:>9.1?}  ({commits} commits, {width} lanes)",
         history.elapsed()
     );
+
+    let Some(head) = refs.head.id() else {
+        return Ok(());
+    };
+    let files = Instant::now();
+    let tree = repo.tree(head, None)?.unwrap_or_default();
+    println!(
+        "all files      {:>9.1?}  ({} files)",
+        files.elapsed(),
+        tree.files()
+    );
+    let search = Instant::now();
+    let found = tree.search("file rs 77", 500).len();
+    println!("search         {:>9.1?}  ({found} found)", search.elapsed());
+    let last = Instant::now();
+    let names = repo.last_changes(head, "")?.len();
+    println!("last changes   {:>9.1?}  ({names} names)", last.elapsed());
     Ok(())
 }

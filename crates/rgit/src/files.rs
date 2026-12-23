@@ -32,7 +32,7 @@ use rgit_hosting::{Checks, Request};
 
 use crate::{
     actions::{
-        Ask, Commit, CommitAndPush, ExtendNext, ExtendPrevious, LIST, OnRequest, OpenFile,
+        Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, LIST, OnRequest, OpenFile,
         OpenPage, Page, Perform, Question, RequestStep, SelectAllFiles, SelectNext, SelectPrevious,
         ShowFile, ToggleAllFiles, ToggleFile,
     },
@@ -1670,7 +1670,7 @@ pub fn render_counts(counts: Counts, cx: &App) -> gpui_kit::Div {
         })
 }
 
-fn letter(change: Change, cx: &App) -> (&'static str, gpui_kit::Hsla) {
+pub fn letter(change: Change, cx: &App) -> (&'static str, gpui_kit::Hsla) {
     let colors = cx.theme();
     match change {
         Change::Added | Change::Untracked => ("A", colors.success),
@@ -1902,6 +1902,16 @@ fn file_menu(
                     path: path.clone(),
                     commit,
                 })),
+            ),
+            None => menu,
+        };
+        let menu = match at.filter(|_| row.change != Change::Deleted) {
+            Some(commit) => menu.menu(
+                "Show in Files",
+                Box::new(Browse {
+                    commit: Some(commit),
+                    path: path.clone(),
+                }),
             ),
             None => menu,
         };

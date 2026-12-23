@@ -28,7 +28,7 @@ use rgit_hosting::{Checks, Service};
 
 use crate::{
     actions::{
-        Ask, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, Page, Perform,
+        Ask, Browse, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, Page, Perform,
         Question, RequestStep, Scope, ShowOnly,
     },
     controls,
@@ -759,10 +759,21 @@ struct MenuContext {
 type Menu = gpui_kit::component::menu::PopupMenu;
 
 /// What can be done with a stash, here and in the history.
+/// In every menu of a commit, or of something that stands for one.
+pub fn browse_menu(menu: Menu, id: ObjectId) -> Menu {
+    let browse = Browse {
+        commit: Some(id),
+        path: String::new(),
+    };
+    menu.menu("Browse Files", Box::new(browse))
+}
+
 pub fn stash_menu(menu: Menu, id: ObjectId, index: usize) -> Menu {
     let apply = |drop| Box::new(Perform(Operation::ApplyStash { index, id, drop }));
-    menu.menu("Pop: Apply and Delete", apply(true))
-        .menu("Apply", apply(false))
+    let menu = menu
+        .menu("Pop: Apply and Delete", apply(true))
+        .menu("Apply", apply(false));
+    browse_menu(menu, id)
         .menu(
             "New Branch from Here…",
             Box::new(Ask(Question::NewBranch { at: id })),
@@ -828,6 +839,7 @@ impl MenuContext {
             })),
             !self.name.is_current,
         );
+        let menu = browse_menu(menu, self.name.id).separator();
         let menu = self.merge_and_rebase(menu).separator();
         let menu = match &self.remote {
             Some(remote) => menu.menu(
@@ -867,6 +879,7 @@ impl MenuContext {
                 remote_branch: name.clone(),
             })),
         );
+        let menu = browse_menu(menu, self.name.id).separator();
         let menu = self.merge_and_rebase(menu).separator();
         let menu = self.new_here(menu).separator();
         let menu = match name.split_once('/') {
@@ -939,6 +952,7 @@ impl MenuContext {
                 commit: self.name.id,
             })),
         );
+        let menu = browse_menu(menu, self.name.id).separator();
         let menu = self.compare(self.new_here(menu)).separator();
         let menu = match &self.remote {
             Some(remote) => menu.menu(

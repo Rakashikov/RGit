@@ -26,6 +26,7 @@ mod risk;
 mod stash;
 mod statistics;
 mod status;
+mod tree;
 mod typed;
 
 /// Seconds east of UTC on this computer, now.
@@ -54,4 +55,5 @@ pub use statistics::{
     Touched, WEEKS,
 };
 pub use status::{Change, Counts, FileStatus, Status};
+pub use tree::{FileBody, FileContent, Node, NodeKind, Tree};
 pub use typed::{Answer, Refusal, Typed};

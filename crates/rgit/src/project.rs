@@ -24,14 +24,15 @@ use rgit_hosting::Request;
 
 use crate::{
     actions::{
-        Ask, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform, Pull, Push,
-        PushOptions, PushWithTags, Question, Redo, RequestStep, ShowFile, ShowPalette, StashAll,
-        TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, ToggleSummary, Undo,
+        Ask, Browse, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform,
+        Pull, Push, PushOptions, PushWithTags, Question, Redo, RequestStep, ShowFile, ShowPalette,
+        StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
     },
     controls,
     dialogs::{self, Answers, Field, Questions},
-    diff::{DiffEvent, DiffView, Target},
+    diff::{DiffEvent, DiffView, FileView, Target},
     effects::{self, Cue},
+    explorer::{Explorer, ExplorerEvent},
     files::{FilePanel, FilesEvent, Showing},
     history::{self, HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
@@ -39,6 +40,7 @@ use crate::{
     motion,
     overview::{Overview, OverviewEvent},
     push,
+    rail::{Screen, rail},
     repository::{Repository, RepositoryEvent},
     session,
     sidebar::{Sidebar, SidebarEvent},
@@ -65,6 +67,11 @@ pub struct Project {
     /// Kept when it is closed: what it has counted is good for the next time.
     summary: Option<Entity<Summary>>,
     shows_summary: bool,
+    explorer: Entity<Explorer>,
+    shows_explorer: bool,
+    /// A commit in the explorer that has no row in the history, such as one of a hidden branch, and
+    /// the commit that was selected then. Another selection ends it.
+    apart: Option<(ObjectId, Option<ObjectId>)>,
     /// The history has folded into the list once.
     has_appeared: bool,
     /// Its tab is the chosen one.
@@ -79,9 +86,11 @@ pub struct Project {
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
     was_on_changes: bool,
-    /// By page: whether it is the one with the changes, whether a conflict has it all, and whether
-    /// it is the summary.
-    entrance: motion::Entrance<(bool, bool, bool)>,
+    /// Whether it is the page with the changes, and whether a conflict has it all.
+    entrance: motion::Entrance<[bool; 2]>,
+    screen_entrance: motion::Entrance<Screen>,
+    /// The mark of the shown screen in the bar.
+    slider: motion::Slider,
     _subscriptions: Vec<Subscription>,
     _looking: Task<()>,
 }
@@ -111,7 +120,8 @@ impl Project {
             None => Showing::Working,
         };
         files.update(cx, |files, cx| files.restore(&state, showing, window, cx));
-        let shows_summary = state.shows_summary;
+        let (shows_summary, shows_explorer) = (state.shows_summary, state.shows_explorer);
+        let explorer = cx.new(|cx| Explorer::new(repository.clone(), &state, window, cx));
         merge.update(cx, |merge, _| merge.restore(state));
         let subscriptions = vec![
             cx.observe(&repository, |_, _, cx| cx.notify()),
@@ -123,11 +133,26 @@ impl Project {
                     Selection::Commit { id, .. } => Showing::Commit(*id),
                 };
                 this.files.update(cx, |files, cx| files.show(showing, cx));
+                this.lead_explorer(cx);
             }),
+            cx.subscribe_in(
+                &explorer,
+                window,
+                |this, _, event, window, cx| match event {
+                    ExplorerEvent::Reveal(id) => {
+                        this.reveal(*id, window, cx);
+                        this.browse_commit(*id, cx);
+                    }
+                    ExplorerEvent::Step { is_newer } => this
+                        .history
+                        .update(cx, |history, cx| history.step_commit(*is_newer, cx)),
+                    ExplorerEvent::Close => this.close_page(window, cx),
+                },
+            ),
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
                 SidebarEvent::Reveal(id) => this.reveal(*id, window, cx),
                 SidebarEvent::ShowCommits => {
-                    this.close_summary(window, cx);
+                    this.close_page(window, cx);
                     this.history.update(cx, |history, cx| {
                         history.go_to_commits(window, cx);
                     });
@@ -137,7 +162,7 @@ impl Project {
                     if history.row_of(*id).is_some() {
                         return this.reveal(*id, window, cx);
                     }
-                    this.close_summary(window, cx);
+                    this.close_page(window, cx);
                     let showing = Showing::Commit(*id);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
@@ -149,6 +174,7 @@ impl Project {
             cx.observe_global_in::<session::Session>(window, Self::page_turned),
             cx.observe_in(&files, window, |this, _, window, cx| {
                 this.page_turned(window, cx);
+                this.explorer.update(cx, Explorer::content_read);
                 cx.notify();
             }),
             cx.subscribe_in(&files, window, |this, _, event, window, cx| match event {
@@ -161,6 +187,8 @@ impl Project {
             cx.subscribe_in(&diff, window, |this, _, event, window, cx| match event {
                 DiffEvent::Reveal(id) => this.reveal(*id, window, cx),
                 DiffEvent::MakeRoom => this.merge.update(cx, |merge, cx| merge.set_wide(false, cx)),
+                // Only the view in the explorer says that.
+                DiffEvent::Version(..) | DiffEvent::OpenFolder(_) | DiffEvent::Save => {}
             }),
             cx.subscribe(&merge, |_, _, _: &MergeEvent, cx| cx.notify()),
             cx.subscribe_in(
@@ -203,6 +231,9 @@ impl Project {
             overview: None,
             summary: None,
             shows_summary: false,
+            explorer,
+            shows_explorer: false,
+            apart: None,
             has_appeared: false,
             is_on_screen: false,
             terminal,
@@ -211,12 +242,16 @@ impl Project {
             is_publishing: false,
             finds: false,
             entrance: motion::Entrance::default(),
+            screen_entrance: motion::Entrance::default(),
+            slider: motion::Slider::default(),
             was_on_changes: false,
             _subscriptions: subscriptions,
             _looking: looking,
         };
         if shows_summary {
             this.toggle_summary(window, cx);
+        } else if shows_explorer {
+            this.toggle_explorer(window, cx);
         }
         this
     }
@@ -233,10 +268,12 @@ impl Project {
             author: self.history.read(cx).highlighted_author().map(Into::into),
             is_on_changes,
             shows_summary: self.shows_summary,
+            shows_explorer: self.shows_explorer,
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
         self.merge.read(cx).keep_in(&mut state, cx);
+        self.explorer.read(cx).keep_in(&mut state);
         state
     }
 
@@ -290,7 +327,11 @@ impl Project {
 
     /// Leads to the filter of the history, from whatever page.
     pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_summary(window, cx);
+        if self.shows_explorer {
+            let filter = self.explorer.read(cx).filter().clone();
+            return filter.update(cx, |filter, cx| filter.focus(window, cx));
+        }
+        self.close_page(window, cx);
         if self.is_on_changes(cx) {
             self.finds = self
                 .history
@@ -358,6 +399,7 @@ impl Project {
     ) {
         let note = match event {
             RepositoryEvent::ContentRead => {
+                self.explorer.update(cx, Explorer::content_read);
                 return self.diff.update(cx, DiffView::content_read);
             }
             RepositoryEvent::StatusRead => {
@@ -366,10 +408,11 @@ impl Project {
                 return;
             }
             RepositoryEvent::HistoryReplaced => {
+                self.lead_explorer(cx);
                 if !self.has_appeared {
                     self.has_appeared = true;
                     // One read behind another tab is simply there when its turn comes.
-                    if self.is_on_screen && !self.shows_summary && motion::is_smooth(cx) {
+                    if self.is_on_screen && self.screen() == Screen::Git && motion::is_smooth(cx) {
                         let repository = self.repository.clone();
                         let overview = cx.new(|cx| Overview::folding(repository, cx));
                         self.show_overview(overview, window, cx);
@@ -475,7 +518,7 @@ impl Project {
     }
 
     fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_summary(window, cx);
+        self.close_statistics(window, cx);
         self.history
             .update(cx, |history, cx| history.reveal(id, window, cx));
     }
@@ -1086,6 +1129,7 @@ impl Project {
                         head,
                         words,
                     };
+                    this.close_page(window, cx);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
                 _ => window.push_notification(
@@ -1157,7 +1201,8 @@ impl Project {
         .detach();
     }
 
-    pub fn compare(&mut self, compare: &Compare, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn compare(&mut self, compare: &Compare, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_page(window, cx);
         let Compare { from, to } = compare.clone();
         let showing = Showing::Between { from, to };
         self.files.update(cx, |files, cx| files.show(showing, cx));
@@ -1199,7 +1244,7 @@ impl Project {
     ) {
         let is_open = !self.has_overview(cx);
         if is_open {
-            self.close_summary(window, cx);
+            self.close_page(window, cx);
             let selected = match self.history.read(cx).selected() {
                 Some(Selection::Commit { id, .. }) => Some(id),
                 _ => None,
@@ -1255,7 +1300,7 @@ impl Project {
 
     pub fn toggle_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shows_summary {
-            return self.close_summary(window, cx);
+            return self.close_page(window, cx);
         }
         if self.has_overview(cx) {
             self.toggle_overview(&ToggleOverview, window, cx);
@@ -1267,27 +1312,59 @@ impl Project {
                 cx.subscribe_in(&summary, window, |this, _, event, window, cx| match event {
                     SummaryEvent::Reveal(id) => this.reveal(*id, window, cx),
                     SummaryEvent::Find(path) => {
-                        this.close_summary(window, cx);
+                        this.close_page(window, cx);
                         this.history.update(cx, |history, cx| {
                             history.go_to_commits(window, cx);
                             history.find_text(path, window, cx);
                         });
                     }
-                    SummaryEvent::Close => this.close_summary(window, cx),
+                    SummaryEvent::Close => this.close_page(window, cx),
                 })
                 .detach();
                 self.summary = Some(summary.clone());
                 summary
             }
         };
+        self.close_page(window, cx);
         self.shows_summary = true;
         summary.update(cx, |summary, cx| summary.set_open(true, cx));
         summary.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    /// Back to what was there before. Does nothing on another page.
-    pub fn close_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn screen(&self) -> Screen {
+        if self.shows_summary {
+            Screen::Summary
+        } else if self.shows_explorer {
+            Screen::Files
+        } else {
+            Screen::Git
+        }
+    }
+
+    pub fn show_screen(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        match screen {
+            _ if screen == self.screen() => {}
+            Screen::Git => self.close_page(window, cx),
+            Screen::Files => self.toggle_explorer(window, cx),
+            Screen::Summary => self.toggle_summary(window, cx),
+        }
+    }
+
+    /// Back to the graph from the summary or the explorer. Does nothing on another page.
+    pub fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_statistics(window, cx);
+        if std::mem::take(&mut self.shows_explorer) {
+            self.apart = None;
+            self.explorer
+                .update(cx, |explorer, cx| explorer.set_open(false, cx));
+            self.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the summary. The explorer stays: it goes along to another commit.
+    pub fn close_statistics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.shows_summary) {
             return;
         }
@@ -1296,6 +1373,81 @@ impl Project {
         }
         self.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    pub fn shows_explorer(&self) -> bool {
+        self.shows_explorer
+    }
+
+    pub fn explorer(&self) -> &Entity<Explorer> {
+        &self.explorer
+    }
+
+    /// The view of a file that is on the screen.
+    pub fn viewer<'a>(&'a self, cx: &'a App) -> &'a Entity<DiffView> {
+        if self.shows_explorer {
+            self.explorer.read(cx).viewer()
+        } else {
+            &self.diff
+        }
+    }
+
+    pub fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_explorer {
+            return self.close_page(window, cx);
+        }
+        if self.has_overview(cx) {
+            self.toggle_overview(&ToggleOverview, window, cx);
+        }
+        self.close_page(window, cx);
+        self.shows_explorer = true;
+        self.lead_explorer(cx);
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_open(true, cx));
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn browse(&mut self, browse: &Browse, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = browse.commit {
+            if self.here(cx) != Some(id) {
+                self.reveal(id, window, cx);
+            }
+            self.browse_commit(id, cx);
+        }
+        self.explorer
+            .update(cx, |explorer, cx| explorer.open(&browse.path, cx));
+        if !self.shows_explorer {
+            self.toggle_explorer(window, cx);
+        }
+    }
+
+    /// The whole file instead of its changes.
+    pub fn show_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.files.read(cx).selected().map(ToOwned::to_owned);
+        if !self.shows_explorer
+            && let Some(path) = path
+        {
+            self.browse(&Browse { commit: None, path }, window, cx);
+        }
+        self.viewer(cx)
+            .clone()
+            .update(cx, |viewer, cx| viewer.show_view(FileView::Content, cx));
+    }
+
+    fn browse_commit(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        let has_row = self.repository.read(cx).history().row_of(id).is_some();
+        self.apart = (!has_row).then(|| (id, self.here(cx)));
+        self.lead_explorer(cx);
+    }
+
+    /// The explorer shows the selected commit, or the newest one of the branch.
+    fn lead_explorer(&mut self, cx: &mut Context<Self>) {
+        let here = self.here(cx);
+        self.apart = self.apart.filter(|(_, selected)| *selected == here);
+        let commit = self.apart.map(|(id, _)| id).or(here);
+        self.explorer
+            .update(cx, |explorer, cx| explorer.show(commit, cx));
     }
 
     pub fn terminal(&self) -> &Entity<Terminal> {
@@ -1323,10 +1475,13 @@ impl Project {
             .is_some_and(|overview| overview.read(cx).is_open())
     }
 
-    pub fn toggle_sidebar(&self, cx: &mut Context<Self>) {
+    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The branches are on one screen only. Whoever asks for them elsewhere wants to see them.
+        let was_elsewhere = self.screen() != Screen::Git;
+        self.close_page(window, cx);
         session::update(cx, |session| {
             let look = &mut session.settings.look;
-            look.shows_sidebar = !look.shows_sidebar;
+            look.shows_sidebar = was_elsewhere || !look.shows_sidebar;
         });
     }
 
@@ -1514,18 +1669,6 @@ impl Project {
                         window.dispatch_action(Box::new(ToggleOverview), cx);
                     }),
             )
-            .child(
-                tool("summary", "Summary".into(), IconName::ChartColumn)
-                    .when(self.shows_summary, |button| controls::lit(button, cx))
-                    .tooltip_with_action(
-                        "The commits of the project in charts",
-                        &ToggleSummary,
-                        Some(crate::actions::LIST),
-                    )
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleSummary), cx);
-                    }),
-            )
             .child(div().flex_1())
             .child(
                 Button::new("palette")
@@ -1605,6 +1748,9 @@ impl Focusable for Project {
         if let Some(summary) = self.summary.as_ref().filter(|_| self.shows_summary) {
             return summary.focus_handle(cx);
         }
+        if self.shows_explorer {
+            return self.explorer.focus_handle(cx);
+        }
         match &self.overview {
             // One that folds away has nothing more to say.
             Some(overview) if overview.read(cx).is_open() => overview.focus_handle(cx),
@@ -1631,25 +1777,42 @@ impl Render for Project {
         self.merge
             .update(cx, |merge, _| merge.set_alone(is_on_changes));
         self.diff.update(cx, |diff, _| diff.set_alone(is_wide));
-        let page = (is_on_changes, is_wide, self.shows_summary);
-        self.entrance.update(page, window, cx);
+        let screen = self.screen();
+        self.entrance.update([is_on_changes, is_wide], window, cx);
+        self.screen_entrance.update(screen, window, cx);
         self.sidebar
             .update(cx, |sidebar, _| sidebar.set_on_changes(is_on_changes));
         self.files
             .update(cx, |files, _| files.set_composer_apart(is_on_changes));
         let summary = self.summary.clone().filter(|_| self.shows_summary);
-        let panels_now = if let Some(summary) = summary {
+        let shown = if let Some(summary) = summary {
             summary.into_any_element()
-        } else if is_on_changes {
-            self.render_changes(window, cx)
+        } else if self.shows_explorer {
+            self.explorer.clone().into_any_element()
         } else {
-            self.render_panels(window, cx)
+            let panels = if is_on_changes {
+                self.render_changes(window, cx)
+            } else {
+                self.render_panels(window, cx)
+            };
+            // The branches stay where they are, whatever is beside them.
+            controls::columns("columns", cx)
+                .child(
+                    resizable_panel()
+                        .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
+                        .size_range(theme::SIDEBAR_RANGE)
+                        .visible(session::settings(cx).look.shows_sidebar)
+                        .child(self.sidebar.clone()),
+                )
+                .child(resizable_panel().child(self.entrance.page(div().size_full()).child(panels)))
+                .into_any_element()
         };
         let page = v_flex()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             // Buttons say what they do while Shift is held.
-            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
-            .child(self.render_toolbar(window, cx));
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()));
         // The list of files has the focus: the keys still decide the conflict beside it.
         let page = page
             .on_action(cx.listener(|this, _: &TakeOurs, _, cx| {
@@ -1663,23 +1826,7 @@ impl Render for Project {
             .relative()
             .size_full()
             .when(!is_covered, |page| {
-                page.child(
-                    div().size_full().opacity(panels).child(
-                        // The branches stay where they are, whatever is beside them.
-                        controls::columns("columns", cx)
-                            .child(
-                                resizable_panel()
-                                    .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
-                                    .size_range(theme::SIDEBAR_RANGE)
-                                    .visible(session::settings(cx).look.shows_sidebar)
-                                    .child(self.sidebar.clone()),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .child(self.entrance.page(div().size_full()).child(panels_now)),
-                            ),
-                    ),
-                )
+                page.child(div().size_full().opacity(panels).child(shown))
             })
             .children(overview.map(|overview| {
                 div()
@@ -1689,26 +1836,39 @@ impl Render for Project {
                     .size_full()
                     .child(overview)
             }));
+        let above = self
+            .screen_entrance
+            .page(v_flex().size_full())
+            .when(screen == Screen::Git, |page| {
+                page.child(self.render_toolbar(window, cx))
+            })
+            .child(div().flex_1().min_h_0().child(above));
+        let changes = self.repository.read(cx).status().files.len();
+        let whole = h_flex()
+            .size_full()
+            .child(rail(screen, changes, &self.slider, cx));
         let shows_terminal = session::settings(cx).shows_terminal;
         self.terminal_entrance.update(shows_terminal, window, cx);
         let place = div().flex_1().min_h_0();
         if !shows_terminal {
-            return page.child(place.child(above));
+            return whole.child(page.child(place.child(above)));
         }
-        page.child(
-            place.child(
-                controls::rows("terminal", cx)
-                    .child(resizable_panel().child(above))
-                    .child(
-                        resizable_panel()
-                            .size(controls::size("terminal", theme::TERMINAL_HEIGHT, cx))
-                            .size_range(theme::TERMINAL_RANGE)
-                            .child(
-                                self.terminal_entrance
-                                    .page(div().size_full())
-                                    .child(self.terminal.clone()),
-                            ),
-                    ),
+        whole.child(
+            page.child(
+                place.child(
+                    controls::rows("terminal", cx)
+                        .child(resizable_panel().child(above))
+                        .child(
+                            resizable_panel()
+                                .size(controls::size("terminal", theme::TERMINAL_HEIGHT, cx))
+                                .size_range(theme::TERMINAL_RANGE)
+                                .child(
+                                    self.terminal_entrance
+                                        .page(div().size_full())
+                                        .child(self.terminal.clone()),
+                                ),
+                        ),
+                ),
             ),
         )
     }

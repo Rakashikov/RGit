@@ -43,7 +43,7 @@ the system. In "About" it draws itself once.
 ## Where the accent is
 
 It says "this is on", "this is waiting" or "this can be done here". One filled button at a time is the next
-step (`main_action`). A tool that is on, or has something to do, is tinted (`lit`): Push with commits, Overview, Summary,
+step (`main_action`). A tool that is on, or has something to do, is tinted (`lit`): Push with commits, Overview,
 the next conflict. Words that do something where they stand are in the accent (`text`): Stage, Start over,
 Use both. Numbers of what waits are, too. Everything else is grey.
 
@@ -79,6 +79,15 @@ One author at a time stands out, in the colour of a text marker, which means not
 them and a ring around the commit, the map shows where they are in the whole history. The others step back but stay
 readable, and no row moves or disappears: that is what the filter is for.
 
+## All files of a commit
+
+A screen of its own: the tree on the left, the file or the folder on the right, the commit above both,
+with a list of branches and tags to go to. "Browse Files" is in the menu of
+every commit, branch, tag and stash.
+Another commit changes the content and nothing else: the same file stays open at the same line, and one that is not there
+yet says so. What the commit has changed carries the same letter as in the list of changes, folders with a change inside a
+dot, and new lines a green edge. Nothing can be staged here, so those keys do nothing.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output
@@ -88,7 +97,7 @@ over the output, so the line never moves. While a command runs, a light runs alo
 
 ## Summary
 
-The commits of a project as a page of charts, beside the branches. One period and one person apply to all of them.
+The commits of a project as a screen of charts. One period and one person apply to all of them.
 
 - One hue, the accent: length, area or light say how much. Only added and removed lines have their green and coral,
   above and below a line. Text is never in the colour of a chart.
@@ -157,9 +166,13 @@ in, put back or paused, gone or failed.
 
 ## Window
 
-The branches on the left stay on every page, also beside a conflict. Only the user hides them.
+A narrow bar at the left edge has three screens: Git, Files and Summary. Each one replaces everything beside the bar,
+the toolbar and the branches included. Only the terminal and the status bar stay. The number on Git is what waits for a
+commit. Pressing the screen that is shown does nothing, Escape leads back to Git.
 
-Title bar with menu and project tabs, toolbar, branches on the left with collapsible sections,
+On the Git screen the branches stay on every page, also beside a conflict. Only the user hides them.
+
+Title bar with menu and project tabs, the bar with the screens, toolbar, branches on the left with collapsible sections,
 graph and history on top, file layers to the right of the graph, files and diff below, status bar.
 
 Uncommitted changes stand below the graph, or on a page of their own: a setting, off at first. The page

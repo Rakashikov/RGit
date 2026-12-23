@@ -130,6 +130,14 @@ impl OpenFile {
     }
 }
 
+/// Shows all files of a commit, with this one open. Without a commit those of the selected one.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct Browse {
+    pub commit: Option<ObjectId>,
+    pub path: String,
+}
+
 /// Opens a page of the service that hosts the repository.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
@@ -227,7 +235,19 @@ gpui_kit::actions!(
         NextOfAuthor,
         PreviousOfAuthor,
         ToggleOverview,
+        /// The three screens of a repository.
+        ShowGit,
+        ShowFiles,
+        ShowSummary,
+        /// These lead back to the graph, too.
         ToggleSummary,
+        /// All files of the selected commit.
+        ToggleExplorer,
+        /// Opens and closes a folder there.
+        UnfoldItem,
+        FoldItem,
+        NewerCommit,
+        OlderCommit,
         ToggleSidebar,
         /// Opens the terminal, goes to it, or closes it when the keyboard is there already.
         ToggleTerminal,
@@ -241,6 +261,8 @@ gpui_kit::actions!(
         ToggleSplit,
         /// Uncommitted changes on a page of their own, or below the graph.
         ToggleSeparateChanges,
+        /// The whole file as it was in the commit.
+        ShowContent,
         ShowDiff,
         ShowBlame,
         ShowHistory,
@@ -292,6 +314,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-f", FindInHistory, everywhere),
         KeyBinding::new("ctrl-1", GoToChanges, everywhere),
         KeyBinding::new("ctrl-0", GoToHead, everywhere),
+        KeyBinding::new("ctrl-shift-g", ShowGit, everywhere),
+        KeyBinding::new("ctrl-shift-e", ShowFiles, everywhere),
+        KeyBinding::new("ctrl-shift-m", ShowSummary, everywhere),
         KeyBinding::new("ctrl-,", ShowSettings, everywhere),
         KeyBinding::new("f1", ShowShortcuts, everywhere),
         KeyBinding::new("escape", Dismiss, everywhere),
@@ -310,6 +335,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-up", PreviousOfAuthor, list),
         KeyBinding::new("g", ToggleOverview, list),
         KeyBinding::new("m", ToggleSummary, list),
+        KeyBinding::new("e", ToggleExplorer, list),
+        KeyBinding::new("f", ShowContent, list),
+        KeyBinding::new("e", ToggleExplorer, Some("Summary")),
         // The files are not on this page, so their keys must not reach them.
         KeyBinding::new("g", ToggleOverview, Some("Summary")),
         KeyBinding::new("m", ToggleSummary, Some("Summary")),
@@ -340,6 +368,33 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("left", SelectNext, Some("Overview")),
         KeyBinding::new("right", SelectPrevious, Some("Overview")),
         KeyBinding::new("enter", OpenSelected, Some("Overview")),
+    ]);
+    // All files of a commit. Nothing can be staged there.
+    let files = Some("Explorer && !Input");
+    let found = Some("Explorer > Input");
+    cx.bind_keys([
+        KeyBinding::new("down", SelectNext, files),
+        KeyBinding::new("up", SelectPrevious, files),
+        KeyBinding::new("right", UnfoldItem, files),
+        KeyBinding::new("left", FoldItem, files),
+        KeyBinding::new("enter", OpenSelected, files),
+        KeyBinding::new("alt-up", NewerCommit, files),
+        KeyBinding::new("alt-down", OlderCommit, files),
+        KeyBinding::new("ctrl-c", CopySelection, files),
+        KeyBinding::new("j", NextChange, files),
+        KeyBinding::new("k", PreviousChange, files),
+        KeyBinding::new("f", ShowContent, files),
+        KeyBinding::new("d", ShowDiff, files),
+        KeyBinding::new("b", ShowBlame, files),
+        KeyBinding::new("h", ShowHistory, files),
+        KeyBinding::new("s", ToggleSplit, files),
+        KeyBinding::new("e", ToggleExplorer, files),
+        KeyBinding::new("g", ToggleOverview, files),
+        KeyBinding::new("m", ToggleSummary, files),
+        KeyBinding::new("down", SelectNext, found),
+        KeyBinding::new("up", SelectPrevious, found),
+        KeyBinding::new("enter", OpenSelected, found),
+        KeyBinding::new("escape", Dismiss, found),
     ]);
     let numbers = [
         "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
@@ -389,8 +444,23 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
             Box::new(PreviousOfAuthor),
             list,
         ),
+        ("Git", Box::new(ShowGit), all),
+        ("Files", Box::new(ShowFiles), all),
+        ("Summary", Box::new(ShowSummary), all),
         ("Overview", Box::new(ToggleOverview), list),
-        ("Summary", Box::new(ToggleSummary), list),
+        ("Summary and back", Box::new(ToggleSummary), list),
+        ("Files and back", Box::new(ToggleExplorer), list),
+        ("The whole file", Box::new(ShowContent), list),
+        (
+            "All files: newer commit",
+            Box::new(NewerCommit),
+            Some("Explorer"),
+        ),
+        (
+            "All files: older commit",
+            Box::new(OlderCommit),
+            Some("Explorer"),
+        ),
         ("Stage or unstage files", Box::new(ToggleFile), list),
         ("Stage or unstage all", Box::new(ToggleAllFiles), list),
         ("Select more files", Box::new(ExtendNext), list),
@@ -436,15 +506,18 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Search or Run a Command…", ShowPalette),
         ]),
         Menu::new("View").items([
-            MenuItem::action("Overview", ToggleOverview),
-            MenuItem::action("Summary", ToggleSummary),
+            MenuItem::action("Git", ShowGit),
+            MenuItem::action("Files", ShowFiles),
+            MenuItem::action("Summary", ShowSummary),
             line(),
+            MenuItem::action("Overview", ToggleOverview),
             MenuItem::action("Terminal", ToggleTerminal),
             MenuItem::action("Branches Panel", ToggleSidebar),
             MenuItem::action("File Layers", ToggleLayers),
             MenuItem::action("Diff in Two Columns", ToggleSplit),
             MenuItem::action("Local Changes on Their Own Page", ToggleSeparateChanges),
             line(),
+            MenuItem::action("Show Whole File", ShowContent),
             MenuItem::action("Show Changes", ShowDiff),
             MenuItem::action("Show Blame", ShowBlame),
             MenuItem::action("Show File History", ShowHistory),

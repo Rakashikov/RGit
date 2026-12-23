@@ -11,7 +11,7 @@ use crate::{Change, GitCommand, Repo, Result, status::Counts};
 /// Longer lines are cut for display: minified files must not stop the window.
 const MAX_LINE: usize = 2_000;
 /// Bigger untracked files are not read. Nobody reviews them line by line.
-const MAX_FILE: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 4 * 1024 * 1024;
 
 /// More uncommitted changes than this are read file by file.
 const MAX_TOGETHER: usize = 8 * 1024 * 1024;
@@ -627,7 +627,7 @@ fn untracked(path: &Path) -> FileDiff {
 }
 
 /// The same test as Git's: a zero byte near the start.
-fn is_binary(content: &[u8]) -> bool {
+pub(crate) fn is_binary(content: &[u8]) -> bool {
     content.iter().take(8_000).any(|&byte| byte == 0)
 }
 
