@@ -476,7 +476,7 @@ impl Operation {
                 force,
                 tags,
             } => {
-                let command = GitCommand::new(["push", "--set-upstream"]);
+                let command = GitCommand::new(["push", "--porcelain", "--set-upstream"]);
                 // The lease refuses to overwrite commits that were never fetched, so never seen.
                 let command = if *force {
                     command.arg("--force-with-lease")
@@ -491,16 +491,26 @@ impl Operation {
                 let mut commands = vec![command.arg(name(remote)?).arg(branch)];
                 if *tags {
                     // On its own: a tag is never forced, whatever happens to the branch.
-                    commands.push(GitCommand::new(["push", "--tags", name(remote)?]));
+                    commands.push(GitCommand::new([
+                        "push",
+                        "--porcelain",
+                        "--tags",
+                        name(remote)?,
+                    ]));
                 }
                 return Ok(commands);
             }
             Self::PushTag { remote, name: tag } => {
-                GitCommand::new(["push", name(remote)?]).arg(format!("refs/tags/{tag}"))
+                GitCommand::new(["push", "--porcelain", name(remote)?])
+                    .arg(format!("refs/tags/{tag}"))
             }
-            Self::DeleteRemoteBranch { remote, branch } => {
-                GitCommand::new(["push", "--delete", name(remote)?, name(branch)?])
-            }
+            Self::DeleteRemoteBranch { remote, branch } => GitCommand::new([
+                "push",
+                "--porcelain",
+                "--delete",
+                name(remote)?,
+                name(branch)?,
+            ]),
             Self::AddRemote { name: remote, url } => {
                 GitCommand::new(["remote", "add", "-f", name(remote)?, name(url)?])
             }
@@ -509,6 +519,62 @@ impl Operation {
             }
         };
         Ok(vec![command])
+    }
+
+    /// It may change what is not committed, or stop half-way and leave conflicts.
+    pub(crate) fn touches_files(&self) -> bool {
+        match self {
+            Self::Switch { .. }
+            | Self::Track { .. }
+            | Self::Checkout { .. }
+            | Self::CreateBranch { .. }
+            | Self::RenameBranch { .. }
+            | Self::DeleteBranch { .. }
+            | Self::CreateTag { .. }
+            | Self::DeleteTag { .. }
+            | Self::Commit { .. }
+            | Self::DropStash { .. }
+            | Self::Fetch
+            | Self::Push { .. }
+            | Self::PushTag { .. }
+            | Self::DeleteRemoteBranch { .. }
+            | Self::AddRemote { .. }
+            | Self::RemoveRemote { .. } => false,
+            Self::Stage { .. }
+            | Self::Unstage { .. }
+            | Self::StageLines(_)
+            | Self::Discard { .. }
+            | Self::RestoreFile { .. }
+            | Self::Merge { .. }
+            | Self::Rebase { .. }
+            | Self::Rearrange { .. }
+            | Self::CherryPick { .. }
+            | Self::Revert { .. }
+            | Self::Reset { .. }
+            | Self::TakeSide { .. }
+            | Self::Settle { .. }
+            | Self::Reopen { .. }
+            | Self::Continue(_)
+            | Self::Skip(_)
+            | Self::Abort(_)
+            | Self::Stash { .. }
+            | Self::ApplyStash { .. }
+            | Self::Pull { .. } => true,
+        }
+    }
+
+    /// Commits are all it makes when nothing goes wrong. Then their names lead back, and what is
+    /// not committed was not touched.
+    pub(crate) fn only_commits(&self) -> bool {
+        matches!(
+            self,
+            Self::Merge { .. }
+                | Self::Rebase { .. }
+                | Self::Rearrange { .. }
+                | Self::CherryPick { .. }
+                | Self::Revert { .. }
+                | Self::Pull { .. }
+        )
     }
 
     /// Changes only what the next commit contains, or files. No name moves.

@@ -3,15 +3,15 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, Window,
+    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        menu::DropdownMenu as _,
+        menu::{DropdownMenu as _, PopupMenu},
         notification::Notification,
         resizable::resizable_panel,
         v_flex,
@@ -19,14 +19,16 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use rgit_core::{Branch, Choice, Error, Head, ObjectId, Operation, Planned, PlannedAction, Side};
+use rgit_core::{
+    Branch, Choice, Error, Head, ObjectId, Operation, Planned, PlannedAction, Side, Step,
+};
 use rgit_hosting::Request;
 
 use crate::{
     actions::{
         Ask, Browse, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform,
-        Pull, Push, PushOptions, PushWithTags, Question, Redo, RequestStep, ShowFile, ShowPalette,
-        StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
+        Pull, Push, PushOptions, PushWithTags, Question, Redo, RedoSteps, RequestStep, ShowFile,
+        ShowPalette, StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo, UndoSteps,
     },
     controls,
     dialogs::{self, Answers, Field, Questions},
@@ -48,7 +50,7 @@ use crate::{
     state::ProjectState,
     summary::{Summary, SummaryEvent},
     terminal::{Terminal, TerminalEvent},
-    theme,
+    theme, time,
 };
 
 /// How often an open repository looks for changes made elsewhere, while its window is in front.
@@ -448,14 +450,14 @@ impl Project {
                 };
                 let note = Notification::success(text);
                 if *undoable {
-                    let repository = self.repository.clone();
+                    let project = cx.entity();
                     note.action(move |_, _, cx| {
-                        let repository = repository.clone();
+                        let project = project.clone();
                         Button::new("undo it")
                             .link()
                             .label("Undo")
                             .on_click(cx.listener(move |note, _, window, cx| {
-                                repository.update(cx, |repository, cx| repository.undo(cx));
+                                project.update(cx, |project, cx| project.undo(1, window, cx));
                                 note.dismiss(window, cx);
                             }))
                     })
@@ -562,21 +564,56 @@ impl Project {
             .update(cx, |repository, cx| repository.perform(operation, cx));
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
+    /// Takes back so many steps. What they have changed on a server is asked about first.
+    pub fn undo(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let on_server = repository.undo_on_server(count);
+        if on_server.is_empty() {
+            return self.go_back(count, false, cx);
+        }
+        let title = match repository.journal().next_undo() {
+            Some(step) if count == 1 => format!("Undo “{}”?", step.title()),
+            _ => format!("Undo {count} steps?"),
+        };
+        let view = cx.entity();
+        let answer = move |leaves_servers, _: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| this.go_back(count, leaves_servers, cx));
+        };
+        dialogs::confirm_on_server(title, on_server.join(" "), true, answer, window, cx);
+    }
+
+    fn go_back(&mut self, count: usize, leaves_servers: bool, cx: &mut Context<Self>) {
         if let Some(at) = self.history.read(cx).head_place(cx) {
             effects::play(Cue::Undone(at), cx);
         }
         self.history
             .update(cx, |history, cx| history.expect_change(cx));
-        self.repository
-            .update(cx, |repository, cx| repository.undo(cx));
+        self.repository.update(cx, |repository, cx| {
+            repository.undo(count, leaves_servers, cx);
+        });
     }
 
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.history
-            .update(cx, |history, cx| history.expect_change(cx));
-        self.repository
-            .update(cx, |repository, cx| repository.redo(cx));
+    pub fn redo(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let on_server = self.repository.read(cx).redo_on_server(count);
+        let view = cx.entity();
+        let run = move |cx: &mut App| {
+            view.update(cx, |this, cx| {
+                this.history
+                    .update(cx, |history, cx| history.expect_change(cx));
+                this.repository
+                    .update(cx, |repository, cx| repository.redo(count, cx));
+            });
+        };
+        if on_server.is_empty() {
+            // This view is being changed right now, so it takes its turn after that.
+            return cx.defer(run);
+        }
+        let title = match self.repository.read(cx).journal().next_redo() {
+            Some(step) if count == 1 => format!("Redo “{}”?", step.title()),
+            _ => format!("Redo {count} steps?"),
+        };
+        let answer = move |_, _: &mut Window, cx: &mut App| run(cx);
+        dialogs::confirm_on_server(title, on_server.join(" "), false, answer, window, cx);
     }
 
     pub fn push(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1492,6 +1529,82 @@ impl Project {
         });
     }
 
+    /// The last step, and beside it the list of all that can be taken back.
+    fn render_undo(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let repository = self.repository.read(cx);
+        let is_busy = repository.busy().is_some();
+        let has_shift = controls::has_shift(window);
+        let journal = repository.journal();
+        let next = if has_shift {
+            journal.next_redo()
+        } else {
+            journal.next_undo()
+        };
+        let is_empty = journal.next_undo().is_none() && journal.next_redo().is_none();
+        let listed = |step: &Step| (SharedString::from(step.title().to_owned()), step.time());
+        let undoable: Vec<_> = journal.undoable().map(listed).collect();
+        let redoable: Vec<_> = journal.redoable().map(listed).collect();
+        h_flex()
+            .flex_none()
+            .child(
+                controls::tool("undo")
+                    .rounded_r_none()
+                    .icon(if has_shift {
+                        IconName::Redo2
+                    } else {
+                        IconName::Undo2
+                    })
+                    .accessibility_label(if has_shift { "Redo" } else { "Undo" })
+                    .child(controls::word("Undo".into(), has_shift.then_some("Redo")))
+                    .disabled(next.is_none() || is_busy)
+                    .when_some(next.map(|step| step.title().to_owned()), |button, title| {
+                        let verb = if has_shift { "Redo" } else { "Undo" };
+                        button.tooltip(format!("{verb}: {title}"))
+                    })
+                    .on_click(|event, window, cx| {
+                        if event.modifiers().shift {
+                            window.dispatch_action(Box::new(Redo), cx);
+                        } else {
+                            window.dispatch_action(Box::new(Undo), cx);
+                        }
+                    }),
+            )
+            .child(
+                controls::tool("undo steps")
+                    .rounded_l_none()
+                    .px_0()
+                    .w(theme::ICON_BUTTON)
+                    .disabled(is_empty || is_busy)
+                    .icon(Icon::new(IconName::ChevronDown).small())
+                    .accessibility_label("Steps to undo")
+                    .dropdown_menu(move |menu, _, _| {
+                        let menu = menu.scrollable(true).max_h(theme::STEPS_HEIGHT);
+                        let menu = if undoable.is_empty() {
+                            menu
+                        } else {
+                            menu.label("Undo everything back to")
+                        };
+                        let menu = undoable.iter().enumerate().fold(menu, |menu, (ix, step)| {
+                            listed_step(menu, Box::new(UndoSteps(ix + 1)), step)
+                        });
+                        if redoable.is_empty() {
+                            return menu;
+                        }
+                        let menu = if undoable.is_empty() {
+                            menu
+                        } else {
+                            menu.separator()
+                        };
+                        redoable
+                            .iter()
+                            .enumerate()
+                            .fold(menu.label("Redo up to"), |menu, (ix, step)| {
+                                listed_step(menu, Box::new(RedoSteps(ix + 1)), step)
+                            })
+                    }),
+            )
+    }
+
     fn render_toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let repository = self.repository.read(cx);
         let is_busy = repository.busy().is_some();
@@ -1503,11 +1616,6 @@ impl Project {
             None => String::new(),
         };
         let has_shift = controls::has_shift(window);
-        let undo = if has_shift {
-            repository.journal().next_redo()
-        } else {
-            repository.journal().next_undo()
-        };
         let divergence = repository.divergence().unwrap_or_default();
         let is_new = repository
             .refs()
@@ -1635,28 +1743,7 @@ impl Project {
                     .disabled(is_busy || is_paused || repository.status().is_clean())
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(StashAll), cx)),
             )
-            .child(
-                controls::tool("undo")
-                    .icon(if has_shift {
-                        IconName::Redo2
-                    } else {
-                        IconName::Undo2
-                    })
-                    .accessibility_label(if has_shift { "Redo" } else { "Undo" })
-                    .child(controls::word("Undo".into(), has_shift.then_some("Redo")))
-                    .disabled(undo.is_none() || is_busy)
-                    .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
-                        let verb = if has_shift { "Redo" } else { "Undo" };
-                        button.tooltip(format!("{verb}: {title}"))
-                    })
-                    .on_click(|event, window, cx| {
-                        if event.modifiers().shift {
-                            window.dispatch_action(Box::new(Redo), cx);
-                        } else {
-                            window.dispatch_action(Box::new(Undo), cx);
-                        }
-                    }),
-            )
+            .child(self.render_undo(window, cx))
             .child(
                 tool("overview", "Overview".into(), IconName::Waypoints)
                     .when(self.has_overview(cx), |button| controls::lit(button, cx))
@@ -1721,6 +1808,24 @@ fn branch_name(answers: &Answers) -> Result<String, SharedString> {
 }
 
 /// What to say when it worked. `None` when it can be seen anyway.
+/// A step in the menu: what was done, and when.
+fn listed_step(menu: PopupMenu, action: Box<dyn Action>, step: &(SharedString, i64)) -> PopupMenu {
+    let (title, time) = step.clone();
+    menu.menu_element(action, move |_, cx| {
+        h_flex()
+            .w(theme::STEPS_WIDTH)
+            .gap_3()
+            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::SMALL_TEXT)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(time::age(time, time::now())),
+            )
+    })
+}
+
 fn done(operation: &Operation) -> Option<String> {
     Some(match operation {
         Operation::Fetch => "Fetched".into(),
@@ -1738,7 +1843,10 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::Reset { .. } => operation.title(),
         Operation::Discard { .. } => "Changes discarded".into(),
         Operation::Stash { .. } => "Changes stashed".into(),
+        Operation::DropStash { .. } => "Stash deleted".into(),
+        Operation::Abort(_) => operation.title(),
         Operation::AddRemote { name, .. } => format!("Added remote {name}"),
+        Operation::RemoveRemote { name } => format!("Removed remote {name}"),
         _ => return None,
     })
 }

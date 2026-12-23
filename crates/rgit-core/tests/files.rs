@@ -10,7 +10,7 @@ mod common;
 use common::Fixture;
 use rgit_core::{
     Choice, Comparison, Error, FileDiff, GitCommand, Journal, LineKind, ObjectId, Operation,
-    Outcome, Part, Planned, PlannedAction, Progress, Risk, Side, StageLines, Unfinished,
+    Outcome, Part, Planned, PlannedAction, Progress, Risk, Side, StageLines, Step,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -215,7 +215,7 @@ fn discarded_files_come_back_with_undo() {
 }
 
 /// `main` and `side` disagree about lines 2 and 8 of `file`.
-fn in_conflict() -> (Fixture, Unfinished, String) {
+fn in_conflict() -> (Fixture, Step, String) {
     let f = Fixture::new();
     f.write("file", "1\n2\n3\n4\n5\n6\n7\n");
     f.git(["add", "."]);
@@ -230,15 +230,20 @@ fn in_conflict() -> (Fixture, Unfinished, String) {
     let merge = Operation::Merge {
         branch: "side".into(),
     };
-    let Outcome::Paused { unfinished, .. } = f.repo().perform(&merge).unwrap() else {
+    let Outcome::Paused {
+        step: Some(step), ..
+    } = f.repo().perform(&merge).unwrap()
+    else {
         panic!("a conflict was expected")
     };
-    (f, unfinished, before)
+    (f, *step, before)
 }
 
 #[test]
 fn conflicts_are_settled_one_by_one_and_the_merge_is_undone_as_one() {
-    let (f, unfinished, before) = in_conflict();
+    let (f, step, before) = in_conflict();
+    let mut journal = Journal::default();
+    journal.record(step);
     assert_eq!(f.repo().progress(), Some(Progress::Merge));
     assert!(f.repo().status().unwrap().files[0].is_conflicted());
     let found = f.repo().conflicts("file").unwrap();
@@ -268,8 +273,7 @@ fn conflicts_are_settled_one_by_one_and_the_merge_is_undone_as_one() {
         seen: found.seen,
         choices: vec![Choice::Take(Side::Theirs), Choice::Both],
     };
-    let outcome = f.repo().resume(&settle, Some(unfinished.clone())).unwrap();
-    assert!(matches!(outcome, Outcome::Done(None)));
+    perform(&f, &mut journal, &settle);
     assert_eq!(
         f.read("file"),
         "1\ntheirs 2\n3\n4\n5\n6\n7\nours 8\ntheirs 8\n"
@@ -280,13 +284,10 @@ fn conflicts_are_settled_one_by_one_and_the_merge_is_undone_as_one() {
         amend: false,
         all: false,
     };
-    let outcome = f.repo().resume(&commit, Some(unfinished)).unwrap();
-    let Outcome::Done(Some(step)) = outcome else {
-        panic!("{outcome:?}")
-    };
-    assert_eq!(step.title(), "Merge side");
+    perform(&f, &mut journal, &commit);
+    assert_eq!(journal.next_undo().unwrap().title(), "Merge side");
     assert_eq!(f.git(["rev-list", "--count", "--merges", "HEAD"]), "1");
-    f.repo().revert(&step).unwrap();
+    undo(&f, &mut journal);
     assert_eq!(f.state(), before);
 }
 
@@ -316,21 +317,23 @@ fn a_rebase_with_conflicts_goes_on_and_is_undone_as_one() {
     let rebase = Operation::Rebase {
         onto: "side".into(),
     };
-    let Outcome::Paused { unfinished, .. } = f.repo().perform(&rebase).unwrap() else {
+    let Outcome::Paused {
+        step: Some(step), ..
+    } = f.repo().perform(&rebase).unwrap()
+    else {
         panic!("a conflict was expected")
     };
+    let mut journal = Journal::default();
+    journal.record(*step);
     assert_eq!(f.repo().progress(), Some(Progress::Rebase));
     // Going on too early is refused by Git, and stays a pause.
     let go_on = Operation::Continue(Progress::Rebase);
-    let outcome = f.repo().resume(&go_on, Some(unfinished.clone())).unwrap();
-    assert!(matches!(outcome, Outcome::Paused { .. }));
+    let outcome = f.repo().perform(&go_on).unwrap();
+    assert!(matches!(outcome, Outcome::Paused { step: None, .. }));
     f.write("file", "settled\n");
     f.git(["add", "file"]);
-    let outcome = f.repo().resume(&go_on, Some(unfinished)).unwrap();
-    let Outcome::Done(Some(step)) = outcome else {
-        panic!("{outcome:?}")
-    };
-    f.repo().revert(&step).unwrap();
+    perform(&f, &mut journal, &go_on);
+    undo(&f, &mut journal);
     assert_eq!(f.state(), before);
 }
 
@@ -637,9 +640,8 @@ fn a_file_in_conflict_is_discarded_alone() {
     let discard = |path: &str| Operation::Discard {
         paths: vec![path.into()],
     };
-    // Nothing can bring a conflict back, and the question says so.
     let risks = f.repo().risks(&discard("one.txt")).unwrap();
-    assert_eq!(risks, [Risk::LosesChanges { files: 1 }]);
+    assert_eq!(risks, [Risk::DiscardsChanges { files: 1 }]);
     f.repo().perform(&discard("one.txt")).unwrap();
     assert_eq!(f.read("one.txt"), "newer");
     assert_eq!(f.git(["status", "--porcelain"]), "UU two.txt");

@@ -156,6 +156,10 @@ pub const MAP_LANES: u16 = 7;
 /// Lanes past this one are cut off, so a tangled history leaves room for the messages.
 pub const MAX_LANES: u16 = 14;
 
+/// The list of steps beside Undo.
+pub const STEPS_WIDTH: Pixels = px(260.);
+pub const STEPS_HEIGHT: Pixels = px(420.);
+
 /// The bar with the screens. Its items are squares.
 pub const RAIL_WIDTH: Pixels = px(48.);
 pub const BADGE_HEIGHT: Pixels = px(15.);

@@ -1,13 +1,11 @@
 use std::fmt;
 
-use crate::{FileStatus, Operation, Repo, ResetMode, Result};
+use crate::{Operation, Repo, ResetMode, Result};
 
 /// Something an operation would destroy. The user has to agree to it first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Risk {
-    /// Uncommitted changes in this many files. Nothing can bring them back.
-    LosesChanges { files: usize },
-    /// Changes that only the undo of this window can bring back.
+    /// Uncommitted changes in this many files, that only the undo can bring back.
     DiscardsChanges { files: usize },
     /// A stash is not reachable any more.
     LosesStash,
@@ -23,18 +21,14 @@ impl fmt::Display for Risk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         match self {
-            Self::LosesChanges { files } => write!(
-                f,
-                "Uncommitted changes in {files} file{} will be lost for good.",
-                plural(*files)
-            ),
             Self::DiscardsChanges { files } => write!(
                 f,
-                "Changes in {files} file{} will be removed. Undo brings them back while this \
-                 repository stays open.",
+                "Changes in {files} file{} will be removed. Undo brings them back.",
                 plural(*files)
             ),
-            Self::LosesStash => f.write_str("The changes in this stash will be lost for good."),
+            Self::LosesStash => {
+                f.write_str("The changes in this stash will be gone. Undo brings them back.")
+            }
             Self::DeletesOnServer { branch } => {
                 write!(
                     f,
@@ -43,7 +37,7 @@ impl fmt::Display for Risk {
             }
             Self::LosesCommits { count } => write!(
                 f,
-                "{count} commit{} will not belong to any branch.",
+                "{count} commit{} will not belong to any branch. Undo brings the name back.",
                 plural(*count)
             ),
             Self::OverwritesRemote { count } => write!(
@@ -88,7 +82,7 @@ impl Repo {
                 if *mode == ResetMode::Hard {
                     let files = self.status()?.tracked().count();
                     if files > 0 {
-                        risks.push(Risk::LosesChanges { files });
+                        risks.push(Risk::DiscardsChanges { files });
                     }
                 }
             }
@@ -115,12 +109,7 @@ impl Repo {
                 let named = status.files.iter();
                 let named = named.filter(|file| paths.contains(&file.name()));
                 let files = named.count().max(1);
-                // Git cannot store files in conflict as they are, so nothing leads back to them.
-                risks.push(if status.files.iter().any(FileStatus::is_conflicted) {
-                    Risk::LosesChanges { files }
-                } else {
-                    Risk::DiscardsChanges { files }
-                });
+                risks.push(Risk::DiscardsChanges { files });
             }
             Operation::RestoreFile { path, .. } => {
                 let status = self.status()?;
@@ -134,12 +123,12 @@ impl Repo {
                     branch: format!("{remote}/{branch}"),
                 });
             }
-            Operation::Reopen { .. } => risks.push(Risk::LosesChanges { files: 1 }),
+            Operation::Reopen { .. } => risks.push(Risk::DiscardsChanges { files: 1 }),
             // Conflicts that were already resolved have to be resolved again.
             Operation::Abort(_) => {
                 let files = self.status()?.tracked().count();
                 if files > 0 {
-                    risks.push(Risk::LosesChanges { files });
+                    risks.push(Risk::DiscardsChanges { files });
                 }
             }
             Operation::AddRemote { .. }

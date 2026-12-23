@@ -27,6 +27,10 @@ pub enum Error {
     HasMerges,
     #[error("the repository has changed since then, so this can no longer be done safely")]
     Outdated,
+    #[error("Git has cleaned up what this needs, so it cannot be brought back any more")]
+    CleanedUp,
+    #[error("another Git command is working in this repository. Try again in a moment")]
+    Busy,
 }
 
 /// `gix` has an error type per operation. Callers never tell them apart.

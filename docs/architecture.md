@@ -27,21 +27,37 @@ button, menu, shortcut
         |
     Repository (entity)                    one change at a time, in the background
         |
-    Repo::perform                          names before -> git -> names after
+    Repo::perform                          moment before -> git -> moment after
         |
     Step -> Journal                        the difference is the undo
         |
     refresh                                read again; never guess what Git did
 ```
 
-**Undo is not written per operation.** A `Step` stores where the local names were before and
-after. Going back moves them with `git update-ref <name> <new> <expected old>`, which Git refuses
-when somebody else has moved the name, and moves `HEAD` with `switch` or `reset --keep`, which
-refuse to overwrite uncommitted work. A redo is the same step the other way round. A new operation
-therefore gets undo for free, and a test runs a chain of them back and forth.
+**Undo is not written per operation.** `Repo::perform` looks at the repository before and after, and a `Step` stores
+the difference. A new operation therefore gets undo for free. A redo is the same step the other way round. What is
+looked at is a `Moment` (`journal.rs`): `HEAD`, branches, tags, stashes, the settings file, and for everything that
+can touch files a `State` (`undo.rs`):
 
-What undo cannot do is stated by `Risk` before the operation: discarded changes are gone, and what
-was pushed stays on the server.
+- the index file as it is, with its conflicts;
+- all files on disk as a tree, made with an index of our own, so the real one is not touched;
+- the notes of Git about a merge or rebase in progress.
+
+They are written as ordinary Git objects that nothing points to. Git cleans such objects up after two weeks, so steps
+are kept for 13 days, and no more than 100.
+
+Going back never overwrites newer work. Names move with `git update-ref <name> <new> <expected old>`. Where nothing
+uncommitted has changed, `HEAD` moves with `switch` or `reset --keep`. Otherwise `read-tree -m -u` goes from the tree
+after to the tree before: files edited since stay, and when the step was about one of them, nothing happens at all.
+
+- **While Git is paused** every step can be taken back alone. When the merge or rebase is finished, `Journal::record`
+  makes one step of all of them.
+- **A push** is taken back with `--force-with-lease`, so commits of others are safe. `Step::on_server` says what
+  would change there, and the user is asked first. They can also leave the server and undo only what came before.
+- **The journal** is saved in `.git/rgit/undo.json`. It is dropped when the repository was changed elsewhere meanwhile.
+
+Undo does not reach ignored files, new files over 100 MB, and what was done on the page of a service, such as merging
+a pull request. `Risk` still asks before anything disappears.
 
 **RGit opens as it was left.** `session.rs` keeps the settings and, from `state.rs`, where the user was:
 the window, the panel sizes and for every repository the scope, the selection, the message that was begun
@@ -56,8 +72,8 @@ beginning and one at the end, so nothing is rewritten and a crash loses nothing;
 are forgotten at the start. Passwords and tokens in addresses are removed before anything is kept or shown.
 
 **What is typed goes the same way.** `rgit-core/src/typed.rs` reads a line from the terminal without a shell:
-quotes, `&&` and Git aliases, nothing else. `Repo::type_in` compares the names before and after, so undo works for
-typed commands, too. `Typed::loss` says what would be gone for good, and the terminal then wants Enter twice.
+quotes, `&&` and Git aliases, nothing else. `Repo::type_in` compares the moments before and after, so undo works for
+typed commands, too. `Typed::loss` says what would be gone, and the terminal then wants Enter twice.
 `GitCommand::stream` passes the output on while it comes and can be stopped with all processes it has started.
 In the window `terminal.rs` shows it, `ansi.rs` turns control sequences into colours, and `completion.rs` knows how
 a line could go on. The keys up and down go through the command history, so they reach back before the last start.

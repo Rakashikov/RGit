@@ -1,4 +1,5 @@
 use gix::ObjectId;
+use serde::{Deserialize, Serialize};
 
 use crate::Stash;
 
@@ -13,19 +14,19 @@ pub struct Refs {
     pub stashes: Vec<Stash>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Head {
     Branch {
         name: String,
+        #[serde(with = "crate::hex")]
         id: ObjectId,
     },
     Detached {
+        #[serde(with = "crate::hex")]
         id: ObjectId,
     },
     /// A branch without commits: a repository that was just created.
-    Unborn {
-        name: String,
-    },
+    Unborn { name: String },
 }
 
 impl Head {
@@ -44,35 +45,40 @@ impl Head {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
     /// Without `refs/heads/`.
     pub name: String,
+    #[serde(with = "crate::hex")]
     pub id: ObjectId,
     pub upstream: Option<Upstream>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upstream {
     /// Like `origin/main`.
     pub name: String,
     /// `None` when the branch was deleted on the server.
+    #[serde(with = "crate::hex")]
     pub id: Option<ObjectId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteBranch {
     /// Like `origin/main`.
     pub name: String,
+    #[serde(with = "crate::hex")]
     pub id: ObjectId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     pub name: String,
     /// The tagged commit, also for annotated tags.
+    #[serde(with = "crate::hex")]
     pub id: ObjectId,
     /// The tag itself: the commit again, or an object with a message.
+    #[serde(with = "crate::hex")]
     pub object: ObjectId,
 }
 

@@ -12,7 +12,6 @@ use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
     Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Journal, ObjectId, Operation,
     Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Stop, Typed,
-    Unfinished,
 };
 
 use crate::{
@@ -57,8 +56,8 @@ pub struct Repository {
     /// The names the sizes were read for.
     sized: Option<Arc<Refs>>,
     journal: Journal,
-    /// Set while Git waits for the user in the middle of an operation RGit has started.
-    unfinished: Option<Unfinished>,
+    /// Writes the journal down, one after the other.
+    keeping: Option<Task<()>>,
     running: Option<SharedString>,
     /// Files go into the commit right now. What is asked for meanwhile waits in `queue`.
     is_staging: bool,
@@ -170,7 +169,7 @@ pub enum RepositoryEvent {
     StatusRead,
     /// More commits or uncommitted files are in memory.
     ContentRead,
-    /// The change was made. `undoable` is false for what only the server knows, like a push.
+    /// The change was made. `undoable` is false when nothing is different now.
     Performed {
         operation: Box<Operation>,
         undoable: bool,
@@ -330,7 +329,6 @@ impl Repository {
             divergence: None,
             status: Status::default(),
             side: Side::default(),
-            unfinished: None,
             fetched: None,
             fetch_tried: None,
             is_routine: false,
@@ -339,6 +337,7 @@ impl Repository {
             sizes: Arc::default(),
             sized: None,
             journal: Journal::default(),
+            keeping: None,
             running: None,
             is_staging: false,
             queue: VecDeque::new(),
@@ -359,6 +358,9 @@ impl Repository {
         cx.on_release(|this, cx| {
             if let Some(logged) = this.logged {
                 commands::abandon(logged, cx);
+            }
+            if let Some(keeping) = this.keeping.take() {
+                keeping.detach();
             }
         })
         .detach();
@@ -437,9 +439,7 @@ impl Repository {
     }
 
     pub fn unfinished_title(&self) -> Option<&str> {
-        self.unfinished
-            .as_ref()
-            .map(|unfinished| &*unfinished.title)
+        self.journal.unfinished()
     }
 
     /// When it was last fetched from here, in seconds since the Unix epoch.
@@ -688,6 +688,9 @@ impl Repository {
             match update {
                 Update::Refs(refs, divergence, scope) => {
                     self.failure = None;
+                    if self.refs.is_none() {
+                        self.read_journal(cx);
+                    }
                     self.divergence = divergence;
                     if self.refs.as_ref() != Some(&refs) {
                         self.labels = labels(&refs);
@@ -709,9 +712,6 @@ impl Repository {
                     cx.emit(RepositoryEvent::StatusRead);
                 }
                 Update::Side(side) => {
-                    if side.progress.is_none() {
-                        self.unfinished = None;
-                    }
                     self.side = side;
                 }
                 Update::Page(page) => {
@@ -796,11 +796,10 @@ impl Repository {
         } else {
             self.log(&logged, &operation.describe(), cx);
         }
-        let unfinished = self.unfinished.clone();
         let running = operation.clone();
         self.work(
             operation.title().into(),
-            move |repo| repo.resume(&running, unfinished),
+            move |repo| repo.perform(&running),
             |this, title, outcome, cx| match outcome {
                 Outcome::Done(step) => {
                     if operation == Operation::Fetch {
@@ -808,16 +807,15 @@ impl Repository {
                     }
                     let undoable = step.is_some();
                     if let Some(step) = step {
-                        this.journal.record(*step);
-                        this.unfinished = None;
+                        this.record([*step], cx);
                     }
                     cx.emit(RepositoryEvent::Performed {
                         operation: Box::new(operation),
                         undoable,
                     });
                 }
-                Outcome::Paused { said, unfinished } => {
-                    this.unfinished = Some(unfinished);
+                Outcome::Paused { said, step } => {
+                    this.record(step.map(|step| *step), cx);
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Paused, &said, cx);
                     }
@@ -841,34 +839,133 @@ impl Repository {
         }
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(step) = self.journal.next_undo().cloned() {
-            self.revert("Undo", step, |journal| journal.undone(), cx);
-        }
+    /// What was done here before RGit was closed.
+    fn read_journal(&mut self, cx: &mut Context<Self>) {
+        let read = self.read(|repo| Ok(repo.journal()), cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(journal) = read.await {
+                let _ = this.update(cx, |this, cx| {
+                    // Something was done meanwhile: what is saved does not lead here any more.
+                    if this.journal.next_undo().is_none() && this.running.is_none() {
+                        this.journal = journal;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(step) = self.journal.next_redo().cloned() {
-            self.revert("Redo", step, |journal| journal.redone(), cx);
+    fn record(&mut self, steps: impl IntoIterator<Item = Step>, cx: &mut Context<Self>) {
+        for step in steps {
+            self.journal.record(step);
         }
+        self.keep_journal(cx);
+    }
+
+    fn keep_journal(&mut self, cx: &mut Context<Self>) {
+        let (path, journal) = (self.path.clone(), self.journal.clone());
+        let before = self.keeping.take();
+        self.keeping = Some(cx.background_spawn(async move {
+            if let Some(before) = before {
+                before.await;
+            }
+            // Where nothing can be written, undo works until the tab is closed.
+            let _ = Repo::discover(path).and_then(|repo| repo.keep_journal(&journal));
+        }));
+    }
+
+    /// What taking back so many steps would change on servers. Ask before [`Repository::undo`].
+    pub fn undo_on_server(&self, count: usize) -> Vec<String> {
+        let steps = self.journal.undoable().take(count);
+        steps.flat_map(Step::on_server).collect()
+    }
+
+    pub fn redo_on_server(&self, count: usize) -> Vec<String> {
+        let steps = self.journal.redoable().take(count);
+        steps.flat_map(Step::on_server).collect()
+    }
+
+    /// Takes back the newest `count` steps. With `leaves_servers` what was pushed stays there, and
+    /// only the other steps are taken back.
+    pub fn undo(&mut self, count: usize, leaves_servers: bool, cx: &mut Context<Self>) {
+        let steps = self.journal.undoable().take(count).cloned().collect();
+        self.revert("Undo", steps, leaves_servers, Journal::undone, cx);
+    }
+
+    pub fn redo(&mut self, count: usize, cx: &mut Context<Self>) {
+        let steps = self.journal.redoable().take(count).cloned().collect();
+        self.revert("Redo", steps, false, Journal::redone, cx);
     }
 
     fn revert(
         &mut self,
         verb: &str,
-        step: Step,
-        then: impl FnOnce(&mut Journal) + 'static,
+        steps: Vec<Step>,
+        leaves_servers: bool,
+        then: fn(&mut Journal),
         cx: &mut Context<Self>,
     ) {
-        if self.running.is_some() {
+        let Some(first) = steps.first().filter(|_| self.running.is_none()) else {
             return;
+        };
+        let title = match steps.len() {
+            1 => format!("{verb}: {}", first.title()),
+            count => format!("{verb}: {count} steps"),
+        };
+        let stays = move |step: &Step| leaves_servers && !step.on_server().is_empty();
+        if steps.iter().all(stays) {
+            for _ in &steps {
+                self.journal.forget_next();
+            }
+            self.keep_journal(cx);
+            return cx.notify();
         }
-        let title = format!("{verb}: {}", step.title());
         self.log(&title, "", cx);
+        let path = self.path.clone();
+        let all = steps.clone();
         self.work(
             title.into(),
-            move |repo| repo.revert(&step),
-            |this, _, (), _| then(&mut this.journal),
+            move |repo| {
+                let mut repo = Some(repo);
+                for (done, step) in steps.iter().enumerate() {
+                    if stays(step) {
+                        continue;
+                    }
+                    // Each step has changed what the last reading knows.
+                    let result = repo
+                        .take()
+                        .map_or_else(|| Repo::discover(&path), Ok)
+                        .and_then(|repo| repo.revert(step));
+                    match result {
+                        Ok(()) => {}
+                        Err(error) if done == 0 => return Err(error),
+                        // Those before it are taken back, and stay so.
+                        Err(error) => return Ok((done, Some(error))),
+                    }
+                }
+                Ok((steps.len(), None))
+            },
+            move |this, title, (done, error), cx| {
+                for step in all.iter().take(done) {
+                    if stays(step) {
+                        this.journal.forget_next();
+                    } else {
+                        then(&mut this.journal);
+                    }
+                }
+                this.keep_journal(cx);
+                if let (Some(error), Some(failed)) = (error, all.get(done)) {
+                    let said = format!("{}: {error}", failed.title());
+                    if let Some(logged) = this.logged {
+                        commands::finish(logged, End::Failed, &said, cx);
+                    }
+                    cx.emit(RepositoryEvent::Failed {
+                        title: format!("{title} stopped after {done}").into(),
+                        said: said.into(),
+                    });
+                }
+            },
             cx,
         );
     }
@@ -888,13 +985,12 @@ impl Repository {
         let command = typed.to_string();
         self.log(TYPED, &command, cx);
         let title: String = command.chars().take(40).collect();
-        let unfinished = self.unfinished.clone();
         let was_paused = self.side.progress.is_some();
         self.work(
             title.into(),
             move |repo| {
                 // Nobody listens when the tab was closed. The command still comes to its end.
-                let answer = repo.type_in(&typed, unfinished, columns, &stop, &mut |text| {
+                let answer = repo.type_in(&typed, columns, &stop, &mut |text| {
                     let _ = say.send_blocking(Said::Text(text.to_vec()));
                 });
                 let _ = say.send_blocking(Said::End(Ending {
@@ -906,10 +1002,7 @@ impl Repository {
             },
             move |this, title, answer, cx| {
                 let said = ansi::plain(&answer.said);
-                for step in &answer.steps {
-                    this.journal.record(step.clone());
-                }
-                let is_paused = answer.unfinished.is_some() && !was_paused;
+                let is_paused = answer.is_paused && !was_paused;
                 let end = if is_paused {
                     Some(End::Paused)
                 } else {
@@ -923,7 +1016,7 @@ impl Repository {
                     };
                     commands::finish(logged, end, said, cx);
                 }
-                this.unfinished = answer.unfinished;
+                this.record(answer.steps, cx);
                 if is_paused {
                     cx.emit(RepositoryEvent::Paused {
                         title,

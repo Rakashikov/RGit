@@ -6,15 +6,13 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::Fixture;
-use rgit_core::{Answer, Stop, Typed};
+use rgit_core::{Answer, Journal, Stop, Typed};
 
 fn type_in(f: &Fixture, line: &str) -> (Answer, String) {
     let mut said = Vec::new();
     let typed = Typed::parse(line).unwrap();
     let mut say = |text: &[u8]| said.extend_from_slice(text);
-    let answer = f
-        .repo()
-        .type_in(&typed, None, 80, &Stop::default(), &mut say);
+    let answer = f.repo().type_in(&typed, 80, &Stop::default(), &mut say);
     (answer, String::from_utf8(said).unwrap())
 }
 
@@ -51,11 +49,14 @@ fn what_was_typed_can_be_taken_back() {
     let (answer, _) = type_in(&f, "add . && commit -m 'my third'");
     assert!(answer.is_success());
     assert_eq!(f.git(["log", "-1", "--format=%s"]), "my third");
-    assert_eq!(answer.steps.len(), 1);
-    f.repo().revert(&answer.steps[0]).unwrap();
+    // One for each of the two commands.
+    assert_eq!(answer.steps.len(), 2);
+    f.repo().revert(&answer.steps[1]).unwrap();
     assert_eq!(f.git(["rev-parse", "HEAD"]), before);
     // Like the undo of a commit made with the button: the work is still there.
     assert_eq!(f.git(["diff", "--cached", "--name-only"]), "third");
+    f.repo().revert(&answer.steps[0]).unwrap();
+    assert_eq!(f.git(["status", "--porcelain"]), "?? third");
 }
 
 #[test]
@@ -86,14 +87,21 @@ fn a_merge_with_conflicts_is_left_for_the_user() {
     f.git(["commit", "-m", "other"]);
     let head = f.git(["rev-parse", "HEAD"]);
     let (answer, _) = type_in(&f, "merge main");
-    assert!(answer.unfinished.is_some() && answer.steps.is_empty());
+    assert!(answer.is_paused);
+    let mut journal = Journal::default();
+    answer
+        .steps
+        .into_iter()
+        .for_each(|step| journal.record(step));
     f.write("second", "both");
     let typed = Typed::parse("add . && commit --no-edit").unwrap();
-    let answer = f
-        .repo()
-        .type_in(&typed, answer.unfinished, 80, &Stop::default(), &mut |_| ());
-    assert!(answer.unfinished.is_none());
-    f.repo().revert(&answer.steps[0]).unwrap();
+    let answer = f.repo().type_in(&typed, 80, &Stop::default(), &mut |_| ());
+    assert!(!answer.is_paused);
+    answer
+        .steps
+        .into_iter()
+        .for_each(|step| journal.record(step));
+    f.repo().revert(journal.next_undo().unwrap()).unwrap();
     assert_eq!(f.git(["rev-parse", "HEAD"]), head);
 }
 
@@ -109,7 +117,7 @@ fn a_running_command_can_be_stopped() {
             let stop = stop.clone();
             scope.spawn(move || stop.stop());
         };
-        f.repo().type_in(&typed, None, 80, &stop, &mut say)
+        f.repo().type_in(&typed, 80, &stop, &mut say)
     });
     assert!(answer.was_stopped && !answer.is_success());
     assert!(begun.elapsed() < Duration::from_secs(15));

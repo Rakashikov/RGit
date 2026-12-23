@@ -25,8 +25,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Branch graph first.** History, branches and uncommitted work in one picture. A hollow commit
   is only on your computer, a dashed one is not committed yet.
 - **Commit exactly what you want.** Stage files, blocks or single lines, amend, commit and push.
-- **Undo for Git.** Commits, merges, rebases, resets and deleted branches can be taken back. When
-  something would be lost for good, RGit says what before it starts.
+- **Undo for everything.** Commits, merges, rebases, hard resets, stashes, discarded files, deleted branches, answers
+  to conflicts, even a push. Go back one step or many, also after a restart. Only ignored files and merged pull requests stay as they are.
 - **Conflicts without markers.** Both files side by side, the result below, all at the same place.
   See what each side has changed, take a version, both or single lines, or write your own.
 - **Rewrite history.** Reorder, squash, reword and drop commits.

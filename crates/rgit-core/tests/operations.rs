@@ -29,69 +29,96 @@ fn forked() -> Fixture {
 }
 
 #[test]
-fn every_local_operation_can_be_undone_and_redone() {
+fn every_change_of_names_can_be_undone_and_redone() {
     let f = forked();
     let (base, main, side) = (f.id("main~1"), f.id("main"), f.id("side"));
-    let operations = [
-        Operation::Switch {
-            branch: "side".into(),
-        },
-        Operation::CreateBranch {
-            name: "here".into(),
-            at: main,
-            switch: false,
-        },
-        Operation::CreateBranch {
-            name: "there".into(),
-            at: base,
-            switch: true,
-        },
-        Operation::RenameBranch {
-            from: "there".into(),
-            to: "renamed".into(),
-        },
-        Operation::CreateTag {
-            name: "v1".into(),
-            at: base,
-            message: Some("first".into()),
-        },
-        Operation::DeleteTag { name: "v1".into() },
-        Operation::DeleteBranch {
-            name: "side".into(),
-        },
-        Operation::CherryPick {
-            commit: side,
-            is_merge: false,
-        },
-        Operation::Revert {
-            commit: base,
-            is_merge: false,
-        },
-        Operation::Rebase {
-            onto: "main".into(),
-        },
-        Operation::Checkout { commit: base },
-        Operation::Switch {
-            branch: "main".into(),
-        },
-        Operation::Merge {
-            branch: "here".into(),
-        },
-        Operation::Reset {
-            to: base,
-            mode: ResetMode::Hard,
-        },
-        Operation::Merge {
-            branch: "here".into(),
-        },
-        Operation::Reset {
-            to: base,
-            mode: ResetMode::Mixed,
-        },
-    ];
+    there_and_back(
+        &f,
+        &[
+            Operation::Switch {
+                branch: "side".into(),
+            },
+            Operation::CreateBranch {
+                name: "here".into(),
+                at: main,
+                switch: false,
+            },
+            Operation::CreateBranch {
+                name: "there".into(),
+                at: base,
+                switch: true,
+            },
+            Operation::RenameBranch {
+                from: "there".into(),
+                to: "renamed".into(),
+            },
+            Operation::CreateTag {
+                name: "v1".into(),
+                at: base,
+                message: Some("first".into()),
+            },
+            Operation::DeleteTag { name: "v1".into() },
+            Operation::DeleteBranch {
+                name: "side".into(),
+            },
+            Operation::CherryPick {
+                commit: side,
+                is_merge: false,
+            },
+            Operation::Revert {
+                commit: base,
+                is_merge: false,
+            },
+            Operation::Rebase {
+                onto: "main".into(),
+            },
+        ],
+    );
+}
+
+#[test]
+fn every_move_of_the_branch_can_be_undone_and_redone() {
+    let f = forked();
+    let base = f.id("main~1");
+    f.git(["branch", "here", "main"]);
+    f.git(["switch", "side"]);
+    f.git(["rebase", "main"]);
+    there_and_back(
+        &f,
+        &[
+            Operation::Checkout { commit: base },
+            Operation::Switch {
+                branch: "main".into(),
+            },
+            Operation::Merge {
+                branch: "here".into(),
+            },
+            Operation::Reset {
+                to: base,
+                mode: ResetMode::Hard,
+            },
+            Operation::Merge {
+                branch: "here".into(),
+            },
+            Operation::Reset {
+                to: base,
+                mode: ResetMode::Mixed,
+            },
+        ],
+    );
+}
+
+/// `here` is where `main` is, so the first merge finds nothing to do.
+fn has_idle(operations: &[Operation]) -> bool {
+    let is_merge = |operation: &Operation| matches!(operation, Operation::Merge { .. });
+    operations.iter().any(is_merge)
+}
+
+/// Does all of it, and then goes back and forth twice.
+fn there_and_back(f: &Fixture, operations: &[Operation]) {
     let mut journal = Journal::default();
     let mut states = vec![f.state()];
-    for operation in &operations {
+    for operation in operations {
         // Merging what is already there moves nothing, so there is nothing to undo.
         if matches!(
             f.repo().perform(operation).map(|outcome| match outcome {
@@ -109,8 +136,8 @@ fn every_local_operation_can_be_undone_and_redone() {
     }
     assert_eq!(
         states.len(),
-        operations.len(),
-        "one merge is expected to do nothing"
+        operations.len() + usize::from(!has_idle(operations)),
+        "only the merge of what is there already does nothing"
     );
 
     for round in 0..2 {
@@ -236,7 +263,7 @@ fn a_conflict_pauses_the_merge_and_is_not_an_error() {
 }
 
 #[test]
-fn a_push_publishes_the_branch_and_leaves_nothing_to_undo() {
+fn a_push_publishes_the_branch() {
     let server = tempfile::tempdir().unwrap();
     GitCommand::new(["init", "--bare", "-b", "main"])
         .run(server.path())
@@ -246,7 +273,7 @@ fn a_push_publishes_the_branch_and_leaves_nothing_to_undo() {
     let push = Operation::push("origin", "main");
     assert!(matches!(
         f.repo().perform(&push).unwrap(),
-        Outcome::Done(None)
+        Outcome::Done(Some(_))
     ));
     assert_eq!(f.id("origin/main"), f.id("main"));
 
@@ -301,7 +328,7 @@ fn risks_name_exactly_what_would_be_lost() {
         repo.risks(&reset(ResetMode::Hard)).unwrap(),
         [
             Risk::LosesCommits { count: 1 },
-            Risk::LosesChanges { files: 1 }
+            Risk::DiscardsChanges { files: 1 }
         ]
     );
     assert_eq!(

@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::{GitCommand, Refs, Repo, Step, Stop, Unfinished, journal::Rewind};
+use crate::{
+    GitCommand, Repo, Step, Stop,
+    journal::{Kind, Moment, Pair, Rewind, ServerMove},
+};
 
 /// So much is kept of a command that only prints. Then it is stopped.
 const PRINTED: usize = 2 << 20;
@@ -42,10 +45,10 @@ pub struct Answer {
     pub was_cut: bool,
     /// The end of what it said.
     pub said: Vec<u8>,
-    /// Moved names, to be taken back.
+    /// What has changed, to be taken back.
     pub steps: Vec<Step>,
-    /// Set while Git waits for the user, usually with conflicts.
-    pub unfinished: Option<Unfinished>,
+    /// Git waits for the user, usually with conflicts.
+    pub is_paused: bool,
 }
 
 impl Answer {
@@ -212,44 +215,45 @@ fn asks(words: &[String]) -> Option<&'static str> {
     }
 }
 
+/// What disappears, and whether undo brings it back.
 fn loss(words: &[String]) -> Option<&'static str> {
+    const CHANGES: &str = "All uncommitted changes will be gone. Undo brings them back.";
+    const FILES: &str = "The changes in these files will be gone. Undo brings them back.";
     let (name, args) = command(words)?;
     let first = args.first().map_or("", |arg| &**arg);
     match name {
-        "reset" if has(args, &["--hard"]) => Some("All uncommitted changes will be lost."),
+        "reset" if has(args, &["--hard"]) => Some(CHANGES),
         "clean" if has(args, &["-f", "--force"]) && !has(args, &["-n", "--dry-run"]) => {
-            Some("Files that Git does not know will be deleted for good.")
+            Some(if has(args, &["-x", "-X"]) {
+                "Ignored files will be deleted for good."
+            } else {
+                "Files that Git does not know will be deleted. Undo brings them back."
+            })
         }
-        "checkout" if has(args, &["-f", "--force"]) => {
-            Some("All uncommitted changes will be lost.")
-        }
-        "checkout" if args.iter().any(|arg| arg == "--" || arg == ".") => {
-            Some("The changes in these files will be lost.")
-        }
-        "switch" if has(args, &["-f", "--force", "--discard-changes"]) => {
-            Some("All uncommitted changes will be lost.")
-        }
+        "checkout" if has(args, &["-f", "--force"]) => Some(CHANGES),
+        "checkout" if args.iter().any(|arg| arg == "--" || arg == ".") => Some(FILES),
+        "switch" if has(args, &["-f", "--force", "--discard-changes"]) => Some(CHANGES),
         "restore" if !has(args, &["-S", "--staged"]) || has(args, &["-W", "--worktree"]) => {
-            Some("The changes in these files will be lost.")
+            Some(FILES)
         }
-        "rm" if has(args, &["-f", "--force"]) => Some("The changes in these files will be lost."),
+        "rm" if has(args, &["-f", "--force"]) => Some(FILES),
         "stash" if first == "drop" || first == "clear" => {
-            Some("Stashed changes will be deleted for good.")
+            Some("Stashed changes will be gone. Undo brings them back.")
         }
         "push" if has(args, &["-d", "--delete", "--mirror", "--prune"]) => {
-            Some("Branches or tags will be deleted on the server. Undo cannot bring them back.")
+            Some("Branches or tags will disappear for everybody who uses this server.")
         }
         "push"
             if has(args, &["-f", "--force", "--force-with-lease"])
                 || args.iter().any(|arg| arg.starts_with('+')) =>
         {
-            Some("Commits on the server will be replaced. Undo cannot bring them back.")
+            Some("Commits on the server will be replaced.")
         }
         "reflog" if first == "expire" || first == "delete" => {
             Some("Commits without a branch will not be found any more.")
         }
         "gc" | "prune" if name == "prune" || has(args, &["--prune"]) => {
-            Some("Commits without a branch will be deleted for good.")
+            Some("Commits without a branch will be deleted for good, and undo needs them.")
         }
         _ => None,
     }
@@ -275,14 +279,22 @@ fn only_prints(name: &str) -> bool {
     )
 }
 
-/// How far the undo of a command goes back.
-fn rewind(name: &str, args: &[String]) -> Rewind {
+/// Files that are not committed stay as they are, whatever comes after these.
+fn leaves_files(name: &str, args: &[String]) -> bool {
     match name {
-        "commit" => Rewind::Name,
-        "reset" if has(args, &["--soft"]) => Rewind::Name,
-        "reset" if !has(args, &["--hard", "--keep", "--merge"]) => Rewind::Index,
-        _ => Rewind::Files,
+        "switch" => !has(
+            args,
+            &["-f", "--force", "--discard-changes", "-m", "--merge"],
+        ),
+        "commit" | "status" | "fetch" | "push" | "branch" | "tag" | "config" | "remote" | "gc"
+        | "describe" | "rev-parse" | "for-each-ref" | "help" | "version" | "" => true,
+        name => only_prints(name),
     }
+}
+
+/// These only make commits when nothing goes wrong.
+fn only_commits(name: &str) -> bool {
+    matches!(name, "merge" | "rebase" | "cherry-pick" | "revert" | "pull")
 }
 
 impl Repo {
@@ -291,7 +303,6 @@ impl Repo {
     pub fn type_in(
         &self,
         typed: &Typed,
-        mut unfinished: Option<Unfinished>,
         columns: usize,
         stop: &Stop,
         say: &mut dyn FnMut(&[u8]),
@@ -299,20 +310,13 @@ impl Repo {
         let mut answer = Answer::default();
         for words in &typed.commands {
             let title = GitCommand::new(words).to_string();
-            let done = self.type_one(
-                words,
-                title,
-                unfinished.take(),
-                columns,
-                stop,
-                &mut |text| {
-                    answer.said.extend_from_slice(text);
-                    let surplus = answer.said.len().saturating_sub(TAIL);
-                    answer.said.drain(..surplus);
-                    say(text);
-                },
-            );
-            let (end, step, left) = match done {
+            let done = self.type_one(words, title, columns, stop, &mut |text| {
+                answer.said.extend_from_slice(text);
+                let surplus = answer.said.len().saturating_sub(TAIL);
+                answer.said.drain(..surplus);
+                say(text);
+            });
+            let (end, step) = match done {
                 Ok(done) => done,
                 Err(error) => {
                     let said = format!("{error}\n");
@@ -326,12 +330,11 @@ impl Repo {
             answer.was_stopped = end.was_stopped;
             answer.was_cut = end.was_cut;
             answer.steps.extend(step);
-            unfinished = left;
             if !answer.is_success() {
                 break;
             }
         }
-        answer.unfinished = unfinished;
+        answer.is_paused = self.progress().is_some();
         answer
     }
 
@@ -339,18 +342,16 @@ impl Repo {
         &self,
         words: &[String],
         title: String,
-        unfinished: Option<Unfinished>,
         columns: usize,
         stop: &Stop,
         say: &mut dyn FnMut(&[u8]),
-    ) -> crate::Result<(crate::command::End, Option<Step>, Option<Unfinished>)> {
+    ) -> crate::Result<(crate::command::End, Option<Step>)> {
         let real = self.without_alias(words);
         let (name, args) = command(real.as_deref().unwrap_or(words)).unwrap_or(("", &[]));
         let was_paused = self.progress().is_some();
-        let before: Refs = self.refs()?;
-        let mut unfinished = unfinished
-            .filter(|_| was_paused)
-            .unwrap_or(Unfinished { title, before });
+        let prints = only_prints(name) || name == "status";
+        let is_deep = !prints && (was_paused || !leaves_files(name, args));
+        let before = self.moment(is_deep)?;
         let mut run = words.to_vec();
         // Without a terminal Git keeps quiet about how far it is.
         if matches!(name, "fetch" | "pull" | "push")
@@ -362,25 +363,52 @@ impl Repo {
         }
         let limit = only_prints(name).then_some(PRINTED);
         let end = GitCommand::new(run).stream(&self.root(), columns, limit, stop, say)?;
-        let after = self.refs()?;
-        if self.progress().is_some() {
-            return Ok((end, None, Some(unfinished)));
-        }
-        // Tags that came from the server are not the work of the user.
-        if matches!(name, "fetch" | "pull" | "remote") {
-            unfinished.before.tags.clone_from(&after.tags);
-        }
-        // An alias for the shell can do anything, and nobody knows how far to go back.
-        if name.starts_with('!') {
-            return Ok((end, None, None));
-        }
-        let rewind = if was_paused {
-            Rewind::Files
-        } else {
-            rewind(name, args)
+        let ends = has(args, &["--abort", "--quit"]);
+        let kind = Kind {
+            rewind: match name {
+                "commit" => Rewind::Name,
+                _ => Rewind::Files,
+            },
+            // Tags that came from the server are not the work of the user.
+            has_tags: !matches!(name, "fetch" | "pull" | "remote"),
+            has_remotes: name == "remote",
+            finishes: !ends && (name == "commit" || only_commits(name)),
+            server: if name == "push" {
+                self.moved_on_server(&before)?
+            } else {
+                Vec::new()
+            },
         };
-        let step = Step::between(unfinished.title, rewind, unfinished.before, after);
-        Ok((end, step, None))
+        let is_deep = was_paused || !only_commits(name);
+        let step = self.step(title, kind, before, is_deep)?;
+        Ok((end, step.map(|step| *step)))
+    }
+
+    /// Branches on servers that are not where they were. New ones are left out: without having
+    /// fetched them nobody knows whether they are really new.
+    fn moved_on_server(&self, before: &Moment) -> crate::Result<Vec<ServerMove>> {
+        let after = self.refs()?.remotes;
+        let servers = self.remotes()?;
+        let moves = before.refs.remotes.iter().filter_map(|old| {
+            let new = after.iter().find(|new| new.name == old.name);
+            let new = new.map(|new| new.id);
+            if new == Some(old.id) {
+                return None;
+            }
+            let (remote, branch) = servers.iter().find_map(|(remote, _)| {
+                let branch = old.name.strip_prefix(&**remote)?.strip_prefix('/')?;
+                Some((remote, branch))
+            })?;
+            Some(ServerMove {
+                remote: remote.clone(),
+                name: format!("refs/heads/{branch}"),
+                at: Pair {
+                    before: Some(old.id),
+                    after: new,
+                },
+            })
+        });
+        Ok(moves.collect())
     }
 
     /// What an alias stands for. `None` when it is none.
@@ -466,6 +494,7 @@ mod tests {
         for line in [
             "reset --hard HEAD~1",
             "clean -fd",
+            "clean -fdx",
             "checkout -- a",
             "checkout .",
             "restore a",
@@ -475,11 +504,12 @@ mod tests {
             "stash drop",
             "-C . reset --hard",
             "status && stash clear",
+            "-C . reflog expire --all",
+            "status && gc --prune=now",
         ] {
             assert!(Typed::parse(line).unwrap().loss().is_some(), "{line}");
         }
         for line in [
-            "reset HEAD~1",
             "clean -nfd",
             "checkout main",
             "restore --staged a",

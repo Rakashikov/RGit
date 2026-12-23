@@ -16,6 +16,7 @@ mod credential;
 mod details;
 mod diff;
 mod error;
+mod hex;
 mod history;
 mod index;
 mod journal;
@@ -28,6 +29,7 @@ mod statistics;
 mod status;
 mod tree;
 mod typed;
+mod undo;
 
 /// Seconds east of UTC on this computer, now.
 pub fn local_offset() -> i32 {
@@ -44,7 +46,7 @@ pub use diff::{Comparison, FileChange, FileDiff, Hunk, Line, LineKind};
 pub use error::{Error, Result};
 pub use gix::ObjectId;
 pub use history::{Commit, PAGE_ROWS, Page};
-pub use journal::{Journal, Step, Unfinished};
+pub use journal::{Journal, Step};
 pub use operation::{Operation, Planned, PlannedAction, Progress, ResetMode, StageLines};
 pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream};
 pub use repo::{Divergence, Outcome, Repo};

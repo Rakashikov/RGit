@@ -13,6 +13,8 @@ use crate::{Error, Result};
 pub struct GitCommand {
     args: Vec<String>,
     input: Option<Vec<u8>>,
+    /// Variables for this call only.
+    env: Vec<(&'static str, String)>,
 }
 
 /// Ends a command that runs on another thread.
@@ -107,6 +109,7 @@ impl GitCommand {
         Self {
             args: args.into_iter().map(Into::into).collect(),
             input: None,
+            env: Vec::new(),
         }
     }
 
@@ -131,6 +134,12 @@ impl GitCommand {
     #[must_use]
     pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
         self.input = Some(input.into());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn env(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.env.push((name, value.into()));
         self
     }
 
@@ -265,7 +274,8 @@ impl GitCommand {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true")
             // Messages do not depend on the system language.
-            .env("LC_ALL", "C");
+            .env("LC_ALL", "C")
+            .envs(self.env.iter().map(|(name, value)| (name, value)));
         without_window(&mut git);
         git
     }

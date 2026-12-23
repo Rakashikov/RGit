@@ -17,7 +17,7 @@ const NO_MODE: &str = "100644";
 
 impl Repo {
     /// The index as a tree. `None` while it has conflicts: then there is no such tree.
-    fn index_tree(&self) -> Result<Option<ObjectId>> {
+    pub(crate) fn index_tree(&self) -> Result<Option<ObjectId>> {
         match GitCommand::new(["write-tree"]).run(&self.root()) {
             Ok(output) => Ok(id(&output)),
             Err(Error::Command { .. }) => Ok(None),
@@ -25,8 +25,12 @@ impl Repo {
         }
     }
 
-    pub(crate) fn perform_on_files(&self, operation: &Operation) -> Result<Option<Step>> {
-        let before = self.index_tree()?;
+    /// `before` is the index as a tree, when it can be one. Only then there is a step.
+    pub(crate) fn perform_on_files(
+        &self,
+        operation: &Operation,
+        before: Option<ObjectId>,
+    ) -> Result<Option<Step>> {
         let mut files = None;
         match operation {
             Operation::StageLines(lines) => self.stage_lines(lines)?,
@@ -84,7 +88,8 @@ impl Repo {
         let trees = before
             .zip(self.index_tree()?)
             .map(|(before, after)| Trees { before, after });
-        Ok(trees.and_then(|trees| Step::of_files(operation, trees, files)))
+        let is_paused = self.progress().is_some();
+        Ok(trees.and_then(|trees| Step::of_files(operation, trees, files, is_paused)))
     }
 
     pub(crate) fn revert_files(&self, trees: &Trees, files: Option<&Files>) -> Result<()> {
@@ -242,6 +247,6 @@ impl Repo {
     }
 }
 
-fn id(output: &[u8]) -> Option<ObjectId> {
+pub(crate) fn id(output: &[u8]) -> Option<ObjectId> {
     std::str::from_utf8(output).ok()?.trim().parse().ok()
 }

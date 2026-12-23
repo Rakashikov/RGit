@@ -17,8 +17,9 @@ use gpui_kit::{
 use rgit::{
     actions::{
         self, Browse, CheckForUpdates, FindInHistory, GoToChanges, Highlight, HighlightAuthor,
-        NextOfAuthor, Perform, PushWithTags, Redo, SelectNext, SelectPrevious, ShowLog,
+        NextOfAuthor, Perform, PushWithTags, Redo, RedoSteps, SelectNext, SelectPrevious, ShowLog,
         ToggleExplorer, ToggleFile, ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo,
+        UndoSteps,
     },
     commands::{self, End},
     diff::FileView,
@@ -204,6 +205,82 @@ async fn an_operation_runs_and_is_undone_and_redone(cx: &mut TestAppContext) {
     assert_eq!(f.git(["branch", "--show-current"]), "main");
     f.dispatch(Redo, cx);
     assert_eq!(f.git(["branch", "--show-current"]), "side");
+}
+
+fn undoable(f: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        let steps = f.repository(cx).journal().undoable();
+        steps.map(|step| step.title().to_owned()).collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn several_steps_are_undone_at_once_after_a_restart(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    let names = f.git(["for-each-ref"]);
+    let at = f.git(["rev-parse", "HEAD"]).parse().unwrap();
+    let new = |name: &str| {
+        let (name, switch) = (name.to_owned(), false);
+        Perform(Operation::CreateBranch { name, at, switch })
+    };
+    f.dispatch(new("one"), cx);
+    f.dispatch(new("two"), cx);
+    f.dispatch(new("three"), cx);
+    let f = f.restart(&file, cx).await;
+    assert_eq!(undoable(&f, cx).len(), 3);
+    f.dispatch(UndoSteps(2), cx);
+    assert_eq!(
+        f.git(["branch", "--list", "one", "two", "three"]).trim(),
+        "one"
+    );
+    f.dispatch(RedoSteps(2), cx);
+    assert_eq!(undoable(&f, cx).len(), 3);
+    f.dispatch(UndoSteps(3), cx);
+    assert_eq!(f.git(["for-each-ref"]), names);
+}
+
+#[gpui_kit::test]
+async fn the_undo_of_a_push_asks_about_the_server(cx: &mut TestAppContext) {
+    let server = tempfile::tempdir().unwrap();
+    git(server.path(), ["init", "--bare", "-b", "main"]);
+    let dir = repository();
+    git(
+        dir.path(),
+        ["remote", "add", "origin", server.path().to_str().unwrap()],
+    );
+    git(dir.path(), ["push", "-u", "origin", "main"]);
+    let pushed = git(server.path(), ["rev-parse", "main"]);
+    let f = Fixture::open(dir, cx).await;
+    let id = f.git(["rev-parse", "HEAD"]).parse().unwrap();
+    f.dispatch(
+        Perform(Operation::CreateBranch {
+            name: "one".into(),
+            at: id,
+            switch: false,
+        }),
+        cx,
+    );
+    f.git(["commit", "--allow-empty", "-m", "third"]);
+    f.dispatch(actions::Refresh, cx);
+    f.dispatch(actions::Push, cx);
+    let head = f.git(["rev-parse", "HEAD"]);
+    let there = || git(server.path(), ["rev-parse", "main"]);
+    assert_eq!(there(), head);
+
+    f.dispatch(Undo, cx);
+    assert_eq!(there(), head, "nothing happens before the answer");
+    f.in_window(cx, |window, cx| window.click("change", cx));
+    assert_eq!(there(), pushed);
+    f.dispatch(Redo, cx);
+    f.in_window(cx, |window, cx| window.click("change", cx));
+    assert_eq!(there(), head);
+
+    f.dispatch(Undo, cx);
+    f.in_window(cx, |window, cx| window.click("leave", cx));
+    assert_eq!(there(), head);
+    assert_eq!(undoable(&f, cx), ["Create one"]);
 }
 
 #[gpui_kit::test]
@@ -1454,6 +1531,8 @@ async fn a_command_that_loses_work_wants_enter_twice(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
     f.in_window(cx, |window, cx| window.press("enter", cx));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    f.dispatch(Undo, cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
 }
 
 #[gpui_kit::test]

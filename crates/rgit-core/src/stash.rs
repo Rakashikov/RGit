@@ -3,11 +3,12 @@ use gix::{ObjectId, bstr::ByteSlice as _};
 use crate::{Repo, Result, error::read};
 
 /// Changes that were put aside.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stash {
     /// Its place in the list. Changes when another one is added or dropped, so [`Stash::id`] is
     /// checked before anything happens.
     pub index: usize,
+    #[serde(with = "crate::hex")]
     pub id: ObjectId,
     pub message: String,
     pub time: i64,

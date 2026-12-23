@@ -57,6 +57,13 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - The button keeps its width, so nothing beside it moves (`controls::word`). Tools in a bar are as wide as
   what is in them, with the same space around it: a reserved width looks like a mistake. Capital letters in a message do not switch it.
 
+## Undo
+
+- The button takes back the last step. The arrow beside it lists all steps with their age: a click takes back everything
+  down to that one, or does it again.
+- What was pushed is on the server, where others see it. The question has three answers: cancel, leave the server, change
+  the server.
+
 ## Nothing jumps
 
 - Pointing at something changes colour, never size, weight or place.

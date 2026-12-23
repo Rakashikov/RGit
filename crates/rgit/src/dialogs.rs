@@ -366,6 +366,60 @@ pub fn confirm_text(
     });
 }
 
+/// Others may have seen what is on a server, so taking it back there is a decision of its own.
+/// `answer` gets whether the servers stay as they are. Doing something again has no such choice.
+pub fn confirm_on_server(
+    title: String,
+    text: String,
+    can_leave: bool,
+    answer: impl Fn(bool, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let answer = Rc::new(answer);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (leave, change) = (answer.clone(), answer.clone());
+        dialog
+            .title(title.clone())
+            .w(theme::DIALOG_WIDTH)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.clone()),
+            )
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        controls::action("cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .when(can_leave, |footer| {
+                        footer.child(
+                            controls::action("leave")
+                                .label("Leave the Server")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    leave(true, window, cx);
+                                }),
+                        )
+                    })
+                    .child(
+                        controls::action("change")
+                            .danger()
+                            .label("Change the Server")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                change(false, window, cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 /// The plan of an interactive rebase, newest commit on top as in the history.
 pub struct Plan {
     base: Option<ObjectId>,

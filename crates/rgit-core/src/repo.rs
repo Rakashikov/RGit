@@ -6,9 +6,12 @@ use std::{
 use gix::{ObjectId, bstr::ByteSlice as _, remote::Direction};
 
 use crate::{
-    Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch,
-    ResetMode, Result, Status, Step, Tag, Unfinished, Upstream, diff::count_untracked, error::read,
-    journal::Rewind, operation::apply_stash,
+    Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch, Result,
+    Status, Step, Tag, Upstream,
+    diff::count_untracked,
+    error::read,
+    journal::{Kind, Moment, Pair, Rewind, ServerMove},
+    operation::apply_stash,
 };
 
 /// New files whose lines are counted. More of them are usually a folder that should be ignored.
@@ -32,12 +35,12 @@ pub struct Divergence {
 /// What a finished [`Operation`] left behind.
 #[derive(Debug)]
 pub enum Outcome {
-    /// `None` when no local name moved, as after a push: there is nothing to take back.
+    /// `None` when nothing has changed: there is nothing to take back.
     Done(Option<Box<Step>>),
     /// Git stopped half-way and waits for the user, usually to resolve conflicts.
     Paused {
         said: String,
-        unfinished: Unfinished,
+        step: Option<Box<Step>>,
     },
 }
 
@@ -227,23 +230,31 @@ impl Repo {
 
     /// Runs `operation`. Ask [`Repo::risks`] first, and never run two at the same time.
     pub fn perform(&self, operation: &Operation) -> Result<Outcome> {
-        self.resume(operation, None)
-    }
-
-    /// Like [`Repo::perform`] for an operation that may finish what `unfinished` has begun.
-    pub fn resume(&self, operation: &Operation, unfinished: Option<Unfinished>) -> Result<Outcome> {
+        // It moves no name of the user, only those of the server.
+        if *operation == Operation::Fetch {
+            for command in operation.commands()? {
+                command.run(&self.root())?;
+            }
+            return Ok(Outcome::Done(None));
+        }
+        let was_paused = self.progress().is_some();
         if operation.is_about_files() {
-            return Ok(Outcome::Done(
-                self.perform_on_files(operation)?.map(Box::new),
-            ));
+            // The usual case, and the quick one. With conflicts there is no such tree.
+            if let Some(tree) = self.index_tree()? {
+                let step = self.perform_on_files(operation, Some(tree))?;
+                return Ok(Outcome::Done(step.map(Box::new)));
+            }
+            let before = self.moment(true)?;
+            self.perform_on_files(operation, None)?;
+            return Ok(Outcome::Done(self.step(
+                operation.title(),
+                Kind::default(),
+                before,
+                true,
+            )?));
         }
         let commands = operation.commands()?;
-        let refs = self.refs()?;
-        let was_paused = self.progress().is_some();
-        let mut unfinished = unfinished.filter(|_| was_paused).unwrap_or(Unfinished {
-            title: operation.title(),
-            before: refs,
-        });
+        let before = self.moment(was_paused || operation.touches_files())?;
         match operation {
             Operation::Rearrange { plan, .. } => self.write_plan(plan)?,
             Operation::Settle {
@@ -252,13 +263,30 @@ impl Repo {
                 choices,
             } => self.settle(path, *seen, choices)?,
             Operation::ApplyStash { index, id, .. } | Operation::DropStash { index, id }
-                if self.stashes()?.get(*index).map(|stash| stash.id) != Some(*id) =>
+                if before.refs.stashes.get(*index).map(|stash| stash.id) != Some(*id) =>
             {
                 return Err(Error::Outdated);
             }
             _ => {}
         }
         let goes_on = matches!(operation, Operation::Continue(_) | Operation::Skip(_));
+        let mut kind = Kind {
+            rewind: match operation {
+                Operation::Commit { .. } => Rewind::Name,
+                _ => Rewind::Files,
+            },
+            has_tags: !matches!(
+                operation,
+                Operation::Pull { .. } | Operation::AddRemote { .. }
+            ),
+            has_remotes: matches!(
+                operation,
+                Operation::AddRemote { .. } | Operation::RemoveRemote { .. }
+            ),
+            finishes: goes_on || matches!(operation, Operation::Commit { .. }),
+            server: Vec::new(),
+        };
+        let is_deep = was_paused || !operation.only_commits();
         for command in commands {
             let mut result = command.run(&self.root());
             // What was staged does not fit into this index any more. The files still may.
@@ -268,49 +296,82 @@ impl Repo {
             {
                 result = apply_stash(*index, *drop, &[]).run(&self.root());
             }
-            // Tags that came from the server are not the work of the user: undo leaves them alone.
-            if matches!(operation, Operation::Pull { .. }) {
-                unfinished.before.tags = self.refs()?.tags;
-            }
-            if let Err(error) = result {
-                let Error::Command { said, .. } = &error else {
-                    return Err(error);
-                };
-                let is_waiting = self.progress().is_some()
-                    && (!was_paused || goes_on && self.has_conflicts()?);
-                // A stash that does not fit leaves conflicts without a state of its own.
-                let is_stash =
-                    matches!(operation, Operation::ApplyStash { .. }) && self.has_conflicts()?;
-                if is_waiting || is_stash {
-                    let said = said.clone();
-                    return Ok(Outcome::Paused { said, unfinished });
+            match result {
+                Ok(said) => {
+                    if let Operation::Push { remote, .. }
+                    | Operation::PushTag { remote, .. }
+                    | Operation::DeleteRemoteBranch { remote, .. } = operation
+                    {
+                        kind.server
+                            .extend(self.pushed(remote, &said, &before.refs.remotes));
+                    }
                 }
-                return Err(error);
+                Err(Error::Command { said, command }) => {
+                    let is_waiting = self.progress().is_some()
+                        && (!was_paused || goes_on && self.has_conflicts()?);
+                    // A stash that does not fit leaves conflicts without a state of its own.
+                    let is_stash = matches!(operation, Operation::ApplyStash { .. })
+                        && self.has_conflicts()?;
+                    if is_waiting || is_stash {
+                        let step = self.step(operation.title(), kind, before, true)?;
+                        return Ok(Outcome::Paused { said, step });
+                    }
+                    return Err(Error::Command { said, command });
+                }
+                Err(error) => return Err(error),
             }
         }
-        // Reading from a server moves none of the user's names, but it may bring tags.
-        let is_step = !matches!(
-            operation,
-            Operation::Abort(_) | Operation::Fetch | Operation::AddRemote { .. }
-        );
-        if self.progress().is_some() || !is_step {
-            return Ok(Outcome::Done(None));
-        }
-        let rewind = match operation {
-            Operation::Commit { .. } if !was_paused => Rewind::Name,
-            Operation::Reset {
-                mode: ResetMode::Soft,
-                ..
-            } => Rewind::Name,
-            Operation::Reset {
-                mode: ResetMode::Mixed,
-                ..
-            } => Rewind::Index,
-            _ => Rewind::Files,
+        let step = self.step(operation.title(), kind, before, is_deep)?;
+        Ok(Outcome::Done(step))
+    }
+
+    /// The way back from now to `before`. Files are only compared when they may have changed.
+    pub(crate) fn step(
+        &self,
+        title: String,
+        kind: Kind,
+        before: Moment,
+        is_deep: bool,
+    ) -> Result<Option<Box<Step>>> {
+        let is_deep = before.state.is_some()
+            && (is_deep || self.progress().is_some() || self.has_conflicts()?);
+        let after = self.moment(is_deep)?;
+        Ok(Step::between(title, kind, before, after).map(Box::new))
+    }
+
+    /// What a push has moved, from what `git push --porcelain` says about each name.
+    fn pushed(&self, remote: &str, said: &[u8], known: &[RemoteBranch]) -> Vec<ServerMove> {
+        let repo = self.gix();
+        let find = |name: &str| {
+            let id = repo.rev_parse_single(name).ok()?;
+            Some(id.detach())
         };
-        let Unfinished { title, before } = unfinished;
-        let step = Step::between(title, rewind, before, self.refs()?);
-        Ok(Outcome::Done(step.map(Box::new)))
+        let said = String::from_utf8_lossy(said);
+        let moves = said.lines().filter_map(|line| {
+            let mut columns = line.split('\t');
+            let (flag, names, summary) = (columns.next()?, columns.next()?, columns.next()?);
+            let (from, name) = names.split_once(':')?;
+            let (before, after) = match flag {
+                "*" => (None, Some(find(from)?)),
+                " " | "+" => {
+                    let (old, _) = summary.split_once("..")?;
+                    (Some(find(old)?), Some(find(from)?))
+                }
+                "-" => {
+                    let branch = name.strip_prefix("refs/heads/")?;
+                    let branch = format!("{remote}/{branch}");
+                    let known = known.iter().find(|known| known.name == branch)?;
+                    (Some(known.id), None)
+                }
+                _ => return None,
+            };
+            Some(ServerMove {
+                remote: remote.to_owned(),
+                name: name.to_owned(),
+                at: Pair { before, after },
+            })
+        });
+        moves.collect()
     }
 
     /// What Git has begun and not finished.
@@ -334,11 +395,6 @@ impl Repo {
         let lines = text.lines().filter(|line| !line.starts_with('#'));
         let message = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
         Some(message).filter(|message| !message.is_empty())
-    }
-
-    fn has_conflicts(&self) -> Result<bool> {
-        let command = GitCommand::new(["ls-files", "--unmerged"]);
-        Ok(!command.run(&self.root())?.is_empty())
     }
 
     /// The commits from `first` to `HEAD`, oldest first, if they form a line.
@@ -439,17 +495,5 @@ impl Repo {
             .arg(into.to_string_lossy())
             .run(parent)?;
         Self::discover(into)
-    }
-
-    /// Takes `step` back, or returns [`Error::Outdated`] and changes nothing when the repository
-    /// is not where the step has left it.
-    pub fn revert(&self, step: &Step) -> Result<()> {
-        if let Some((index, files)) = step.about_files() {
-            return self.revert_files(index, files);
-        }
-        for command in step.revert_commands(&self.refs()?)? {
-            command.run(&self.root())?;
-        }
-        Ok(())
     }
 }

@@ -54,6 +54,16 @@ pub enum Question {
     Confirm(Operation),
 }
 
+/// Takes back so many steps, the newest first.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct UndoSteps(pub usize);
+
+/// Does so many steps again that were taken back.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct RedoSteps(pub usize);
+
 /// Compares two commits, named the way the user chose them.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
