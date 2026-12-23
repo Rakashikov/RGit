@@ -16,10 +16,11 @@ use crate::{
         AddRemote, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
         ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository, NewTagHere,
         OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh,
-        ShowFiles, ShowGit, ShowLog, ShowSettings, ShowShortcuts, ShowSummary, StashAll,
-        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        ToggleTerminal, Undo,
+        SearchFiles, SearchNames, SearchText, ShowFiles, ShowGit, ShowLog, ShowSettings,
+        ShowShortcuts, ShowSummary, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
+        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal, Undo,
     },
+    clashes,
     project::Project,
     repository::folder_name,
     session, spotlight, theme,
@@ -46,9 +47,12 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
         let repository = project.repository().read(cx);
         if let Some(refs) = repository.refs() {
             let current = refs.head.branch();
-            let others = refs.branches.iter().map(|branch| branch.name.clone());
-            let others: Vec<_> = others.filter(|name| current != Some(name)).collect();
-            let switch = others.iter().map(|name| {
+            let others = refs.branches.iter();
+            let others = others.filter(|branch| current != Some(&branch.name));
+            let others: Vec<_> = others
+                .map(|branch| (branch.name.clone(), branch.id))
+                .collect();
+            let switch = others.iter().map(|(name, _)| {
                 let branch = name.clone();
                 entry(
                     format!("Switch to {name}"),
@@ -57,10 +61,11 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
                 )
             });
             groups.push(("Switch branch", switch.collect()));
-            let merge = others.iter().map(|name| {
+            let merge = others.iter().map(|(name, id)| {
                 let branch = name.clone();
+                let count = repository.clashes(*id).len();
                 entry(
-                    format!("Merge {name}"),
+                    clashes::told(format!("Merge {name}"), count),
                     IconName::GitMerge,
                     Perform(Operation::Merge { branch }),
                 )
@@ -147,6 +152,9 @@ fn commands() -> Vec<Entry> {
         entry("Files of the commit", IconName::Files, ShowFiles),
         entry("Summary of the project", IconName::ChartColumn, ShowSummary),
         entry("Find in history", IconName::Search, FindInHistory),
+        entry("Go to a class or function", IconName::Braces, SearchNames),
+        entry("Go to a file", IconName::FileSearch, SearchFiles),
+        entry("Search text in all files", IconName::TextSearch, SearchText),
         entry(
             "Go to uncommitted changes",
             IconName::CircleDashed,
@@ -161,6 +169,11 @@ fn commands() -> Vec<Entry> {
             "Diff in one or two columns",
             IconName::Columns2,
             ToggleSplit,
+        ),
+        entry(
+            "Hide or show changes of spaces",
+            IconName::Pilcrow,
+            ToggleSpaces,
         ),
         entry(
             "Local changes on their own page or below the graph",

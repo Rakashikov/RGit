@@ -40,8 +40,8 @@ use crate::{
         Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame,
         ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette,
         ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer,
-        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        ToggleSummary, ToggleTerminal, TrustFolder, Undo, UndoSteps,
+        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSpaces,
+        ToggleSplit, ToggleSummary, ToggleTerminal, TrustFolder, Undo, UndoSteps,
     },
     command_history, commands, controls,
     dialogs::{self, Field, Questions},
@@ -53,6 +53,7 @@ use crate::{
     project::Project,
     rail::Screen,
     repository::{self, folder_name},
+    search::Mode,
     session, settings,
     start::{Start, commits},
     state::WindowPlace,
@@ -1092,6 +1093,11 @@ impl Render for Workspace {
                     None => palette::open(None, window, cx),
                 }
             }))
+            .on_action(cx.listener(|_, _: &ToggleSpaces, _, cx| {
+                session::update(cx, |session| {
+                    session.settings.hides_spaces = !session.settings.hides_spaces;
+                });
+            }))
             .on_action(cx.listener(|_, _: &ToggleSplit, _, cx| {
                 session::update(cx, |session| {
                     session.settings.split_diff = !session.settings.split_diff;
@@ -1108,6 +1114,19 @@ impl Render for Workspace {
         let root = forward!(root, cx, {
             Perform => |project, action, window, cx| project.perform(action, window, cx),
             Ask => |project, action, window, cx| project.ask(action, window, cx),
+            actions::SearchNames => |project, _, window, cx| {
+                project.search(Mode::Names, None, window, cx);
+            },
+            actions::SearchFiles => |project, _, window, cx| {
+                project.search(Mode::Files, None, window, cx);
+            },
+            actions::SearchText => |project, _, window, cx| {
+                project.search(Mode::Text, None, window, cx);
+            },
+            actions::SearchIn => |project, at, window, cx| {
+                project.search(Mode::Text, Some(at.0), window, cx);
+            },
+            actions::ShowClashes => |project, action, window, cx| project.show_clashes(action, window, cx),
             actions::Compare => |project, action, window, cx| project.compare(action, window, cx),
             actions::ShowFile => |project, action, window, cx| project.show_file(action, window, cx),
             actions::OpenFile => |project, action, window, cx| project.open_file(action, window, cx),

@@ -72,6 +72,19 @@ pub struct Compare {
     pub to: (ObjectId, SharedString),
 }
 
+/// Searches all files of this commit.
+#[derive(Clone, Copy, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct SearchIn(pub ObjectId);
+
+/// The files in which a merge of this branch into the current one would stop.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct ShowClashes {
+    pub id: ObjectId,
+    pub name: SharedString,
+}
+
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
 pub struct ShowFile {
@@ -238,6 +251,15 @@ gpui_kit::actions!(
         AddRemote,
         ShowPalette,
         FindInHistory,
+        /// A name, a file or text in all files of a commit.
+        SearchNames,
+        SearchFiles,
+        SearchText,
+        NextMode,
+        PreviousMode,
+        ToggleCase,
+        ToggleWord,
+        TogglePattern,
         GoToHead,
         GoToChanges,
         /// The author of the selected commit stands out, or nobody any more.
@@ -269,6 +291,8 @@ gpui_kit::actions!(
         ClearTerminal,
         ToggleLayers,
         ToggleSplit,
+        /// Lines that differ only in spaces count as changes, or not.
+        ToggleSpaces,
         /// Uncommitted changes on a page of their own, or below the graph.
         ToggleSeparateChanges,
         /// To the definition of the word under the mouse. Ctrl and a click do the same.
@@ -309,14 +333,14 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-o", OpenRepository, everywhere),
         KeyBinding::new("ctrl-shift-o", CloneRepository, everywhere),
-        KeyBinding::new("ctrl-n", NewRepository, everywhere),
+        KeyBinding::new("ctrl-alt-n", NewRepository, everywhere),
         KeyBinding::new("ctrl-t", ShowStart, everywhere),
         KeyBinding::new("ctrl-w", CloseTab, everywhere),
         KeyBinding::new("ctrl-shift-t", ReopenTab, everywhere),
         KeyBinding::new("ctrl-tab", NextTab, everywhere),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, everywhere),
         KeyBinding::new("f5", Refresh, everywhere),
-        KeyBinding::new("ctrl-shift-f", Perform(Operation::Fetch), everywhere),
+        KeyBinding::new("ctrl-shift-r", Perform(Operation::Fetch), everywhere),
         KeyBinding::new("ctrl-shift-l", Pull, everywhere),
         KeyBinding::new("ctrl-shift-p", Push, everywhere),
         KeyBinding::new("ctrl-z", Undo, everywhere),
@@ -385,6 +409,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("b", ShowBlame, list),
         KeyBinding::new("h", ShowHistory, list),
         KeyBinding::new("s", ToggleSplit, list),
+        KeyBinding::new("w", ToggleSpaces, list),
         KeyBinding::new("1", TakeOurs, Some("Merge && !Input")),
         KeyBinding::new("2", TakeTheirs, Some("Merge && !Input")),
         KeyBinding::new("3", TakeBoth, Some("Merge && !Input")),
@@ -411,6 +436,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("b", ShowBlame, files),
         KeyBinding::new("h", ShowHistory, files),
         KeyBinding::new("s", ToggleSplit, files),
+        KeyBinding::new("w", ToggleSpaces, files),
         KeyBinding::new("e", ToggleExplorer, files),
         KeyBinding::new("g", ToggleOverview, files),
         KeyBinding::new("m", ToggleSummary, files),
@@ -418,6 +444,26 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, found),
         KeyBinding::new("enter", OpenSelected, found),
         KeyBinding::new("escape", Dismiss, found),
+    ]);
+    // The dialog is not inside the workspace.
+    for place in [everywhere, Some("Search")] {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-n", SearchNames, place),
+            KeyBinding::new("ctrl-shift-n", SearchFiles, place),
+            KeyBinding::new("ctrl-shift-f", SearchText, place),
+        ]);
+    }
+    // Also while something is typed: one line of text has no use for them.
+    let search = Some("Search > Input");
+    cx.bind_keys([
+        KeyBinding::new("down", SelectNext, search),
+        KeyBinding::new("up", SelectPrevious, search),
+        KeyBinding::new("enter", OpenSelected, search),
+        KeyBinding::new("tab", NextMode, search),
+        KeyBinding::new("shift-tab", PreviousMode, search),
+        KeyBinding::new("alt-c", ToggleCase, search),
+        KeyBinding::new("alt-w", ToggleWord, search),
+        KeyBinding::new("alt-x", TogglePattern, search),
     ]);
     let numbers = [
         "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
@@ -458,6 +504,9 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Conflict: use both", Box::new(TakeBoth), Some("Merge")),
         ("Stash changes", Box::new(StashAll), all),
         ("Find in history", Box::new(FindInHistory), all),
+        ("Go to a class or function", Box::new(SearchNames), all),
+        ("Go to a file", Box::new(SearchFiles), all),
+        ("Search text in all files", Box::new(SearchText), all),
         ("Uncommitted changes", Box::new(GoToChanges), all),
         ("Current branch", Box::new(GoToHead), all),
         ("Highlight the author", Box::new(HighlightAuthor), list),
@@ -498,6 +547,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Blame", Box::new(ShowBlame), list),
         ("File history", Box::new(ShowHistory), list),
         ("One or two columns", Box::new(ToggleSplit), list),
+        ("Changes of spaces", Box::new(ToggleSpaces), list),
         ("Open repository", Box::new(OpenRepository), all),
         ("New tab", Box::new(ShowStart), all),
         ("Close tab", Box::new(CloseTab), all),
@@ -530,6 +580,9 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Redo", Redo),
             line(),
             MenuItem::action("Find in History", FindInHistory),
+            MenuItem::action("Go to Class or Function…", SearchNames),
+            MenuItem::action("Go to File…", SearchFiles),
+            MenuItem::action("Search in All Files…", SearchText),
             MenuItem::action("Search or Run a Command…", ShowPalette),
         ]),
         Menu::new("View").items([
@@ -542,6 +595,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Branches Panel", ToggleSidebar),
             MenuItem::action("File Layers", ToggleLayers),
             MenuItem::action("Diff in Two Columns", ToggleSplit),
+            MenuItem::action("Hide or Show Changes of Spaces", ToggleSpaces),
             MenuItem::action("Local Changes on Their Own Page", ToggleSeparateChanges),
             line(),
             MenuItem::action("Show Whole File", ShowContent),

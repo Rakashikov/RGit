@@ -130,6 +130,26 @@ uncommitted one, and `Repo::usages` lets `git grep` find the word and asks for t
 In the window `diff/links.rs` turns the word under the mouse into a link while Ctrl is held. One question is on its way at a time.
 A jump is `DiffEvent::Go`; `Project` opens the file in the explorer and remembers the way in a `Trail`.
 
+## Search in a commit
+
+`Search` in the window asks for one of three things, always about one commit: names from the same `Index` that leads to
+definitions, paths from its `Tree`, and text through `git grep`, which reads a commit without a checkout. Text waits until
+the typing stops. A search that is no longer wanted is dropped with its task. The window lives in `Project` and comes back
+as it was when it is about the same commit.
+
+## Spaces
+
+`FileDiff::without_spaces` works on the exact diff, so what was read ahead stays useful, and a switch needs no Git. `hidden`
+counts the lines that are left out. While it is not 0, single lines cannot be staged: what goes into a commit has to be on
+the screen.
+
+## Conflicts before a merge
+
+`Repo::forecast` merges branches with `git merge-tree` and keeps what that writes in a temporary folder, so the repository
+does not grow. `Repository` tries the tips of all branches with the current one, the local ones first, once the graph is
+there. An answer belongs to two commits and stays right as long as both are the same: another commit on the current branch
+drops all of them. It needs Git 2.40. An older one means no marks and no message.
+
 ## A conflict, from Git to the result
 
 `Repo::conflicts` reads the file Git left on disk as parts: agreed lines, and conflicts with the

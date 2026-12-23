@@ -36,7 +36,7 @@ use crate::{
         self, Ask, Compare, Copy, GoToChanges, GoToHead, Highlight, LIST, NextOfAuthor, OpenPage,
         Perform, PreviousOfAuthor, Question, Scope, SelectNext, SelectPrevious, ShowOnly,
     },
-    controls,
+    clashes, controls,
     files::{files, header},
     graph::{self, Drift, Look, Uncommitted},
     hosting,
@@ -1387,6 +1387,7 @@ fn commit_menu(
     let summary = commit.summary.clone();
     let parent = commit.parents.first().copied();
     let is_paused = repository.progress().is_some();
+    let clashes = repository.clashes(id).len();
     let head = repository.refs().and_then(|refs| refs.head.id());
     let is_head = head == Some(id);
     let labels = repository.labels(id).to_vec();
@@ -1426,7 +1427,7 @@ fn commit_menu(
         let menu = match current.clone() {
             Some(current) if !is_paused => menu
                 .menu_with_enable(
-                    format!("Merge into {current}"),
+                    clashes::told(format!("Merge into {current}"), clashes),
                     Box::new(Perform(Operation::Merge {
                         branch: id.to_string(),
                     })),

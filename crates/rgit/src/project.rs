@@ -28,9 +28,11 @@ use rgit_hosting::Request;
 use crate::{
     actions::{
         Ask, Browse, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform,
-        Pull, Push, PushOptions, PushWithTags, Question, Redo, RedoSteps, RequestStep, ShowFile,
-        ShowPalette, StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo, UndoSteps,
+        Pull, Push, PushOptions, PushWithTags, Question, Redo, RedoSteps, RequestStep, ShowClashes,
+        ShowFile, ShowPalette, StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
+        UndoSteps,
     },
+    clashes::{self, Trial},
     controls,
     dialogs::{self, Answers, Field, Questions},
     diff::{DiffEvent, DiffView, FileView, Target},
@@ -45,6 +47,7 @@ use crate::{
     push,
     rail::{Screen, rail},
     repository::{Repository, RepositoryEvent},
+    search::{self, Mode, Search},
     session,
     sidebar::{Sidebar, SidebarEvent},
     stage::{Stage, StageEvent},
@@ -65,6 +68,7 @@ pub struct Project {
     files: Entity<FilePanel>,
     diff: Entity<DiffView>,
     merge: Entity<MergeView>,
+    search: Option<Entity<Search>>,
     stage: Entity<Stage>,
     requests: Entity<Requests>,
     overview: Option<Entity<Overview>>,
@@ -243,6 +247,7 @@ impl Project {
             files,
             diff,
             merge,
+            search: None,
             stage,
             requests,
             overview: None,
@@ -535,7 +540,7 @@ impl Project {
         }
     }
 
-    fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_statistics(window, cx);
         self.history
             .update(cx, |history, cx| history.reveal(id, window, cx));
@@ -825,6 +830,10 @@ impl Project {
             Question::Push { branch } => self.push_options(branch.as_deref(), window, cx),
             Question::NewRequest { branch } => self.new_request(branch, window, cx),
             Question::Confirm(operation) => {
+                // It says what there is to decide, and asks as well.
+                if let Some(show) = self.clashing(&operation, cx) {
+                    return self.show_clashes(&show, window, cx);
+                }
                 let asked = operation.clone();
                 dialogs::confirm(
                     &operation,
@@ -1259,6 +1268,91 @@ impl Project {
         let Compare { from, to } = compare.clone();
         let showing = Showing::Between { from, to };
         self.files.update(cx, |files, cx| files.show(showing, cx));
+    }
+
+    /// Searches the files of a commit: those on the screen, or else the newest ones.
+    pub fn search(
+        &mut self,
+        mode: Mode,
+        commit: Option<ObjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let explored = self.explorer.read(cx).commit();
+        let explored = explored.filter(|_| self.shows_explorer);
+        let newest = || self.repository.read(cx).refs()?.head.id();
+        let Some(commit) = commit.or(explored).or_else(newest) else {
+            return;
+        };
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let repository = self.repository.clone();
+        let last = self.search.take();
+        self.search = Some(search::open(last, repository, commit, mode, window, cx));
+    }
+
+    /// The search that is open, or was the last one.
+    pub fn last_search(&self) -> Option<&Entity<Search>> {
+        self.search.as_ref()
+    }
+
+    /// Opens a place that was found. The way back leads here.
+    pub fn visit(
+        &mut self,
+        commit: ObjectId,
+        path: &str,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trail.leave(self.place(None, cx));
+        let place = Place::File {
+            commit,
+            path: path.to_owned(),
+            line,
+        };
+        self.go_to(place, window, cx);
+    }
+
+    pub fn show_clashes(
+        &mut self,
+        ShowClashes { id, name }: &ShowClashes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.repository.read(cx);
+        let files = repository.clashes(*id).to_vec();
+        let head = repository.refs().map(|refs| &refs.head);
+        let Some(ours) = head.and_then(rgit_core::Head::id) else {
+            return;
+        };
+        let branch = head.and_then(|head| head.branch()).unwrap_or("HEAD");
+        let branch = SharedString::from(branch.to_owned());
+        // Meanwhile the branch may have been changed so that nothing clashes any more.
+        if files.is_empty() || window.has_active_dialog(cx) {
+            return;
+        }
+        let trial = Trial {
+            ours: (ours, branch),
+            theirs: (*id, name.clone()),
+            files,
+        };
+        let repository = self.repository.clone();
+        clashes::open(trial, &repository, window, cx);
+    }
+
+    /// The branch, when merging it would stop at conflicts.
+    fn clashing(&self, operation: &Operation, cx: &App) -> Option<ShowClashes> {
+        let Operation::Merge { branch } = operation else {
+            return None;
+        };
+        let repository = self.repository.read(cx);
+        let id = repository.refs()?.branch(branch)?.id;
+        (!repository.clashes(id).is_empty()).then(|| ShowClashes {
+            id,
+            name: branch.clone().into(),
+        })
     }
 
     pub fn show_file(&mut self, show: &ShowFile, _: &mut Window, cx: &mut Context<Self>) {

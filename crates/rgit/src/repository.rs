@@ -14,8 +14,8 @@ use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
     Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Index, Journal, Look, Meaning,
-    ObjectId, Operation, Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step,
-    Stop, Target, Typed,
+    ObjectId, Operation, Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Search, Stash,
+    Status, Step, Stop, Target, Typed,
 };
 
 use crate::{
@@ -35,6 +35,9 @@ const NEAREST: usize = 48;
 /// So many are read at once, and so many when somebody waits for the first.
 const TOGETHER: usize = 48;
 const URGENT: usize = 6;
+/// Branches that are tried for conflicts, and how many of them by one Git.
+const TRIED_BRANCHES: usize = 200;
+const TRIED_TOGETHER: usize = 20;
 /// How much of them stays in memory: so many commits, and so many bytes.
 const KEPT: (usize, usize) = (600, 64 * 1024 * 1024);
 /// Work that is done sooner is not shown as running.
@@ -95,6 +98,19 @@ pub struct Repository {
     ahead: Ahead,
     uncommitted: Uncommitted,
     names: Names,
+    outlook: Outlook,
+}
+
+/// Which branches would clash with the current one.
+#[derive(Default)]
+struct Outlook {
+    /// The commit the branches were tried with.
+    head: Option<ObjectId>,
+    /// The files, for every tip that was tried.
+    known: HashMap<ObjectId, Vec<String>>,
+    /// Git is too old for it, for example. Nobody has asked, so nobody is told.
+    is_unable: bool,
+    trying: Option<Task<()>>,
 }
 
 /// What the files of a commit define, for whoever looks for a name.
@@ -381,6 +397,7 @@ impl Repository {
             ahead: Ahead::default(),
             uncommitted: Uncommitted::default(),
             names: Names::default(),
+            outlook: Outlook::default(),
         };
         cx.on_release(|this, cx| {
             this.names.stop.store(true, Ordering::Relaxed);
@@ -430,6 +447,66 @@ impl Repository {
             }
         })
         .detach();
+    }
+
+    /// The files in which a merge of this commit into the current branch would stop. Empty also
+    /// while that is not known.
+    pub fn clashes(&self, id: ObjectId) -> &[String] {
+        let head = self.refs.as_ref().and_then(|refs| refs.head.id());
+        // Those for the branch before say nothing about this one.
+        let known = (self.outlook.head == head).then(|| self.outlook.known.get(&id));
+        known.flatten().map_or(&[], Vec::as_slice)
+    }
+
+    /// Tries to merge the branches, a few at a time. Those of the user come first.
+    fn try_merges(&mut self, cx: &mut Context<Self>) {
+        let Some(refs) = &self.refs else { return };
+        let head = refs.head.id();
+        let outlook = &mut self.outlook;
+        if outlook.head != head {
+            *outlook = Outlook {
+                head,
+                ..Outlook::default()
+            };
+        }
+        let Some(head) = head.filter(|_| !outlook.is_unable && outlook.trying.is_none()) else {
+            return;
+        };
+        let branches = refs.branches.iter().map(|branch| branch.id);
+        let remotes = refs.remotes.iter().map(|branch| branch.id);
+        let mut seen = HashSet::new();
+        let tips = branches.chain(remotes).filter(|id| seen.insert(*id));
+        let tips: Vec<_> = tips.take(TRIED_BRANCHES).collect();
+        outlook.known.retain(|id, _| tips.contains(id));
+        let next = tips
+            .into_iter()
+            .filter(|id| !outlook.known.contains_key(id));
+        let next: Vec<_> = next.take(TRIED_TOGETHER).collect();
+        if next.is_empty() {
+            return;
+        }
+        let tried = next.clone();
+        let read = self.read(move |repo| repo.forecast(head, &next), cx);
+        self.outlook.trying = Some(cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.outlook.trying = None;
+                match read {
+                    Ok(forecast) => {
+                        // Those without an answer have no commit in common with this one.
+                        let none = tried.into_iter().map(|id| (id, Vec::new()));
+                        this.outlook.known.extend(none);
+                        this.outlook.known.extend(forecast);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not look for conflicts");
+                        this.outlook.is_unable = true;
+                    }
+                }
+                this.try_merges(cx);
+            });
+        }));
     }
 
     pub fn scope(&self) -> &Scope {
@@ -547,6 +624,26 @@ impl Repository {
             move |repo| match names.read(repo, meaning.commit)? {
                 Some(index) => repo.usages(&meaning, &index),
                 None => Ok(Vec::new()),
+            },
+            cx,
+        )
+    }
+
+    /// The definitions of a commit whose name fits.
+    pub fn search_names(
+        &self,
+        commit: ObjectId,
+        text: String,
+        limit: usize,
+        cx: &App,
+    ) -> Task<rgit_core::Result<Search>> {
+        let names = self.names.clone();
+        self.read(
+            move |repo| {
+                let index = names.read(repo, commit)?;
+                Ok(index
+                    .map(|index| index.search(&text, limit))
+                    .unwrap_or_default())
             },
             cx,
         )
@@ -768,6 +865,8 @@ impl Repository {
                     let shown = Some((refs, scope));
                     if !self.history.is_complete || self.shown != shown {
                         self.history.is_outdated = true;
+                    } else {
+                        self.try_merges(cx);
                     }
                     self.shown = shown;
                 }
@@ -793,6 +892,8 @@ impl Repository {
                 Update::HistoryComplete => {
                     self.history.finish();
                     self.read_sizes(cx);
+                    // The graph is there. This can take a while.
+                    self.try_merges(cx);
                 }
                 Update::Failed(Error::NotTrusted { path }) => self.distrusted = Some(path),
                 Update::Failed(error) if self.refs.is_none() => {

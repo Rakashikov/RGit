@@ -15,6 +15,7 @@ mod php;
 mod reader;
 mod resolve;
 mod script;
+mod search;
 mod symbols;
 
 pub use language::{Family, Language};

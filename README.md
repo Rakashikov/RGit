@@ -32,6 +32,11 @@ installed when you close RGit. You can switch this off in the settings.
 - **Rewrite history.** Reorder, squash, reword and drop commits.
 - **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
 - **Browse any commit.** All its files in a tree: search by name, read, compare, blame, and go through time commit by commit.
+- **Search everything.** Any class, function, file or line of text in any commit, with the code around it at once. `UC` finds
+  `UserController`.
+- **Conflicts before the merge.** Branches that would clash with the current one have a mark, and one click shows the files
+  and who has changed them.
+- **Only real changes.** One key hides the lines that differ only in spaces.
 - **Follow the code.** Ctrl and a click on a class, method or variable lead to its definition in the same commit, and from a
   definition to everything that uses it. PHP, JavaScript, TypeScript, Vue, Java, Kotlin, C#, Go, Rust, Python, Ruby, C and others.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
@@ -72,6 +77,9 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+K` | Search or run a command |
 | `Ctrl+O` | Open a repository |
 | `Ctrl+F` | Find in the history |
+| `Ctrl+N` / `Ctrl+Shift+N` | Go to a class or function / to a file |
+| `Ctrl+Shift+F` | Search text in all files |
+| `W` | Hide or show changes of spaces |
 | `Shift+click` / `Ctrl+click` | Select several files |
 | `Space` / `Shift+Space` | Stage or unstage the selected files / all files |
 | `Ctrl+Enter` / `Ctrl+Shift+Enter` | Commit / commit and push |

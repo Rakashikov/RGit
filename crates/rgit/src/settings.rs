@@ -471,6 +471,13 @@ impl SettingsView {
                 |settings, value| settings.split_diff = value,
                 cx,
             ),
+            toggle(
+                "Hide changes of spaces",
+                "Lines that differ only in spaces, tabs or line ends count as the same",
+                settings.hides_spaces,
+                |settings, value| settings.hides_spaces = value,
+                cx,
+            ),
         ]
     }
 

@@ -23,6 +23,8 @@ pub enum Error {
     NotTrusted { path: String },
     #[error("a name cannot start with a dash: {0}")]
     UnsafeName(String),
+    #[error("this is not a valid pattern: {0}")]
+    BadPattern(String),
     #[error("these commits contain a merge, so they cannot be rearranged")]
     HasMerges,
     #[error("the repository has changed since then, so this can no longer be done safely")]

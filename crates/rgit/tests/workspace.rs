@@ -5,7 +5,10 @@
     reason = "a failed setup must fail the test"
 )]
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, Capslock, Entity, Modifiers,
@@ -30,6 +33,7 @@ use rgit::{
     project::Project,
     rail::Screen,
     repository::{LabelKind, Repository},
+    search::Mode,
     session,
     summary::Period,
     theme,
@@ -2095,4 +2099,177 @@ async fn a_jump_leaves_no_search_behind(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let rows = tree_rows(&f, cx);
     assert!(rows.contains(&"src/User.php".to_owned()), "{rows:?}");
+}
+
+/// What the search has found, and the kind of search.
+fn found(f: &Fixture, cx: &mut TestAppContext) -> (Mode, Vec<String>) {
+    cx.update(|cx| {
+        let search = f.project(cx).last_search().unwrap().read(cx);
+        let found = search.found().iter();
+        let found = found.map(|one| format!("{}:{} {}", one.path, one.line, one.text));
+        (search.mode(), found.collect())
+    })
+}
+
+fn look_for(f: &Fixture, text: &str, cx: &mut TestAppContext) {
+    f.in_window(cx, |window, cx| {
+        let search = f.project(cx).last_search().unwrap().read(cx);
+        let input = search.input().clone();
+        input.update(cx, |input, cx| input.select_all(window, cx));
+        window.input(text, cx);
+    });
+    // Text is looked for when the typing stops.
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn a_class_is_found_by_a_part_of_its_name(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    f.in_window(cx, |window, cx| window.press("ctrl-n", cx));
+    look_for(&f, "ren", cx);
+    let rename = "src/User.php:6 rename".to_owned();
+    assert_eq!(found(&f, cx), (Mode::Names, vec![rename]));
+    look_for(&f, "us", cx);
+    assert_eq!(found(&f, cx).1, ["src/User.php:4 User"]);
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    let class = (Screen::Files, "src/User.php".to_owned(), 4);
+    assert_eq!(landed(&f, cx), class);
+    // The way back leads to where the search was opened.
+    f.dispatch(actions::GoBack, cx);
+    assert_eq!(landed(&f, cx).0, Screen::Git);
+}
+
+#[gpui_kit::test]
+async fn text_is_searched_in_all_files_of_a_commit(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.in_window(cx, |window, cx| window.press("ctrl-shift-f", cx));
+    look_for(&f, "RENAME(", cx);
+    let places = found(&f, cx).1;
+    assert_eq!(places.len(), 3);
+    assert_eq!(places[0], "src/Job.php:8 $user->rename();");
+    f.in_window(cx, |window, cx| window.press("alt-c", cx));
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(found(&f, cx).1, [""; 0]);
+    f.in_window(cx, |window, cx| window.press("alt-c", cx));
+    // What was typed stays for another kind of search.
+    look_for(&f, "job", cx);
+    f.in_window(cx, |window, cx| window.press("shift-tab", cx));
+    let file = "src/Job.php:1 src/Job.php".to_owned();
+    assert_eq!(found(&f, cx), (Mode::Files, vec![file]));
+    // A pattern that is none is explained.
+    f.in_window(cx, |window, cx| window.press("ctrl-shift-f", cx));
+    f.in_window(cx, |window, cx| window.press("alt-x", cx));
+    look_for(&f, "(", cx);
+    cx.update(|cx| {
+        let search = f.project(cx).last_search().unwrap().read(cx);
+        assert!(search.problem().unwrap().contains("not a valid pattern"));
+    });
+
+    // The next search begins where this one has ended.
+    f.in_window(cx, |window, cx| window.press("alt-x", cx));
+    look_for(&f, "rename", cx);
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    assert_eq!(landed(&f, cx).1, "src/User.php");
+    f.in_window(cx, |window, cx| window.press("ctrl-shift-f", cx));
+    assert_eq!(found(&f, cx).1.len(), 3);
+}
+
+#[gpui_kit::test]
+async fn enter_waits_for_the_last_letters(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.in_window(cx, |window, cx| window.press("ctrl-n", cx));
+    look_for(&f, "job", cx);
+    assert_eq!(found(&f, cx).1, ["src/Job.php:4 Job"]);
+    // Two keys, and no time to search between them.
+    cx.update_window(f.window, |_, window, cx| {
+        let search = f.project(cx).last_search().unwrap().read(cx);
+        let input = search.input().clone();
+        input.update(cx, |input, cx| input.select_all(window, cx));
+        window.input("user", cx);
+    })
+    .unwrap();
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    assert_eq!(landed(&f, cx), (Screen::Files, "src/User.php".into(), 4));
+}
+
+#[gpui_kit::test]
+async fn an_old_commit_can_be_searched(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    let old = f.git(["rev-parse", "HEAD~1"]).parse().unwrap();
+    f.dispatch(actions::SearchIn(old), cx);
+    look_for(&f, "class", cx);
+    assert_eq!(found(&f, cx).1, ["src/User.php:4 class User"]);
+}
+
+#[gpui_kit::test]
+async fn changes_of_spaces_are_hidden(cx: &mut TestAppContext) {
+    let dir = repository();
+    let path = dir.path().join("first");
+    std::fs::write(&path, "a\nb\nc\n").unwrap();
+    git(dir.path(), ["commit", "-am", "lines"]);
+    std::fs::write(&path, "a\n  b\nC\n").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(GoToChanges, cx);
+    let counts = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let diff = f.project(cx).viewer(cx).read(cx).diff().unwrap();
+            let counts = diff.counts();
+            (counts.added, counts.removed, diff.hidden)
+        })
+    };
+    assert_eq!(counts(cx), (2, 2, 0));
+    f.dispatch(actions::ToggleSpaces, cx);
+    assert_eq!(counts(cx), (1, 1, 1));
+    // A line that cannot be seen must not be left out of a commit by accident.
+    f.in_window(cx, |window, cx| window.click("gutter old 4", cx));
+    assert_eq!(f.git(["diff", "--cached", "--name-only"]), "");
+    f.dispatch(actions::ToggleSpaces, cx);
+    assert_eq!(counts(cx), (2, 2, 0));
+
+    std::fs::write(&path, "a\n  b\nc\n").unwrap();
+    f.dispatch(actions::ToggleSpaces, cx);
+    f.dispatch(actions::Refresh, cx);
+    assert_eq!(counts(cx), (0, 0, 1));
+}
+
+#[gpui_kit::test]
+async fn a_conflict_is_foretold(cx: &mut TestAppContext) {
+    let dir = disagreement();
+    git(dir.path(), ["merge", "--abort"]);
+    git(dir.path(), ["branch", "fine", "HEAD~1"]);
+    let f = Fixture::open(dir, cx).await;
+    let clashes = |name: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let repository = f.repository(cx);
+            let id = repository.refs().unwrap().branch(name).unwrap().id;
+            repository.clashes(id).to_vec()
+        })
+    };
+    assert_eq!(clashes("side", cx), ["first"]);
+    assert_eq!(clashes("fine", cx), [""; 0]);
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("clashes fine").is_none());
+        window.click("clashes side", cx);
+    });
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("first side").is_some());
+        window.click("merge anyway", cx);
+    });
+    assert_eq!(f.git(["diff", "--name-only", "--diff-filter=U"]), "first");
+    f.git(["merge", "--abort"]);
+    f.dispatch(actions::Refresh, cx);
+
+    // Where there is nothing to decide any more, nothing is said.
+    f.dispatch(
+        Perform(Operation::Switch {
+            branch: "side".into(),
+        }),
+        cx,
+    );
+    assert_eq!(clashes("main", cx), ["first"]);
+    assert_eq!(clashes("side", cx), [""; 0]);
 }

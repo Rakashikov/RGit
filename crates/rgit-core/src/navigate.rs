@@ -100,6 +100,10 @@ impl Index {
     pub fn is_empty(&self) -> bool {
         self.symbols.is_empty()
     }
+
+    pub(crate) fn symbols(&self) -> &Symbols {
+        &self.symbols
+    }
 }
 
 /// Does `work` for every number below `count` on several threads. Half of the computer stays free.

@@ -80,6 +80,9 @@ pub struct Settings {
     #[serde(alias = "motion", deserialize_with = "motion::read")]
     pub animations: Motion,
     pub split_diff: bool,
+    /// Lines that differ only in spaces count as the same.
+    #[serde(deserialize_with = "state::lenient")]
+    pub hides_spaces: bool,
     /// Uncommitted changes have a page of their own instead of a place below the graph.
     pub separate_changes: bool,
     /// Changes, authors or history: how the last file was looked at.
@@ -106,6 +109,7 @@ impl Default for Settings {
         Self {
             animations: Motion::default(),
             split_diff: false,
+            hides_spaces: false,
             separate_changes: false,
             file_view: FileView::Diff,
             pull_with_rebase: false,

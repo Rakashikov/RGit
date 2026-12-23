@@ -17,6 +17,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         menu::ContextMenuExt,
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -29,9 +30,9 @@ use rgit_hosting::{Checks, Service};
 use crate::{
     actions::{
         Ask, Browse, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, Page, Perform,
-        Question, RequestStep, Scope, ShowOnly,
+        Question, RequestStep, Scope, SearchIn, ShowClashes, ShowOnly,
     },
-    controls,
+    clashes, controls,
     files::{header, selected},
     hosting::Requests,
     motion,
@@ -41,6 +42,8 @@ use crate::{
     theme,
 };
 
+/// Files with conflicts that a hint names.
+const LISTED: usize = 8;
 const TURN: Duration = Duration::from_millis(200);
 
 /// A heading that was clicked: its arrow turns, and the rows below it are on their way.
@@ -146,6 +149,8 @@ struct Name {
     /// Its number, and how its checks went.
     request: Option<(u64, Checks)>,
     upstream: Upstream,
+    /// The files a merge into the current branch would stop at.
+    clashes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -379,6 +384,8 @@ impl Sidebar {
                     stash: None,
                     request: Some((request.number, requests.checks(request))),
                     upstream: Upstream::Same,
+                    // It goes into a branch of its own, not into the current one.
+                    clashes: 0,
                 })
             })
             .collect()
@@ -561,6 +568,45 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// The mark of a branch that cannot be merged without a decision.
+    fn render_clashes(&self, name: &Name, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let repository = self.repository.read(cx);
+        let refs = repository.refs();
+        let current = refs.and_then(|refs| refs.head.branch()).unwrap_or("HEAD");
+        let count = name.clashes;
+        let mut hint = format!(
+            "Merging into {current} would conflict in {}:",
+            clashes::files(count)
+        );
+        for path in repository.clashes(name.id).iter().take(LISTED) {
+            hint.push('\n');
+            hint.push_str(path);
+        }
+        if let Some(more) = count.checked_sub(LISTED).filter(|more| *more > 0) {
+            hint.push_str(&format!("\nand {more} more"));
+        }
+        let show = ShowClashes {
+            id: name.id,
+            name: name.name.clone(),
+        };
+        let color = cx.theme().warning;
+        h_flex()
+            .id(SharedString::from(format!("clashes {}", name.name)))
+            .test_support()
+            .flex_none()
+            .gap_0p5()
+            .cursor_pointer()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(color)
+            .child(Icon::new(IconName::TriangleAlert).xsmall())
+            .child(count.to_string())
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                window.dispatch_action(Box::new(show.clone()), cx);
+            })
+    }
+
     fn render_name(
         &self,
         name: &Name,
@@ -679,6 +725,9 @@ impl Sidebar {
                     .when(ahead > 0, |row| row.child(note(format!("↑{ahead}"))))
                     .when(behind > 0, |row| row.child(note(format!("↓{behind}")))),
             })
+            .when(name.clashes > 0, |row| {
+                row.child(self.render_clashes(name, cx))
+            })
     }
 }
 
@@ -696,6 +745,7 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
         stash: None,
         request: None,
         upstream: Upstream::Same,
+        clashes: repository.clashes(id).len(),
     };
     match section {
         Section::Branches => {
@@ -765,6 +815,7 @@ pub fn browse_menu(menu: Menu, id: ObjectId) -> Menu {
         path: String::new(),
     };
     menu.menu("Browse Files", Box::new(browse))
+        .menu("Search in These Files…", Box::new(SearchIn(id)))
 }
 
 /// What can be done with a stash, here and in the history.
@@ -791,14 +842,24 @@ impl MenuContext {
         let Some(current) = self.current.clone().filter(|_| !self.name.is_current) else {
             return menu;
         };
-        menu.menu_with_enable(
-            format!("Merge into {current}"),
+        let clashes = self.name.clashes;
+        let menu = menu.menu_with_enable(
+            clashes::told(format!("Merge into {current}"), clashes),
             Box::new(Perform(Operation::Merge {
                 branch: name.clone(),
             })),
             !self.is_paused,
-        )
-        .menu_with_enable(
+        );
+        let menu = if clashes > 0 {
+            let show = ShowClashes {
+                id: self.name.id,
+                name: self.name.name.clone(),
+            };
+            menu.menu(format!("Show Conflicts with {current}…"), Box::new(show))
+        } else {
+            menu
+        };
+        menu.menu_with_enable(
             format!("Rebase {current} onto {name}"),
             Box::new(Perform(Operation::Rebase { onto: name })),
             !self.is_paused,

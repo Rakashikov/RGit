@@ -102,6 +102,18 @@ colour and a line below, nothing moves, and a small card says what it is and whe
 the line stands in the middle, stays marked, and a light runs along it once. Several definitions, or the usages of a definition,
 open a list at the mouse with code first and comments last. Going back leads to the same line, or to the graph as it was left.
 
+## Search
+
+`Ctrl+N` for names, `Ctrl+Shift+N` for files, `Ctrl+Shift+F` for text, and Tab goes through them. One window for all three:
+the field and the switches on top, a line for every place, the code around the chosen one below. The part that fits is
+marked. The switches for text keep their place in the other modes, and the code keeps its height: nothing jumps. Enter opens
+the place in Files, Back leads to where the search was opened. The end of the window says which commit it is about.
+
+## Branches that clash
+
+A warning sign and the number of files at the right of a branch, nothing for all others. The hint names the files. A click
+shows them with the last commit of both sides, and only there is a button to merge.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output

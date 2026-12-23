@@ -1,0 +1,173 @@
+//! Conflicts that a merge would have, found out without merging anything.
+
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher as _, Hasher as _, RandomState},
+    path::PathBuf,
+};
+
+use gix::ObjectId;
+
+use crate::{GitCommand, Repo, Result, error::read};
+
+/// The files in which a merge would stop, for every branch it was asked for.
+pub type Forecast = Vec<(ObjectId, Vec<String>)>;
+
+/// A file both sides have changed, and who was the last to do so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clash {
+    pub path: String,
+    pub ours: Option<Touch>,
+    pub theirs: Option<Touch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touch {
+    pub id: ObjectId,
+    pub author: String,
+    /// In seconds since the Unix epoch.
+    pub time: i64,
+    pub summary: String,
+}
+
+/// A folder for the files a trial makes. It goes when the trial is over.
+struct Trial(PathBuf);
+
+impl Trial {
+    fn new() -> std::io::Result<Self> {
+        // A name nobody else has. A folder that is there already is an error.
+        let name = RandomState::new().build_hasher().finish();
+        let path = std::env::temp_dir().join(format!("rgit-trial-{name:016x}"));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        // What stays in the folder for temporary files harms nobody.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    /// Tries to merge each of `others` into `head`, and tells in which files that would stop. An
+    /// empty list is a merge without conflicts. Branches that cannot be merged at all are left
+    /// out. The repository does not change. Needs Git 2.40.
+    pub fn forecast(&self, head: ObjectId, others: &[ObjectId]) -> Result<Forecast> {
+        let mut forecast = Vec::with_capacity(others.len());
+        let mut tried = Vec::new();
+        let repo = self.gix();
+        for other in others {
+            match repo.merge_base(head, *other).map_err(read)? {
+                // One contains the other: there is nothing to disagree about.
+                Some(base) if base == head || base == *other => forecast.push((*other, Vec::new())),
+                Some(_) => tried.push(*other),
+                // Without a common commit Git refuses.
+                None => {}
+            }
+        }
+        if tried.is_empty() {
+            return Ok(forecast);
+        }
+        // The merged files go to a folder of their own, so that the repository does not grow.
+        let trial = Trial::new().map_err(read)?;
+        let pairs: String = tried.iter().map(|id| format!("{head} {id}\n")).collect();
+        let command = GitCommand::new(["merge-tree", "--stdin", "--name-only", "--no-messages"])
+            .env("GIT_OBJECT_DIRECTORY", trial.0.to_string_lossy())
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                self.gix().objects.store_ref().path().to_string_lossy(),
+            )
+            // Nobody has asked, so nothing is loaded for it.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .input(pairs);
+        // A tool of the user that merges files may do anything, and here it would run unasked.
+        // Without the attributes nothing leads to it.
+        let command = if self.has_merge_tools() {
+            let nothing = ObjectId::empty_tree(repo.object_hash());
+            command.env("GIT_ATTR_SOURCE", nothing.to_string())
+        } else {
+            command
+        };
+        let output = command.run(&self.root())?;
+        forecast.extend(tried.into_iter().zip(parse(&output)));
+        Ok(forecast)
+    }
+
+    fn has_merge_tools(&self) -> bool {
+        let repo = self.gix();
+        let config = repo.config_snapshot();
+        let mut tools = config
+            .plumbing()
+            .sections_by_name("merge")
+            .into_iter()
+            .flatten();
+        tools.any(|tool| tool.value("driver").is_some())
+    }
+
+    /// Who has changed these files last, on both sides of a merge.
+    pub fn clashes(&self, head: ObjectId, other: ObjectId, paths: &[String]) -> Result<Vec<Clash>> {
+        let repo = self.gix();
+        let Some(base) = repo.merge_base(head, other).map_err(read)? else {
+            return Ok(Vec::new());
+        };
+        let base = base.detach();
+        let mut ours = self.last_touches(base, head, paths)?;
+        let mut theirs = self.last_touches(base, other, paths)?;
+        let clashes = paths.iter().map(|path| Clash {
+            path: path.clone(),
+            ours: ours.remove(path),
+            theirs: theirs.remove(path),
+        });
+        Ok(clashes.collect())
+    }
+
+    fn last_touches(
+        &self,
+        base: ObjectId,
+        tip: ObjectId,
+        paths: &[String],
+    ) -> Result<HashMap<String, Touch>> {
+        let output = GitCommand::literal(["log", "-z", "--name-only", "--no-renames"])
+            .arg("--format=%x01%H%x00%an%x00%at%x00%s%x00")
+            .arg(format!("{base}..{tip}"))
+            .arg("--")
+            .args(paths.iter().cloned())
+            .run(&self.root())?;
+        let text = String::from_utf8_lossy(&output);
+        let mut touches = HashMap::new();
+        for commit in text.split('\u{1}').skip(1) {
+            let mut fields = commit.split('\0');
+            let mut next = || fields.next().unwrap_or_default();
+            let (id, author, time, summary) = (next(), next(), next(), next());
+            let Ok(id) = id.parse() else { continue };
+            let touch = Touch {
+                id,
+                author: author.to_owned(),
+                time: time.parse().unwrap_or_default(),
+                summary: summary.to_owned(),
+            };
+            for path in fields.map(|path| path.trim_start_matches('\n')) {
+                // The newest commit comes first.
+                if !path.is_empty() && !touches.contains_key(path) {
+                    touches.insert(path.to_owned(), touch.clone());
+                }
+            }
+        }
+        Ok(touches)
+    }
+}
+
+/// For each merge `0` for conflicts or `1`, the tree, the files, and an empty field.
+fn parse(output: &[u8]) -> Vec<Vec<String>> {
+    let mut merges = Vec::new();
+    let mut fields = output.split(|byte| *byte == 0);
+    while let (Some(state), Some(_tree)) = (fields.next(), fields.next()) {
+        let files = fields.by_ref().take_while(|field| !field.is_empty());
+        let files = files.map(|path| String::from_utf8_lossy(path).into_owned());
+        let files: Vec<_> = files.collect();
+        merges.push(if state == b"0" { files } else { Vec::new() });
+    }
+    merges
+}

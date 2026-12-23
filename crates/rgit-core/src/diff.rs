@@ -2,9 +2,11 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash as _, Hasher as _},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use gix::ObjectId;
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 
 use crate::{Change, GitCommand, Repo, Result, status::Counts};
 
@@ -12,6 +14,79 @@ use crate::{Change, GitCommand, Repo, Result, status::Counts};
 const MAX_LINE: usize = 2_000;
 /// Bigger untracked files are not read. Nobody reviews them line by line.
 pub(crate) const MAX_FILE: u64 = 4 * 1024 * 1024;
+
+/// The lines of a hunk, where a line that was replaced by one with other spaces has not changed.
+fn compared(lines: Vec<Line>, hidden: &mut usize, deadline: Instant) -> Vec<Line> {
+    let mut all = Vec::with_capacity(lines.len());
+    let mut lines = lines.into_iter().peekable();
+    loop {
+        while let Some(line) = lines.next_if(|line| line.kind == LineKind::Context) {
+            all.push(line);
+        }
+        let mut run = |kind| {
+            let run = std::iter::from_fn(|| lines.next_if(|line| line.kind == kind));
+            run.map(Some).collect::<Vec<_>>()
+        };
+        let (mut old, mut new) = (run(LineKind::Removed), run(LineKind::Added));
+        if old.is_empty() && new.is_empty() {
+            return all;
+        }
+        let bare = |lines: &[Option<Line>], first: usize| {
+            let lines = lines.iter().flatten().zip(first..);
+            lines
+                .map(|(line, ix)| Bare::of(line, ix))
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (bare(&old, 0), bare(&new, old.len()));
+        for change in capture_diff_slices_deadline(Algorithm::Myers, &from, &to, Some(deadline)) {
+            let (tag, from, to) = change.as_tag_tuple();
+            if tag == DiffTag::Equal {
+                *hidden += from.len();
+                for (from, to) in from.zip(to) {
+                    if let (Some(old), Some(new)) = (&old[from], new[to].take()) {
+                        all.push(Line {
+                            kind: LineKind::Context,
+                            old: old.old,
+                            is_staged: false,
+                            ..new
+                        });
+                    }
+                }
+            } else {
+                all.extend(old[from].iter_mut().filter_map(Option::take));
+                all.extend(new[to].iter_mut().filter_map(Option::take));
+            }
+        }
+    }
+}
+
+/// The parts of a hunk that still have changes, each with so many lines around them.
+fn around_changes(lines: Vec<Line>, place: &str, context: usize) -> Vec<Hunk> {
+    let is_change = |line: &Line| line.kind != LineKind::Context;
+    let changes: Vec<_> = (0..lines.len())
+        .filter(|ix| is_change(&lines[*ix]))
+        .collect();
+    let mut parts: Vec<Hunk> = Vec::new();
+    let mut last = None;
+    let mut near = changes.iter().peekable();
+    for (ix, line) in lines.into_iter().enumerate() {
+        while near.next_if(|change| **change + context < ix).is_some() {}
+        if near.peek().is_none_or(|change| **change > ix + context) {
+            continue;
+        }
+        if last.is_none_or(|last| last + 1 < ix) {
+            parts.push(Hunk {
+                lines: Vec::new(),
+                place: place.into(),
+            });
+        }
+        last = Some(ix);
+        if let Some(part) = parts.last_mut() {
+            part.lines.push(line);
+        }
+    }
+    parts
+}
 
 /// More uncommitted changes than this are read file by file.
 const MAX_TOGETHER: usize = 8 * 1024 * 1024;
@@ -44,6 +119,8 @@ pub struct FileDiff {
     pub is_binary: bool,
     /// Identifies what the user has seen, so lines are never staged from an outdated picture.
     pub seen: u64,
+    /// Lines that were left out by [`FileDiff::without_spaces`].
+    pub hidden: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +148,52 @@ pub enum LineKind {
     Removed,
 }
 
+/// Lines to compare after which a comparison becomes coarse instead of exact.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// A line without its spaces. Two lines that are cut for display may differ behind the cut.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Bare {
+    text: String,
+    cut: Option<usize>,
+}
+
+impl Bare {
+    fn of(line: &Line, number: usize) -> Self {
+        let is_cut = line.text.len() > MAX_LINE && line.text.ends_with('…');
+        Self {
+            text: line.text.split_whitespace().collect(),
+            cut: is_cut.then_some(number),
+        }
+    }
+}
+
 impl FileDiff {
+    /// The same without the changes that are only about spaces. What is left are changes of the
+    /// file exactly as they are, but not all of them, see `hidden`.
+    #[must_use]
+    pub fn without_spaces(mut self, context: u32) -> Self {
+        let deadline = Instant::now() + PATIENCE;
+        let context = context as usize;
+        let mut hidden = 0;
+        let mut hunks = Vec::with_capacity(self.hunks.len());
+        for hunk in self.hunks {
+            let before = hidden;
+            let lines = compared(hunk.lines, &mut hidden, deadline);
+            if hidden == before {
+                hunks.push(Hunk {
+                    lines,
+                    place: hunk.place,
+                });
+            } else {
+                hunks.extend(around_changes(lines, &hunk.place, context));
+            }
+        }
+        self.hunks = hunks;
+        self.hidden = hidden;
+        self
+    }
+
     pub fn counts(&self) -> Counts {
         let count = |kind| {
             let lines = self.hunks.iter().flat_map(|hunk| &hunk.lines);
@@ -530,6 +652,7 @@ impl<'a> Patch<'a> {
 
     fn into_diff(self) -> FileDiff {
         FileDiff {
+            hidden: 0,
             hunks: self
                 .hunks
                 .into_iter()
@@ -623,6 +746,7 @@ fn untracked(path: &Path) -> FileDiff {
         },
         is_binary: false,
         seen: 0,
+        hidden: 0,
     }
 }
 

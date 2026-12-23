@@ -10,16 +10,17 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement as _, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Subscription, Task,
-    TestSupportExt as _, UniformListScrollHandle, Window,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, StyledText, Subscription, Task, TestSupportExt as _, UniformListScrollHandle,
+    Window,
     assets::IconName,
     combine_highlights,
     component::{
-        ActiveTheme as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
         checkbox::Checkbox,
         h_flex,
         menu::ContextMenuExt as _,
@@ -39,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     actions::{
         CopySelection, FindUsages, GoToDefinition, LIST, NextChange, Perform, PreviousChange,
-        SelectNext, SelectPrevious, ToggleFile,
+        SelectNext, SelectPrevious, ToggleFile, ToggleSpaces,
     },
     controls::{self, OnPick},
     explorer,
@@ -52,6 +53,8 @@ use crate::{
     theme, time,
 };
 
+/// Lines that are compared again at once. More of them take a moment, in the background.
+const FEW_LINES: usize = 1000;
 /// How long the light needs to run over a line.
 const FLASH: Duration = Duration::from_millis(620);
 /// Lines that come in one after another when a file is opened. The rest is just there.
@@ -91,6 +94,7 @@ pub struct DiffView {
     is_waiting: bool,
     /// It shows any file of a commit, changed or not, and as a whole. The other one shows changes.
     is_browsing: bool,
+    hides_spaces: bool,
     /// Lines of the whole file that its commit has written.
     added: Rc<HashSet<u32>>,
     links: Links,
@@ -422,6 +426,12 @@ impl DiffView {
                 // The rows are others now.
                 this.marked = None;
             }
+            let hides_spaces = session::settings(cx).hides_spaces;
+            if std::mem::replace(&mut this.hides_spaces, hides_spaces) != hides_spaces
+                && this.view == FileView::Diff
+            {
+                this.read(cx);
+            }
             cx.notify();
         });
         let scroll = UniformListScrollHandle::new();
@@ -445,6 +455,7 @@ impl DiffView {
             is_new: false,
             is_waiting: false,
             is_browsing: false,
+            hides_spaces: session::settings(cx).hides_spaces,
             added: Rc::default(),
             links: Links::default(),
             _subscription: subscription,
@@ -673,7 +684,35 @@ impl DiffView {
         }
     }
 
+    /// Leaves the changes of spaces out, when nobody wants to see them.
     fn arrived(
+        &mut self,
+        result: rgit_core::Result<Read>,
+        path: &str,
+        view: FileView,
+        cx: &mut Context<Self>,
+    ) {
+        let diff = match result {
+            Ok(Read::Diff(diff)) if self.hides_spaces => diff,
+            other => return self.settle(other, path, view, cx),
+        };
+        let lines = diff.hunks.iter().map(|hunk| hunk.lines.len());
+        if lines.sum::<usize>() <= FEW_LINES {
+            let diff = diff.without_spaces(CONTEXT_LINES);
+            return self.settle(Ok(Read::Diff(diff)), path, view, cx);
+        }
+        let compared = cx.background_spawn(async move { diff.without_spaces(CONTEXT_LINES) });
+        let path = path.to_owned();
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let diff = compared.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reading = None;
+                this.settle(Ok(Read::Diff(diff)), &path, view, cx);
+            });
+        }));
+    }
+
+    fn settle(
         &mut self,
         result: rgit_core::Result<Read>,
         path: &str,
@@ -737,6 +776,11 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Single lines can go into a commit only when all of them are on the screen.
+    fn can_stage(&self) -> bool {
+        self.is_working() && self.diff().is_some_and(|diff| diff.hidden == 0)
+    }
+
     fn is_working(&self) -> bool {
         let target = self.target.as_ref();
         target.is_some_and(|target| target.comparison == Comparison::Working)
@@ -780,7 +824,7 @@ impl DiffView {
             _ => return,
         };
         self.focus.focus(window, cx);
-        let stage = (stage && self.is_working() && !lines.is_empty())
+        let stage = (stage && self.can_stage() && !lines.is_empty())
             .then(|| lines.iter().any(|line| !line.is_staged));
         self.marked = Some(Marked {
             from: ix,
@@ -829,7 +873,7 @@ impl DiffView {
 
     fn toggle_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Content::Diff(prepared), Some(marked), true) =
-            (&self.content, self.marked, self.is_working())
+            (&self.content, self.marked, self.can_stage())
         {
             let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
             let include = prepared
@@ -872,6 +916,23 @@ impl DiffView {
             };
             (label.into(), is_split == split, Box::new(pick))
         };
+        let spaces = controls::icon("hide spaces")
+            .icon(IconName::Pilcrow)
+            .selected(self.hides_spaces)
+            .tooltip_with_action(
+                if self.hides_spaces {
+                    "Show changes of spaces"
+                } else {
+                    "Hide changes of spaces"
+                },
+                &ToggleSpaces,
+                Some(if self.is_browsing {
+                    explorer::KEYS
+                } else {
+                    LIST
+                }),
+            )
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSpaces), cx));
         if self.is_browsing {
             let about = match &self.content {
                 Content::Text(text) => {
@@ -904,7 +965,7 @@ impl DiffView {
                 .children(self.diff().map(|diff| render_counts(diff.counts(), cx)))
                 .child(div().flex_1())
                 .when(is_diff && is_wide, |header| {
-                    header.child(controls::segments(
+                    header.child(spaces).child(controls::segments(
                         [columns("Unified", false), columns("Split", true)],
                         cx,
                     ))
@@ -978,6 +1039,7 @@ impl DiffView {
                             .tooltip_with_action("Next change", &NextChange, Some(LIST))
                             .on_click(cx.listener(|this, _, _, cx| this.go_to_change(true, cx))),
                     )
+                    .child(spaces)
                     .child(controls::segments(
                         [columns("Unified", false), columns("Split", true)],
                         cx,
@@ -1155,7 +1217,17 @@ impl DiffView {
             )
         });
         let (staged, count) = changed.unwrap_or_default();
-        let target = self.target.clone().filter(|_| self.is_working());
+        let target = self.target.clone().filter(|_| self.can_stage());
+        let hidden = prepared.diff.hidden;
+        let hidden = (hunk == 0 && hidden > 0).then(|| {
+            let lines = if hidden == 1 { "line" } else { "lines" };
+            let hint = if self.is_working() {
+                ". Show them to stage single lines"
+            } else {
+                ""
+            };
+            format!("{hidden} {lines} with other spaces hidden{hint}")
+        });
         h_flex()
             .id(ix)
             .h(theme::code_row_height())
@@ -1189,6 +1261,7 @@ impl DiffView {
                     .font_family(colors.mono_font_family.clone())
                     .child(place),
             )
+            .children(hidden)
     }
 
     fn render_gutter(
@@ -1236,7 +1309,7 @@ impl DiffView {
             .when(is_changed, |gutter| {
                 gutter.bg(theme::changed(kind == LineKind::Added, false))
             })
-            .when(is_working && is_changed, |gutter| {
+            .when(self.can_stage() && is_changed, |gutter| {
                 gutter
                     .cursor_pointer()
                     .hover(|gutter| gutter.text_color(colors.foreground))
@@ -1603,6 +1676,9 @@ impl DiffView {
             Content::Diff(prepared) if prepared.diff.is_binary => {
                 note("This file is not text, so there are no lines to compare".into())
             }
+            Content::Diff(prepared) if prepared.rows.is_empty() && prepared.diff.hidden > 0 => {
+                note("Only spaces have changed in this file. Press W to see them".into())
+            }
             Content::Diff(prepared) if prepared.rows.is_empty() && self.is_browsing => {
                 note("This commit has changed no lines of this file".into())
             }
@@ -1742,11 +1818,22 @@ pub fn colored(
     colored_with(text, language, marked, None)
 }
 
+/// The same with several places of one colour.
+pub fn colored_all(
+    text: &str,
+    language: Option<Language>,
+    marks: &[Range<usize>],
+    color: Hsla,
+) -> StyledText {
+    let marks = marks.iter().map(|range| (range.clone(), color));
+    colored_with(text, language, marks, None)
+}
+
 /// The same with a word that looks different.
 fn colored_with(
     text: &str,
     language: Option<Language>,
-    marked: Option<(Range<usize>, Hsla)>,
+    marked: impl IntoIterator<Item = (Range<usize>, Hsla)>,
     link: Option<(Range<usize>, HighlightStyle)>,
 ) -> StyledText {
     let tokens = language.map(|language| language.tokens(text));
@@ -1764,8 +1851,8 @@ fn colored_with(
             )
         });
     let marked = marked
-        .filter(|(range, _)| !range.is_empty())
         .into_iter()
+        .filter(|(range, _)| !range.is_empty())
         .map(|(range, color)| {
             let background_color = Some(color);
             (

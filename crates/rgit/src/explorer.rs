@@ -37,7 +37,7 @@ use rgit_core::{
 use crate::{
     actions::{
         Copy, Dismiss, FoldItem, GoBack, GoForward, NewerCommit, OlderCommit, OpenSelected,
-        Perform, SelectNext, SelectPrevious, UnfoldItem,
+        Perform, SearchText, SelectNext, SelectPrevious, UnfoldItem,
     },
     controls,
     diff::{DiffEvent, DiffView, FileView, Target},
@@ -773,6 +773,12 @@ impl Explorer {
                 header.child(div().flex_1())
             })
             .child(
+                controls::icon("search files")
+                    .icon(IconName::Search)
+                    .tooltip_with_action("Search in all files", &SearchText, Some(KEYS))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchText), cx)),
+            )
+            .child(
                 step("newer commit", IconName::ArrowUp, true).tooltip_with_action(
                     "The files one commit later",
                     &NewerCommit,
@@ -1256,7 +1262,7 @@ fn icon_of(node: &Node, is_unfolded: bool, cx: &App) -> impl IntoElement + use<>
         })
 }
 
-fn file_icon(name: &str) -> IconName {
+pub fn file_icon(name: &str) -> IconName {
     let name = name.to_ascii_lowercase();
     let extension = Path::new(&name).extension();
     let extension = extension.and_then(|extension| extension.to_str());

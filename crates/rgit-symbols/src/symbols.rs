@@ -100,6 +100,10 @@ impl Symbols {
         Some(&self.file(file)?.1)
     }
 
+    pub(crate) fn ids(&self) -> impl Iterator<Item = Id> {
+        self.names.iter().map(|(_, id)| *id)
+    }
+
     pub(crate) fn file_of(&self, path: &str) -> Option<u32> {
         self.paths.get(path).copied()
     }
