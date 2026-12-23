@@ -49,6 +49,12 @@ and the decisions in conflicts. `Workspace::remember` gathers all that every two
 writes in the background only what has changed. New state goes into `ProjectState`, with a view that can
 note and restore it; no view saves anything by itself. A value that cannot be read costs only itself.
 
+**Every command is remembered.** `commands.rs` keeps what RGit has run in any repository: the wish, the command,
+when, how long and how it ended. `Repository::work` tells it beginning and end, and so do cloning, creating and
+trusting. Fetches that RGit starts by itself are left out. The file `session-commands.jsonl` gets a line at the
+beginning and one at the end, so nothing is rewritten and a crash loses nothing; after 10,000 commands the oldest
+are forgotten at the start. Passwords and tokens in addresses are removed before anything is kept or shown.
+
 **What will be looked at next is already there.** Starting Git takes about 80 ms on Windows, far longer than
 the reading itself. So `Repository::read_ahead` reads the commits around the selected one with a single start
 (`Repo::contents`), further in the direction the user goes, and `FilePanel`, `DiffView` and the layers take them

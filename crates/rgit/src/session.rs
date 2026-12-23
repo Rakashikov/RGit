@@ -131,6 +131,7 @@ pub fn init(file: Option<PathBuf>, cx: &mut App) {
                 .ok()
         })
         .unwrap_or_default();
+    crate::commands::init(file.as_deref(), cx);
     session.file = file;
     show(&session.settings, cx);
     cx.set_global(session);
@@ -206,6 +207,7 @@ fn save(session: Session, cx: &App) {
 
 /// Waits until everything is on the disk. Only for the end: nothing runs after that.
 pub fn flush(cx: &App) {
+    crate::commands::flush();
     session(cx).save_as(CHANGES.load(Ordering::Relaxed));
 }
 

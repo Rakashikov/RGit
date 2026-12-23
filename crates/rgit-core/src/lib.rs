@@ -27,6 +27,11 @@ mod stash;
 mod statistics;
 mod status;
 
+/// Seconds east of UTC on this computer, now.
+pub fn local_offset() -> i32 {
+    gix::date::Time::now_local_or_utc().offset
+}
+
 pub use aligned::{Aligned, Numbered};
 pub use command::GitCommand;
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};

@@ -41,7 +41,7 @@ use crate::{
         ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
         ToggleSummary, TrustFolder, Undo,
     },
-    controls,
+    command_history, commands, controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
     effects::{self, Effects},
@@ -539,12 +539,16 @@ impl Workspace {
                 .autohide(false),
             cx,
         );
+        let command = repository::clone_command(&url, &path);
+        let title = format!("Clone {}", folder_name(&path));
+        let logged = commands::begin(&path, &title, &command, cx);
         let cloning = cx.background_spawn({
             let path = path.clone();
             async move { repository::clone_into(&url, &path) }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = cloning.await;
+            cx.update(|_, cx| commands::ended(logged, &result, cx)).ok();
             let _ = this.update_in(cx, |this, window, cx| {
                 window.remove_notification::<Cloning>(cx);
                 match result {
@@ -563,12 +567,15 @@ impl Workspace {
 
     fn new_repository(&mut self, _: &NewRepository, window: &mut Window, cx: &mut Context<Self>) {
         Self::choose_folder("Create Here", window, cx, |_, path, window, cx| {
+            let title = format!("Create {}", folder_name(&path));
+            let logged = commands::begin(&path, &title, "git init", cx);
             let created = cx.background_spawn({
                 let path = path.clone();
                 async move { repository::create(&path) }
             });
             cx.spawn_in(window, async move |this, cx| {
                 let result = created.await;
+                cx.update(|_, cx| commands::ended(logged, &result, cx)).ok();
                 let _ = this.update_in(cx, |this, window, cx| match result {
                     Ok(()) => this.open(path, window, cx),
                     Err(error) => {
@@ -592,63 +599,12 @@ impl Workspace {
     }
 
     fn show_log(&mut self, _: &ShowLog, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.project() else {
+        if window.has_active_dialog(cx) {
             return;
-        };
-        let repository = project.read(cx).repository().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let colors = cx.theme();
-            let now = time::now();
-            let entries: Vec<_> = repository
-                .read(cx)
-                .log()
-                .map(|entry| {
-                    let color = match entry.succeeded {
-                        Some(true) => colors.success,
-                        Some(false) => colors.danger,
-                        None => colors.muted_foreground,
-                    };
-                    v_flex()
-                        .py_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().flex_none().size_1p5().rounded_full().bg(color))
-                                .child(div().flex_1().min_w_0().child(entry.command.clone()))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(colors.muted_foreground)
-                                        .child(time::age(entry.time, now)),
-                                ),
-                        )
-                        .when(!entry.said.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .pl_4()
-                                    .text_color(colors.muted_foreground)
-                                    .child(entry.said.clone()),
-                            )
-                        })
-                })
-                .collect();
-            let is_empty = entries.is_empty();
-            dialog
-                .title("Command log")
-                .w(theme::WIDE_DIALOG_WIDTH)
-                .child(
-                    v_flex()
-                        .id("log")
-                        .max_h(theme::LIST_HEIGHT)
-                        .overflow_y_scroll()
-                        .font_family(colors.mono_font_family.clone())
-                        .text_size(theme::SMALL_TEXT)
-                        .children(entries)
-                        .when(is_empty, |list| {
-                            list.child("Commands that change the repository will be listed here.")
-                        }),
-                )
-        });
+        }
+        let project = self.project();
+        let path = project.map(|project| project.read(cx).repository().read(cx).path().to_owned());
+        command_history::open(path, window, cx);
     }
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -889,7 +845,15 @@ impl Workspace {
             }
         };
         let ahead = repository.divergence().unwrap_or_default().ahead;
-        let command = repository.log().next().map(|entry| entry.command.clone());
+        let command = commands::last(repository.path(), cx).map(|entry| {
+            let is_silent = entry.command.is_empty();
+            if is_silent {
+                &entry.title
+            } else {
+                &entry.command
+            }
+            .clone()
+        });
         bar.left(note(state.into()))
             .when(ahead > 0, |bar| {
                 let waiting = note(format!("{ahead} to push").into());
@@ -902,7 +866,7 @@ impl Workspace {
                     .xsmall()
                     .max_w(theme::DIALOG_WIDTH)
                     .font_family(cx.theme().mono_font_family.clone())
-                    .label(command.unwrap_or_else(|| "Command log".into()))
+                    .label(command.unwrap_or_else(|| "Command history".into()))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowLog), cx)),
             )
             .right(note(repository.path().display().to_string().into()))

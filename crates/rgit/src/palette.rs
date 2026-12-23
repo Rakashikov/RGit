@@ -161,7 +161,7 @@ fn commands() -> Vec<Entry> {
             IconName::CircleDashed,
             ToggleSeparateChanges,
         ),
-        entry("Command log", IconName::Terminal, ShowLog),
+        entry("Command history", IconName::Terminal, ShowLog),
         entry("Refresh", IconName::RefreshCw, Refresh),
     ]
 }

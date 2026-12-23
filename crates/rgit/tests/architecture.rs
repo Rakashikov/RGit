@@ -62,9 +62,9 @@ fn the_interface_reaches_git_only_through_the_engine() {
     let dependencies = dependencies("rgit");
     assert!(!dependencies.contains("gix"));
     assert_eq!(offenders("rgit/src", &[], &["process::Command"]), [""; 0]);
-    // The session is no part of a repository: it is the window's own memory.
+    // Neither is a part of a repository: they are the window's own memory.
     assert_eq!(
-        offenders("rgit/src", &["session.rs"], &["std::fs"]),
+        offenders("rgit/src", &["session.rs", "commands.rs"], &["std::fs"]),
         [""; 0]
     );
 }

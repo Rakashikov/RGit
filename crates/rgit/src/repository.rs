@@ -10,11 +10,14 @@ use std::{
 use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
-    Commit, Content, Divergence, Error, FileDiff, Head, Journal, ObjectId, Operation, Outcome,
-    PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
+    Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Journal, ObjectId, Operation,
+    Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
 };
 
-use crate::actions::Scope;
+use crate::{
+    actions::Scope,
+    commands::{self, End},
+};
 
 /// Pages in flight. A slow window makes the reader wait instead of filling the memory.
 const READ_AHEAD: usize = 8;
@@ -31,8 +34,6 @@ const URGENT: usize = 6;
 const KEPT: (usize, usize) = (600, 64 * 1024 * 1024);
 /// Work that is done sooner is not shown as running.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
-/// Entries of the command log. Older ones are forgotten.
-const LOG_ENTRIES: usize = 200;
 
 type Known = Option<(Arc<Refs>, Scope)>;
 
@@ -65,7 +66,10 @@ pub struct Repository {
     /// The running work takes long enough to be shown.
     is_slow: bool,
     patience: Option<Task<()>>,
-    log: VecDeque<LogEntry>,
+    /// The command that runs, or ran last, in the command history.
+    logged: Option<u64>,
+    /// The next one is a fetch nobody has asked for.
+    starts_routine: bool,
     fetched: Option<i64>,
     /// When a fetch was begun, also one that failed.
     fetch_tried: Option<i64>,
@@ -153,16 +157,6 @@ struct Side {
     progress: Option<Progress>,
     /// Ahead and behind for every branch with an upstream.
     divergence: HashMap<String, Divergence>,
-}
-
-/// A command that has changed the repository, as it would be typed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LogEntry {
-    pub command: SharedString,
-    pub time: i64,
-    /// `None` while it runs.
-    pub succeeded: Option<bool>,
-    pub said: SharedString,
 }
 
 /// Things that happen once, as opposed to state that can be read at any time.
@@ -313,7 +307,8 @@ impl Repository {
             pending: HashMap::new(),
             is_slow: false,
             patience: None,
-            log: VecDeque::new(),
+            logged: None,
+            starts_routine: false,
             failure: None,
             distrusted: None,
             reported: None,
@@ -323,6 +318,12 @@ impl Repository {
             ahead: Ahead::default(),
             uncommitted: Uncommitted::default(),
         };
+        cx.on_release(|this, cx| {
+            if let Some(logged) = this.logged {
+                commands::abandon(logged, cx);
+            }
+        })
+        .detach();
         this.refresh(cx);
         this
     }
@@ -444,11 +445,6 @@ impl Repository {
     /// The title of the operation that runs now.
     pub fn running(&self) -> Option<&SharedString> {
         self.running.as_ref()
-    }
-
-    /// Every command that has changed the repository, newest first.
-    pub fn log(&self) -> impl ExactSizeIterator<Item = &LogEntry> {
-        self.log.iter()
     }
 
     /// Reads something that is not kept here. Drop the task when nobody waits for it any more.
@@ -593,9 +589,12 @@ impl Repository {
         let Some(path) = self.distrusted.clone() else {
             return;
         };
+        let command = Repo::trust_command(&path).to_string();
+        let logged = commands::begin(&self.path, "Trust the folder", &command, cx);
         let trusting = cx.background_spawn(async move { Repo::trust(&path) });
         cx.spawn(async move |this, cx| {
             let result = trusting.await;
+            cx.update(|cx| commands::ended(logged, &result, cx));
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.refresh(cx),
                 Err(error) => cx.emit(RepositoryEvent::Failed {
@@ -745,12 +744,24 @@ impl Repository {
             self.fetch_tried = Some(crate::time::now());
         }
         let is_staging = whole_files.is_some() || matches!(operation, Operation::StageLines(_));
-        let command = operation.describe().into();
+        let logged = match &operation {
+            // Which of them it was is what one looks for.
+            Operation::Commit { message, .. } => {
+                let subject = message.lines().next().unwrap_or_default();
+                format!("{}: {subject}", operation.title())
+            }
+            _ => operation.title(),
+        };
+        if self.starts_routine {
+            // Every few minutes one that nobody has asked for would bury the others.
+            self.logged = None;
+        } else {
+            self.log(&logged, &operation.describe(), cx);
+        }
         let unfinished = self.unfinished.clone();
         let running = operation.clone();
         self.work(
             operation.title().into(),
-            command,
             move |repo| repo.resume(&running, unfinished),
             |this, title, outcome, cx| match outcome {
                 Outcome::Done(step) => {
@@ -769,6 +780,9 @@ impl Repository {
                 }
                 Outcome::Paused { said, unfinished } => {
                     this.unfinished = Some(unfinished);
+                    if let Some(logged) = this.logged {
+                        commands::finish(logged, End::Paused, &said, cx);
+                    }
                     cx.emit(RepositoryEvent::Paused {
                         title,
                         said: said.into(),
@@ -783,8 +797,9 @@ impl Repository {
     /// A fetch nobody has asked for. It speaks only when something is wrong, and says it once.
     pub fn fetch_routinely(&mut self, cx: &mut Context<Self>) {
         if self.running.is_none() {
+            self.starts_routine = true;
             self.perform(Operation::Fetch, cx);
-            self.is_routine = true;
+            self.starts_routine = false;
         }
     }
 
@@ -807,20 +822,27 @@ impl Repository {
         then: impl FnOnce(&mut Journal) + 'static,
         cx: &mut Context<Self>,
     ) {
+        if self.running.is_some() {
+            return;
+        }
+        let title = format!("{verb}: {}", step.title());
+        self.log(&title, "", cx);
         self.work(
-            format!("{verb}: {}", step.title()).into(),
-            format!("# {verb}: {}", step.title()).into(),
+            title.into(),
             move |repo| repo.revert(&step),
             |this, _, (), _| then(&mut this.journal),
             cx,
         );
     }
 
+    fn log(&mut self, title: &str, command: &str, cx: &mut App) {
+        self.logged = Some(commands::begin(&self.path, title, command, cx));
+    }
+
     /// The one place where the repository is changed, so two changes never overlap.
     fn work<T: Send + 'static>(
         &mut self,
         title: SharedString,
-        command: SharedString,
         change: impl FnOnce(Repo) -> rgit_core::Result<T> + Send + 'static,
         then: impl FnOnce(&mut Self, SharedString, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -829,7 +851,7 @@ impl Repository {
             return;
         }
         self.running = Some(title.clone());
-        self.is_routine = false;
+        self.is_routine = self.starts_routine;
         self.is_slow = false;
         self.patience = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
@@ -838,13 +860,6 @@ impl Repository {
                 cx.notify();
             });
         }));
-        self.log.push_front(LogEntry {
-            command,
-            time: crate::time::now(),
-            succeeded: None,
-            said: SharedString::default(),
-        });
-        self.log.truncate(LOG_ENTRIES);
         let path = self.path.clone();
         let change = cx.background_spawn(async move { change(Repo::discover(path)?) });
         self.working = Some(cx.spawn(async move |this, cx| {
@@ -855,11 +870,8 @@ impl Repository {
                 this.patience = None;
                 this.is_staging = false;
                 let is_done = result.is_ok();
-                if let Some(entry) = this.log.front_mut() {
-                    entry.succeeded = Some(result.is_ok());
-                    if let Err(error) = &result {
-                        entry.said = error.to_string().into();
-                    }
+                if let Some(logged) = this.logged {
+                    commands::ended(logged, &result, cx);
                 }
                 match result {
                     Ok(result) => {
@@ -958,6 +970,11 @@ pub fn summary(path: &Path) -> rgit_core::Result<Summary> {
 
 pub fn create(path: &Path) -> rgit_core::Result<()> {
     Repo::init(path).map(drop)
+}
+
+/// What `clone_into` runs, as it would be typed.
+pub fn clone_command(url: &str, path: &Path) -> String {
+    GitCommand::new(["clone", url, &path.to_string_lossy()]).to_string()
 }
 
 pub fn clone_into(url: &str, path: &Path) -> rgit_core::Result<()> {

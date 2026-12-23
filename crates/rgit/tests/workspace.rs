@@ -9,13 +9,17 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, Entity, Modifiers, ScrollDelta, TestAppContext,
-    Window, WindowOptions, component::WindowExt as _, point, px, test::TestWindowExt as _,
+    Window, WindowOptions,
+    component::WindowExt as _,
+    point, px,
+    test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rgit::{
     actions::{
         self, CheckForUpdates, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext,
-        SelectPrevious, ToggleFile, ToggleSeparateChanges, ToggleSummary, Undo,
+        SelectPrevious, ShowLog, ToggleFile, ToggleSeparateChanges, ToggleSummary, Undo,
     },
+    commands::{self, End},
     diff::FileView,
     files::{Part, Showing},
     history::Selection,
@@ -190,7 +194,7 @@ async fn an_operation_runs_and_is_undone_and_redone(cx: &mut TestAppContext) {
         let repository = f.repository(cx);
         assert_eq!(repository.refs().unwrap().head.branch(), Some("side"));
         assert_eq!(
-            repository.log().last().unwrap().command,
+            commands::last(repository.path(), cx).unwrap().command,
             "git switch --no-guess side"
         );
     });
@@ -1294,4 +1298,90 @@ async fn an_open_summary_is_there_again_after_a_restart(cx: &mut TestAppContext)
         let summary = f.project(cx).summary().unwrap().read(cx);
         assert_eq!(summary.digest().totals.commits, 2);
     });
+}
+
+/// Title and end of every command in the history, oldest first.
+fn history(cx: &App) -> Vec<(String, Option<End>)> {
+    let entries = commands::all(cx).iter();
+    entries
+        .map(|entry| (entry.title.clone(), entry.end))
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn the_command_history_survives_a_restart(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    let switch = |branch: &str| {
+        Perform(Operation::Switch {
+            branch: branch.into(),
+        })
+    };
+    f.dispatch(switch("side"), cx);
+    f.dispatch(Undo, cx);
+    f.dispatch(switch("missing"), cx);
+    let expected = [
+        ("Switch to side".to_owned(), Some(End::Done)),
+        ("Undo: Switch to side".to_owned(), Some(End::Done)),
+        ("Switch to missing".to_owned(), Some(End::Failed)),
+    ];
+    cx.update(|cx| assert_eq!(history(cx), expected));
+
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        assert_eq!(history(cx), expected);
+        let last = commands::last(f.repository(cx).path(), cx).unwrap();
+        assert!(last.said.contains("missing"), "{}", last.said);
+        assert!(last.millis.is_some());
+    });
+    f.dispatch(switch("side"), cx);
+    cx.update(|cx| assert_eq!(history(cx).len(), 4));
+
+    cx.update(|cx| commands::clear(None, cx));
+    cx.run_until_parked();
+    let _f = f.restart(&file, cx).await;
+    cx.update(|cx| assert_eq!(history(cx), []));
+}
+
+#[gpui_kit::test]
+async fn an_unfinished_command_is_not_running_after_a_restart(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    let id = cx.update(|cx| {
+        let url = "git clone https://me:secret@example.com/a.git";
+        let id = commands::begin(Path::new("a"), "Clone a", url, cx);
+        assert!(commands::is_running(id, cx));
+        id
+    });
+    let _f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        assert_eq!(history(cx), [("Clone a".to_owned(), None)]);
+        assert!(!commands::is_running(id, cx));
+    });
+    let text = std::fs::read_to_string(saved.path().join("session-commands.jsonl")).unwrap();
+    assert!(!text.contains("secret"));
+}
+
+#[gpui_kit::test]
+async fn the_command_history_opens_and_lists(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(
+        Perform(Operation::Switch {
+            branch: "side".into(),
+        }),
+        cx,
+    );
+    f.dispatch(Undo, cx);
+    f.dispatch(ShowLog, cx);
+    f.in_window(cx, |window, cx| assert!(window.has_active_dialog(cx)));
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find_by_label("Copy command").is_some());
+    });
+    // The second one, although the cursor is in the text field.
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.click("copy command", cx));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("git switch --no-guess side"));
 }

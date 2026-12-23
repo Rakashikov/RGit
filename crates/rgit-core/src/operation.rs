@@ -311,7 +311,7 @@ impl Operation {
         }
     }
 
-    /// What runs, as it would be typed. For the command log.
+    /// What runs, as it would be typed. For the command history.
     pub fn describe(&self) -> String {
         match self.commands() {
             Ok(commands) => {

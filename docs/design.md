@@ -67,6 +67,12 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - Another commit appears in one step, once its text and files have been read. Until then the old one stays.
 - Text that changes the height of a panel opens smoothly, so what is below it glides.
 
+## Command history
+
+`Ctrl+H`, or the last command in the status bar. Newest first, a heading for every day, one line for a command: how it
+ended as a sign, the wish in words, the command in the code font, duration and time. All about the selected one stands
+below, in a place of fixed height. Clearing asks in the same line.
+
 ## Summary
 
 The commits of a project as a page of charts, beside the branches. One period and one person apply to all of them.

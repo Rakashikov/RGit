@@ -75,6 +75,26 @@ pub fn moment(time: i64, offset: i32) -> String {
     format!("{} {:02}:{:02}", date(time), minutes / 60, minutes % 60)
 }
 
+/// The day on somebody's clock, counted from the Unix epoch.
+pub fn local_day(time: i64, offset: i32) -> i64 {
+    (time + i64::from(offset)).div_euclid(DAY)
+}
+
+/// `14:05`, on the clock of the person who was there.
+pub fn clock(time: i64, offset: i32) -> String {
+    let minutes = (time + i64::from(offset)).rem_euclid(DAY) / MINUTE;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// `Today`, `Yesterday` or `Oct 31, 2026`, above what happened on that day.
+pub fn heading(day: i64, today: i64) -> String {
+    match today - day {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => full_day(day),
+    }
+}
+
 /// `December`, with the year unless it is this one.
 pub fn month(time: i64, now: i64) -> String {
     let (year, month, _) = civil(time);
@@ -147,6 +167,9 @@ mod tests {
         assert_eq!(age(951_782_400, now), "Feb 2000");
         assert_eq!(age(0, now), "Jan 1970");
         assert_eq!(age(-DAY, now), "Dec 1969");
+        assert_eq!(clock(now, 5 * 3600 + 1800), "05:30");
+        assert_eq!(local_day(now - 1, 3600), now / DAY);
+        assert_eq!(heading(now / DAY - 1, now / DAY), "Yesterday");
         assert_eq!(full_day(now / DAY), "Dec 22, 2026");
         assert_eq!(tick(now / DAY, true), "Dec 2026");
         assert_eq!(new_month(now / DAY), None);

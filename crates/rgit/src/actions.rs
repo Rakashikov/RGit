@@ -294,6 +294,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("g", ToggleOverview, Some("Summary")),
         KeyBinding::new("m", ToggleSummary, Some("Summary")),
         KeyBinding::new("down", SelectNext, Some("Summary")),
+        KeyBinding::new("down", SelectNext, Some("CommandHistory")),
+        KeyBinding::new("up", SelectPrevious, Some("CommandHistory")),
+        // Also while a command is searched for: one line of text has no use for them.
+        KeyBinding::new("down", SelectNext, Some("CommandHistory > Input")),
+        KeyBinding::new("up", SelectPrevious, Some("CommandHistory > Input")),
+        KeyBinding::new("ctrl-h", ShowLog, everywhere),
         KeyBinding::new("up", SelectPrevious, Some("Summary")),
         KeyBinding::new("d", ShowDiff, list),
         KeyBinding::new("b", ShowBlame, list),
@@ -363,6 +369,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("New tab", Box::new(ShowStart), all),
         ("Close tab", Box::new(CloseTab), all),
         ("Next tab", Box::new(NextTab), all),
+        ("Command history", Box::new(ShowLog), all),
         ("Settings", Box::new(ShowSettings), all),
     ]
 }
@@ -419,7 +426,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Add Remote…", AddRemote),
             MenuItem::action("Open in Browser", OpenOnline),
             line(),
-            MenuItem::action("Command Log", ShowLog),
+            MenuItem::action("Command History", ShowLog),
             MenuItem::action("Refresh", Refresh),
         ]),
         Menu::new("Branch").items([

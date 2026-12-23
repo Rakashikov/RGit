@@ -36,7 +36,8 @@ installed when you close RGit. You can switch this off in the settings.
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
 - **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
-  sign-ins work as in the terminal. The command log shows every command.
+  sign-ins work as in the terminal. The command history
+  shows every command RGit has run, also those of the last weeks.
 
 | Conflicts | Overview |
 | --- | --- |
@@ -75,6 +76,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
 | `G` | Overview |
 | `M` | Summary |
+| `Ctrl+H` | Command history |
 | `F1` | All shortcuts |
 
 ## Known limits

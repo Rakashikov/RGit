@@ -7,6 +7,8 @@
 mod about;
 pub mod actions;
 mod chart;
+mod command_history;
+pub mod commands;
 mod conflict;
 pub mod controls;
 mod dialogs;
