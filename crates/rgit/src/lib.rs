@@ -6,11 +6,13 @@
 
 mod about;
 pub mod actions;
+mod ansi;
 mod chart;
 mod command_history;
 pub mod commands;
+pub mod completion;
 mod conflict;
-pub mod controls;
+mod controls;
 mod dialogs;
 pub mod diff;
 mod effects;
@@ -36,6 +38,7 @@ mod start;
 pub mod state;
 pub mod summary;
 mod syntax;
+pub mod terminal;
 pub mod theme;
 mod time;
 pub mod update;

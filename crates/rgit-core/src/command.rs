@@ -3,6 +3,7 @@ use std::{
     io::{Read as _, Write as _},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use crate::{Error, Result};
@@ -12,6 +13,83 @@ use crate::{Error, Result};
 pub struct GitCommand {
     args: Vec<String>,
     input: Option<Vec<u8>>,
+}
+
+/// Ends a command that runs on another thread.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<Mutex<Running>>);
+
+#[derive(Debug, Default)]
+struct Running {
+    /// The process, while there is one.
+    id: Option<u32>,
+    was_stopped: bool,
+}
+
+impl Stop {
+    /// Ends the command and everything it has started. Blocks.
+    pub fn stop(&self) {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        running.was_stopped = true;
+        // The lock is held: until then the number belongs to our process.
+        if let Some(id) = running.id {
+            end(id);
+        }
+    }
+
+    pub fn was_stopped(&self) -> bool {
+        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        running.was_stopped
+    }
+
+    fn set(&self, id: Option<u32>) {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        running.id = id;
+        // It was stopped before it could start.
+        if let (true, Some(id)) = (running.was_stopped, id) {
+            end(id);
+        }
+    }
+}
+
+/// Ends a process with its children: `git` starts others for the network and for hooks.
+fn end(id: u32) {
+    #[cfg(windows)]
+    let mut ending = {
+        let mut ending = Command::new("taskkill");
+        ending.args(["/T", "/F", "/PID", &id.to_string()]);
+        ending
+    };
+    #[cfg(not(windows))]
+    let mut ending = {
+        let mut ending = Command::new("kill");
+        ending.args(["-TERM", "--", &format!("-{id}")]);
+        ending
+    };
+    without_window(&mut ending);
+    let ended = ending.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if let Err(error) = ended {
+        tracing::warn!(%error, "could not stop a command");
+    }
+}
+
+fn without_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// How a typed command has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct End {
+    pub code: Option<i32>,
+    pub was_stopped: bool,
+    pub was_cut: bool,
 }
 
 /// Settings of the user that would change what the commands print. Names stay readable, and
@@ -117,30 +195,90 @@ impl GitCommand {
         })
     }
 
-    fn start(&self, dir: &Path, errors: Stdio) -> Result<Child> {
+    /// Runs in `dir` like in a terminal with so many `columns`, in colour, and passes on what it
+    /// prints as soon as it comes. Beyond `limit` bytes the command is ended.
+    pub(crate) fn stream(
+        &self,
+        dir: &Path,
+        columns: usize,
+        limit: Option<usize>,
+        stop: &Stop,
+        say: &mut dyn FnMut(&[u8]),
+    ) -> Result<End> {
+        // One pipe for both, so errors stand between the lines they belong to.
+        let (mut output, writer) = std::io::pipe().map_err(crate::error::read)?;
+        let mut git = self.prepare(dir, &["core.quotePath=false", "color.ui=always"]);
+        git.stdin(Stdio::null())
+            .stderr(writer.try_clone().map_err(crate::error::read)?)
+            .stdout(writer)
+            .env("COLUMNS", columns.to_string())
+            // A list of steps that nobody could edit must not simply run.
+            .env("GIT_SEQUENCE_EDITOR", "false");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            git.process_group(0);
+        }
+        let mut child = git.spawn().map_err(Error::GitMissing)?;
+        // It holds the other ends of the pipe: the output would never end.
+        drop(git);
+        stop.set(Some(child.id()));
+        let (mut buffer, mut read, mut was_cut) = ([0; 8192], 0, false);
+        loop {
+            let count = match output.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if stop.was_stopped() {
+                break;
+            }
+            say(&buffer[..count]);
+            read += count;
+            if limit.is_some_and(|limit| read >= limit) {
+                was_cut = true;
+                // It may have ended in this moment.
+                let _ = child.kill();
+                break;
+            }
+        }
+        // With the pipe closed also a child of the child ends.
+        drop(output);
+        let status = child.wait().map_err(crate::error::read);
+        stop.set(None);
+        let was_stopped = stop.was_stopped();
+        Ok(End {
+            code: status?.code().filter(|_| !was_stopped && !was_cut),
+            was_stopped,
+            was_cut,
+        })
+    }
+
+    fn prepare(&self, dir: &Path, settings: &[&str]) -> Command {
         tracing::debug!(command = %self, "run");
         let mut git = Command::new("git");
         git.current_dir(dir)
-            .args(PRINT_PLAINLY.iter().flat_map(|setting| ["-c", setting]))
+            .args(settings.iter().flat_map(|setting| ["-c", setting]))
             .args(&self.args)
-            .stdin(if self.input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(errors)
             // Without a terminal git must fail instead of waiting for a password or an editor.
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true")
             // Messages do not depend on the system language.
             .env("LC_ALL", "C");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            git.creation_flags(CREATE_NO_WINDOW);
-        }
+        without_window(&mut git);
+        git
+    }
+
+    fn start(&self, dir: &Path, errors: Stdio) -> Result<Child> {
+        let mut git = self.prepare(dir, &PRINT_PLAINLY);
+        git.stdin(if self.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(errors);
         let mut child = git.spawn().map_err(Error::GitMissing)?;
         if let (Some(input), Some(mut stdin)) = (&self.input, child.stdin.take()) {
             // A git that exits early closes the pipe. Its exit code explains why.

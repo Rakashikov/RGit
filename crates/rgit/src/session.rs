@@ -90,6 +90,9 @@ pub struct Settings {
     pub clone_into: Option<PathBuf>,
     /// Start with the repositories that were open the last time.
     pub reopens: bool,
+    /// The terminal is open, in all tabs.
+    #[serde(deserialize_with = "state::lenient")]
+    pub shows_terminal: bool,
     /// Look for new versions, and install them when RGit is closed.
     pub updates: bool,
     /// How far back the summary of a project goes.
@@ -109,6 +112,7 @@ impl Default for Settings {
             fetch_minutes: 0,
             clone_into: None,
             reopens: true,
+            shows_terminal: false,
             updates: true,
             summary_period: Period::default(),
             look: Look::default(),

@@ -39,7 +39,7 @@ use crate::{
         Redo, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory,
         ShowLog, ShowOnly, ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll,
         ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        ToggleSummary, TrustFolder, Undo,
+        ToggleSummary, ToggleTerminal, TrustFolder, Undo,
     },
     command_history, commands, controls,
     dialogs::{self, Field, Questions},
@@ -870,6 +870,18 @@ impl Workspace {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowLog), cx)),
             )
             .right(note(repository.path().display().to_string().into()))
+            .right(
+                Button::new("terminal")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::SquareTerminal)
+                    .label("Terminal")
+                    .when(session::settings(cx).shows_terminal, |button| {
+                        controls::lit(button, cx)
+                    })
+                    .tooltip_with_action("Type Git commands", &ToggleTerminal, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTerminal), cx)),
+            )
     }
 
     /// A page with a question replaces the panels. An action starts at the focus, so it would be
@@ -1174,6 +1186,7 @@ impl Render for Workspace {
             ToggleSummary => |project, _, window, cx| project.toggle_summary(window, cx),
             ToggleSidebar => |project, _, _, cx| project.toggle_sidebar(cx),
             ToggleLayers => |project, _, _, cx| project.toggle_layers(cx),
+            ToggleTerminal => |project, _, window, cx| project.toggle_terminal(window, cx),
             // Escape leads back to the list, from wherever the focus is.
             Dismiss => |project, _, window, cx| {
                 if project.has_overview(cx) {

@@ -17,7 +17,7 @@ use crate::{
         ForcePush, GoToChanges, GoToHead, NewBranchHere, NewRepository, NewTagHere, OpenPath,
         OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh, ShowLog,
         ShowSettings, ShowShortcuts, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSplit, ToggleSummary, Undo,
+        ToggleSidebar, ToggleSplit, ToggleSummary, ToggleTerminal, Undo,
     },
     project::Project,
     repository::folder_name,
@@ -150,6 +150,7 @@ fn commands() -> Vec<Entry> {
         entry("Go to current branch", IconName::GitBranch, GoToHead),
         entry("Add remote", IconName::Server, AddRemote),
         entry("Show or hide branches", IconName::Eye, ToggleSidebar),
+        entry("Terminal", IconName::SquareTerminal, ToggleTerminal),
         entry("Show or hide file layers", IconName::Layers, ToggleLayers),
         entry(
             "Diff in one or two columns",

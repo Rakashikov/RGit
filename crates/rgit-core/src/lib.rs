@@ -26,6 +26,7 @@ mod risk;
 mod stash;
 mod statistics;
 mod status;
+mod typed;
 
 /// Seconds east of UTC on this computer, now.
 pub fn local_offset() -> i32 {
@@ -33,7 +34,7 @@ pub fn local_offset() -> i32 {
 }
 
 pub use aligned::{Aligned, Numbered};
-pub use command::GitCommand;
+pub use command::{GitCommand, Stop};
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};
 pub use content::{Content, Contents};
 pub use credential::{credential, forget_token, keep_token, token};
@@ -53,3 +54,4 @@ pub use statistics::{
     Touched, WEEKS,
 };
 pub use status::{Change, Counts, FileStatus, Status};
+pub use typed::{Answer, Refusal, Typed};

@@ -453,7 +453,7 @@ fn beginning(command: &str) -> String {
 }
 
 /// `40 ms`, `1.4 s` and `2 m 5 s`.
-fn took(duration: Duration) -> String {
+pub fn took(duration: Duration) -> String {
     let millis = duration.as_millis();
     match millis {
         0..100 => format!("{millis} ms"),

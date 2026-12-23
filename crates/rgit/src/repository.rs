@@ -11,11 +11,13 @@ use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
     Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Journal, ObjectId, Operation,
-    Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
+    Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Stop, Typed,
+    Unfinished,
 };
 
 use crate::{
     actions::Scope,
+    ansi,
     commands::{self, End},
 };
 
@@ -186,6 +188,24 @@ pub enum RepositoryEvent {
 
 impl EventEmitter<RepositoryEvent> for Repository {}
 
+/// How commands from the terminal are called in the command history.
+pub const TYPED: &str = "Terminal";
+
+/// What a typed command prints, and in the end how it went.
+pub enum Said {
+    Text(Vec<u8>),
+    End(Ending),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ending {
+    /// What Git has returned. `None` when it was stopped or did not start.
+    pub code: Option<i32>,
+    pub was_stopped: bool,
+    /// It would have printed more.
+    pub was_cut: bool,
+}
+
 /// A name shown next to a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Label {
@@ -245,6 +265,24 @@ impl History {
             .iter()
             .flat_map(|page| &page.commits)
             .position(|commit| commit.id == id)
+    }
+
+    /// The first commit whose name begins like this. Compares bytes: there can be very many.
+    pub fn find_id(&self, name: &str) -> Option<ObjectId> {
+        let digit = |ix: usize| {
+            let digit = char::from(*name.as_bytes().get(ix)?).to_digit(16)?;
+            u8::try_from(digit).ok()
+        };
+        let pairs = (0..name.len() / 2).map(|ix| Some(digit(ix * 2)? << 4 | digit(ix * 2 + 1)?));
+        let bytes = pairs.collect::<Option<Vec<_>>>()?;
+        let last = (name.len() % 2 == 1).then(|| digit(name.len() - 1));
+        let commits = self.pages.iter().flat_map(|page| &page.commits);
+        let mut ids = commits.map(|commit| commit.id);
+        ids.find(|id| {
+            let id = id.as_bytes();
+            let fits = |last| id.get(bytes.len()).map(|byte| byte >> 4) == last;
+            id.starts_with(&bytes) && last.is_none_or(fits)
+        })
     }
 
     /// Lanes of the widest page so far.
@@ -831,6 +869,68 @@ impl Repository {
             title.into(),
             move |repo| repo.revert(&step),
             |this, _, (), _| then(&mut this.journal),
+            cx,
+        );
+    }
+
+    /// Runs what the user has typed. Nothing happens while something else runs.
+    pub fn type_in(
+        &mut self,
+        typed: Typed,
+        columns: usize,
+        stop: Stop,
+        say: Sender<Said>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running.is_some() {
+            return;
+        }
+        let command = typed.to_string();
+        self.log(TYPED, &command, cx);
+        let title: String = command.chars().take(40).collect();
+        let unfinished = self.unfinished.clone();
+        let was_paused = self.side.progress.is_some();
+        self.work(
+            title.into(),
+            move |repo| {
+                // Nobody listens when the tab was closed. The command still comes to its end.
+                let answer = repo.type_in(&typed, unfinished, columns, &stop, &mut |text| {
+                    let _ = say.send_blocking(Said::Text(text.to_vec()));
+                });
+                let _ = say.send_blocking(Said::End(Ending {
+                    code: answer.code,
+                    was_stopped: answer.was_stopped,
+                    was_cut: answer.was_cut,
+                }));
+                Ok(answer)
+            },
+            move |this, title, answer, cx| {
+                let said = ansi::plain(&answer.said);
+                for step in &answer.steps {
+                    this.journal.record(step.clone());
+                }
+                let is_paused = answer.unfinished.is_some() && !was_paused;
+                let end = if is_paused {
+                    Some(End::Paused)
+                } else {
+                    (!answer.is_success()).then_some(End::Failed)
+                };
+                if let Some((logged, end)) = this.logged.zip(end) {
+                    let said = if answer.was_stopped {
+                        "Stopped."
+                    } else {
+                        &said
+                    };
+                    commands::finish(logged, end, said, cx);
+                }
+                this.unfinished = answer.unfinished;
+                if is_paused {
+                    cx.emit(RepositoryEvent::Paused {
+                        title,
+                        said: said.into(),
+                    });
+                }
+            },
             cx,
         );
     }

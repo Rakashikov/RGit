@@ -37,7 +37,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
 - **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
   sign-ins work as in the terminal. The command history
-  shows every command RGit has run, also those of the last weeks.
+  shows every command RGit has run, also those of the last weeks. A terminal for everything that has
+  no button: Git commands with completion, and undo works for them, too.
 
 | Conflicts | Overview |
 | --- | --- |
@@ -77,10 +78,12 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `G` | Overview |
 | `M` | Summary |
 | `Ctrl+H` | Command history |
+| `` Ctrl+` `` | Terminal |
 | `F1` | All shortcuts |
 
 ## Known limits
 
+- The terminal runs Git, not a shell: no pipes, and no commands that ask while they run, like `add -p`.
 - Sign-in and pull requests for GitHub and GitLab are written, but not yet tested with real accounts.
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
 - Bitbucket and Azure DevOps only open their pages in the browser.

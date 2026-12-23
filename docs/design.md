@@ -73,6 +73,13 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 ended as a sign, the wish in words, the command in the code font, duration and time. All about the selected one stands
 below, in a place of fixed height. Clearing asks in the same line.
 
+## Terminal
+
+``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output
+are one block with an edge: accent while it runs, then green, red, or grey when it was stopped. Git keeps its colours,
+in the shades of the design. The rest of a command that is probably meant stands behind the cursor in grey. Hints lie
+over the output, so the line never moves. While a command runs, a light runs along the line.
+
 ## Summary
 
 The commits of a project as a page of charts, beside the branches. One period and one person apply to all of them.

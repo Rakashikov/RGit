@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{state::WindowPlace, syntax::Token};
+use crate::{ansi::Ink, state::WindowPlace, syntax::Token};
 
 pub const FONT: &str = "Geist";
 pub const REGULAR_FACE: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
@@ -69,6 +69,12 @@ pub const WIDE_DIALOG_WIDTH: Pixels = px(760.);
 pub const HISTORY_DIALOG_WIDTH: Pixels = px(860.);
 pub const HISTORY_DIALOG_HEIGHT: Pixels = px(560.);
 pub const COMMAND_DETAILS_HEIGHT: Pixels = px(168.);
+/// The terminal: what stands left and right of its text, and the line to type in.
+pub const TERMINAL_INDENT: Pixels = px(14.);
+pub const TERMINAL_EDGE: Pixels = px(16.);
+pub const TERMINAL_LINE_HEIGHT: Pixels = px(42.);
+pub const TERMINAL_HEIGHT: Pixels = px(290.);
+pub const TERMINAL_RANGE: Range<Pixels> = px(140.)..px(1200.);
 pub const LIST_HEIGHT: Pixels = px(420.);
 pub const START_WIDTH: Pixels = px(440.);
 pub const RECENT_HEIGHT: Pixels = px(54.);
@@ -348,6 +354,11 @@ pub fn code_row_height() -> Pixels {
     px((f32::from(look(|look| look.code_size)) * 5. / 3.).round())
 }
 
+/// A line of the terminal, a little airier than code.
+pub fn terminal_row_height() -> Pixels {
+    px((f32::from(look(|look| look.code_size)) * 11. / 6.).round())
+}
+
 pub fn has_grid() -> bool {
     look(|look| look.has_grid)
 }
@@ -377,6 +388,40 @@ pub fn code(token: Token) -> Hsla {
         Token::Call => CODE_CALL,
     })
     .into()
+}
+
+/// Something will be lost, and nothing is yet.
+pub fn warning() -> Hsla {
+    rgb(BRANCHES[1]).into()
+}
+
+/// The colours of a terminal, in the shades of the design: black, red, green, yellow, blue,
+/// magenta, cyan and white, and the same once more, brighter.
+const INKS: [u32; 16] = [
+    0x6b7280, REMOVED, ADDED, 0xf0c274, 0x7f9dff, 0xe39be8, 0x6fd6ff, 0xc5cbd6, 0x8a93a3, 0xffaba0,
+    0xa4f0c4, 0xffdca0, 0xa3b9ff, 0xf0bcf4, 0xa3e6ff, TEXT,
+];
+
+pub fn ink(ink: Ink) -> Hsla {
+    let color = match ink {
+        Ink::Rgb(red, green, blue) => {
+            u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue)
+        }
+        Ink::Palette(ix @ 0..=15) => INKS[usize::from(ix)],
+        // A cube of six shades each.
+        Ink::Palette(ix @ 16..=231) => {
+            let ix = u32::from(ix) - 16;
+            let shade = |part: u32| if part == 0 { 0 } else { 55 + part * 40 };
+            shade(ix / 36) << 16 | shade(ix / 6 % 6) << 8 | shade(ix % 6)
+        }
+        Ink::Palette(ix) => (8 + (u32::from(ix) - 232) * 10) * 0x01_01_01,
+    };
+    let color: Hsla = rgb(color).into();
+    // Dark letters would drown in the dark background.
+    Hsla {
+        l: color.l.max(0.42),
+        ..color
+    }
 }
 
 /// Where a text has nothing and the one beside it has a line.

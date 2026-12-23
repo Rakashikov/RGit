@@ -55,6 +55,13 @@ trusting. Fetches that RGit starts by itself are left out. The file `session-com
 beginning and one at the end, so nothing is rewritten and a crash loses nothing; after 10,000 commands the oldest
 are forgotten at the start. Passwords and tokens in addresses are removed before anything is kept or shown.
 
+**What is typed goes the same way.** `rgit-core/src/typed.rs` reads a line from the terminal without a shell:
+quotes, `&&` and Git aliases, nothing else. `Repo::type_in` compares the names before and after, so undo works for
+typed commands, too. `Typed::loss` says what would be gone for good, and the terminal then wants Enter twice.
+`GitCommand::stream` passes the output on while it comes and can be stopped with all processes it has started.
+In the window `terminal.rs` shows it, `ansi.rs` turns control sequences into colours, and `completion.rs` knows how
+a line could go on. The keys up and down go through the command history, so they reach back before the last start.
+
 **What will be looked at next is already there.** Starting Git takes about 80 ms on Windows, far longer than
 the reading itself. So `Repository::read_ahead` reads the commits around the selected one with a single start
 (`Repo::contents`), further in the direction the user goes, and `FilePanel`, `DiffView` and the layers take them

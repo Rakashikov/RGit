@@ -17,7 +17,8 @@ use gpui_kit::{
 use rgit::{
     actions::{
         self, CheckForUpdates, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext,
-        SelectPrevious, ShowLog, ToggleFile, ToggleSeparateChanges, ToggleSummary, Undo,
+        SelectPrevious, ShowLog, ToggleFile, ToggleSeparateChanges, ToggleSummary, ToggleTerminal,
+        Undo,
     },
     commands::{self, End},
     diff::FileView,
@@ -1384,4 +1385,85 @@ async fn the_command_history_opens_and_lists(cx: &mut TestAppContext) {
     f.in_window(cx, |window, cx| window.click("copy command", cx));
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("git switch --no-guess side"));
+}
+
+/// Types a line into the terminal and waits for its end.
+fn type_in(f: &Fixture, line: &str, cx: &mut TestAppContext) {
+    f.in_window(cx, |window, cx| {
+        let terminal = f.project(cx).terminal().clone();
+        terminal.update(cx, |terminal, cx| terminal.set_line(line, window, cx));
+    });
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+}
+
+fn printed(f: &Fixture, cx: &mut TestAppContext) -> String {
+    cx.update(|cx| f.project(cx).terminal().read(cx).text())
+}
+
+#[gpui_kit::test]
+async fn a_typed_command_runs_and_is_undone(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(ToggleTerminal, cx);
+    type_in(&f, "switch side && log --format=%s", cx);
+    assert_eq!(f.git(["branch", "--show-current"]), "side");
+    assert!(printed(&f, cx).contains("first"));
+    cx.update(|cx| {
+        assert_eq!(f.repository(cx).refs().unwrap().head.branch(), Some("side"));
+        assert_eq!(f.project(cx).terminal().read(cx).line(cx), "");
+    });
+    f.dispatch(Undo, cx);
+    assert_eq!(f.git(["branch", "--show-current"]), "main");
+}
+
+#[gpui_kit::test]
+async fn a_command_that_loses_work_wants_enter_twice(cx: &mut TestAppContext) {
+    let dir = repository();
+    let file = dir.path().join("first");
+    std::fs::write(&file, "changed").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(ToggleTerminal, cx);
+    type_in(&f, "reset --hard", cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+}
+
+#[gpui_kit::test]
+async fn the_terminal_remembers_and_completes(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    f.dispatch(ToggleTerminal, cx);
+    type_in(&f, "status -s", cx);
+    type_in(&f, "switch missing", cx);
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        assert!(session::settings(cx).shows_terminal);
+        let ends: Vec<_> = history(cx).into_iter().map(|(_, end)| end).collect();
+        assert_eq!(ends, [Some(End::Done), Some(End::Failed)]);
+    });
+    // It is open, so this goes there.
+    f.dispatch(ToggleTerminal, cx);
+    let line = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).terminal().read(cx).line(cx));
+    let press = |key: &str, cx: &mut TestAppContext| {
+        f.in_window(cx, |window, cx| window.press(key, cx));
+    };
+    press("up", cx);
+    assert_eq!(line(cx), "git switch missing");
+    press("up", cx);
+    assert_eq!(line(cx), "git status -s");
+    press("down", cx);
+    press("down", cx);
+    assert_eq!(line(cx), "");
+    f.in_window(cx, |window, cx| {
+        let terminal = f.project(cx).terminal().clone();
+        terminal.update(cx, |terminal, cx| terminal.set_line("merge si", window, cx));
+    });
+    press("tab", cx);
+    assert_eq!(line(cx), "merge side ");
+    press("ctrl-c", cx);
+    assert_eq!(line(cx), "");
+    // A second time it closes.
+    f.dispatch(ToggleTerminal, cx);
+    cx.update(|cx| assert!(!session::settings(cx).shows_terminal));
 }

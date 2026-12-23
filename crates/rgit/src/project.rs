@@ -45,6 +45,7 @@ use crate::{
     stage::{Stage, StageEvent},
     state::ProjectState,
     summary::{Summary, SummaryEvent},
+    terminal::{Terminal, TerminalEvent},
     theme,
 };
 
@@ -68,6 +69,9 @@ pub struct Project {
     has_appeared: bool,
     /// Its tab is the chosen one.
     is_on_screen: bool,
+    terminal: Entity<Terminal>,
+    /// Whether it is open: what is in it comes in when that changes.
+    terminal_entrance: motion::Entrance<bool>,
     /// Something that waits for the repository to be read.
     waiting: Option<Subscription>,
     /// A repository was created on a service. The branch follows as soon as its remote is there.
@@ -95,6 +99,7 @@ impl Project {
         let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
         let merge = cx.new(|cx| MergeView::new(repository.clone(), cx));
         let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
+        let terminal = cx.new(|cx| Terminal::new(repository.clone(), window, cx));
         let commit = state.commit.as_ref().and_then(|id| id.parse().ok());
         history.update(cx, |history, _| {
             history.restore(commit, state.is_on_changes)
@@ -157,6 +162,14 @@ impl Project {
                 DiffEvent::MakeRoom => this.merge.update(cx, |merge, cx| merge.set_wide(false, cx)),
             }),
             cx.subscribe(&merge, |_, _, _: &MergeEvent, cx| cx.notify()),
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |this, _, event, window, cx| match event {
+                    TerminalEvent::Reveal(id) => this.reveal(*id, window, cx),
+                    TerminalEvent::Leave => this.focus_handle(cx).focus(window, cx),
+                },
+            ),
             cx.subscribe(&stage, |this, _, event, cx| {
                 let StageEvent::Selected(path) = event;
                 this.files
@@ -191,6 +204,8 @@ impl Project {
             shows_summary: false,
             has_appeared: false,
             is_on_screen: false,
+            terminal,
+            terminal_entrance: motion::Entrance::default(),
             waiting: None,
             is_publishing: false,
             finds: false,
@@ -266,7 +281,7 @@ impl Project {
         }
         if !is_on_changes && std::mem::take(&mut self.finds) {
             self.focus_filter(window, cx);
-        } else if !window.has_active_dialog(cx) {
+        } else if !window.has_active_dialog(cx) && !self.terminal.read(cx).is_focused(window, cx) {
             self.focus_handle(cx).focus(window, cx);
         }
     }
@@ -1281,6 +1296,25 @@ impl Project {
         cx.notify();
     }
 
+    pub fn terminal(&self) -> &Entity<Terminal> {
+        &self.terminal
+    }
+
+    /// Opens the terminal or goes there. From there it closes it.
+    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_open = session::settings(cx).shows_terminal;
+        let closes = is_open && self.terminal.read(cx).is_focused(window, cx);
+        if is_open == closes {
+            session::update(cx, |session| session.settings.shows_terminal = !closes);
+        }
+        if closes {
+            self.focus_handle(cx).focus(window, cx);
+        } else {
+            self.terminal.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn has_overview(&self, cx: &App) -> bool {
         self.overview
             .as_ref()
@@ -1623,37 +1657,57 @@ impl Render for Project {
                 this.decide(Choice::Take(Side::Theirs), cx);
             }))
             .on_action(cx.listener(|this, _: &TakeBoth, _, cx| this.decide(Choice::Both, cx)));
+        let above = div()
+            .relative()
+            .size_full()
+            .when(!is_covered, |page| {
+                page.child(
+                    div().size_full().opacity(panels).child(
+                        // The branches stay where they are, whatever is beside them.
+                        controls::columns("columns", cx)
+                            .child(
+                                resizable_panel()
+                                    .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
+                                    .size_range(theme::SIDEBAR_RANGE)
+                                    .visible(session::settings(cx).look.shows_sidebar)
+                                    .child(self.sidebar.clone()),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .child(self.entrance.page(div().size_full()).child(panels_now)),
+                            ),
+                    ),
+                )
+            })
+            .children(overview.map(|overview| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(overview)
+            }));
+        let shows_terminal = session::settings(cx).shows_terminal;
+        self.terminal_entrance.update(shows_terminal, window, cx);
+        let place = div().flex_1().min_h_0();
+        if !shows_terminal {
+            return page.child(place.child(above));
+        }
         page.child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .when(!is_covered, |page| {
-                    page.child(
-                        div().size_full().opacity(panels).child(
-                            // The branches stay where they are, whatever is beside them.
-                            controls::columns("columns", cx)
-                                .child(
-                                    resizable_panel()
-                                        .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
-                                        .size_range(theme::SIDEBAR_RANGE)
-                                        .visible(session::settings(cx).look.shows_sidebar)
-                                        .child(self.sidebar.clone()),
-                                )
-                                .child(resizable_panel().child(
-                                    self.entrance.page(div().size_full()).child(panels_now),
-                                )),
-                        ),
-                    )
-                })
-                .children(overview.map(|overview| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .child(overview)
-                })),
+            place.child(
+                controls::rows("terminal", cx)
+                    .child(resizable_panel().child(above))
+                    .child(
+                        resizable_panel()
+                            .size(controls::size("terminal", theme::TERMINAL_HEIGHT, cx))
+                            .size_range(theme::TERMINAL_RANGE)
+                            .child(
+                                self.terminal_entrance
+                                    .page(div().size_full())
+                                    .child(self.terminal.clone()),
+                            ),
+                    ),
+            ),
         )
     }
 }

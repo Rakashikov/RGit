@@ -220,6 +220,14 @@ gpui_kit::actions!(
         ToggleOverview,
         ToggleSummary,
         ToggleSidebar,
+        /// Opens the terminal, goes to it, or closes it when the keyboard is there already.
+        ToggleTerminal,
+        /// Goes on with the word in the terminal.
+        CompleteCommand,
+        /// Takes the grey rest of a command.
+        AcceptSuggestion,
+        StopCommand,
+        ClearTerminal,
         ToggleLayers,
         ToggleSplit,
         /// Uncommitted changes on a page of their own, or below the graph.
@@ -300,6 +308,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("CommandHistory > Input")),
         KeyBinding::new("up", SelectPrevious, Some("CommandHistory > Input")),
         KeyBinding::new("ctrl-h", ShowLog, everywhere),
+        KeyBinding::new("ctrl-`", ToggleTerminal, everywhere),
+        KeyBinding::new("up", SelectPrevious, Some("Terminal > Input")),
+        KeyBinding::new("down", SelectNext, Some("Terminal > Input")),
+        KeyBinding::new("tab", CompleteCommand, Some("Terminal > Input")),
+        KeyBinding::new("right", AcceptSuggestion, Some("Terminal > Input")),
+        KeyBinding::new("end", AcceptSuggestion, Some("Terminal > Input")),
+        KeyBinding::new("ctrl-c", StopCommand, Some("Terminal > Input")),
+        KeyBinding::new("ctrl-l", ClearTerminal, Some("Terminal > Input")),
+        KeyBinding::new("escape", Dismiss, Some("Terminal > Input")),
         KeyBinding::new("up", SelectPrevious, Some("Summary")),
         KeyBinding::new("d", ShowDiff, list),
         KeyBinding::new("b", ShowBlame, list),
@@ -369,6 +386,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("New tab", Box::new(ShowStart), all),
         ("Close tab", Box::new(CloseTab), all),
         ("Next tab", Box::new(NextTab), all),
+        ("Terminal", Box::new(ToggleTerminal), all),
         ("Command history", Box::new(ShowLog), all),
         ("Settings", Box::new(ShowSettings), all),
     ]
@@ -402,6 +420,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Overview", ToggleOverview),
             MenuItem::action("Summary", ToggleSummary),
             line(),
+            MenuItem::action("Terminal", ToggleTerminal),
             MenuItem::action("Branches Panel", ToggleSidebar),
             MenuItem::action("File Layers", ToggleLayers),
             MenuItem::action("Diff in Two Columns", ToggleSplit),

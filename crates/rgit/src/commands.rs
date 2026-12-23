@@ -4,7 +4,7 @@
 //! only ever added, so a crash costs nothing, and a command without an end was interrupted.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::Write as _,
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use std::{
 use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::time;
+use crate::{repository::TYPED, time};
 
 /// With more than `MOST` commands the oldest are forgotten at the next start.
 const MOST: usize = 10_000;
@@ -312,6 +312,16 @@ pub fn all(cx: &App) -> &[Arc<Entry>] {
 pub fn last<'a>(repository: &Path, cx: &'a App) -> Option<&'a Arc<Entry>> {
     let mut entries = all(cx).iter().rev();
     entries.find(|entry| entry.repository == repository)
+}
+
+/// What the user has typed in a repository, newest first, every command once.
+pub fn typed<'a>(repository: &Path, cx: &'a App) -> impl Iterator<Item = &'a str> {
+    let mut seen = HashSet::new();
+    let entries = all(cx).iter().rev();
+    entries
+        .filter(move |entry| entry.repository == repository && entry.title == TYPED)
+        .map(|entry| &*entry.command)
+        .filter(move |command| seen.insert(*command))
 }
 
 pub fn is_running(id: u64, cx: &App) -> bool {

@@ -90,6 +90,12 @@ const REST: Duration = Duration::from_secs(20);
 pub const LINE_DELAY: Duration = Duration::from_millis(5);
 pub const LINE_ENTRY: Duration = Duration::from_millis(180);
 
+/// For what goes round and round, wherever it began.
+pub fn clock() -> Duration {
+    static BEGAN: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    BEGAN.elapsed()
+}
+
 struct Touched(Instant);
 
 impl Global for Touched {}
