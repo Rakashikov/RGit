@@ -57,6 +57,7 @@ fn choose(diff: &FileDiff, path: &str, include: bool, texts: &[&str]) -> Operati
         lines.filter(move |line| line.kind == kind && texts.contains(&&*line.text))
     };
     Operation::StageLines(StageLines {
+        from: None,
         path: path.into(),
         include,
         added: chosen(LineKind::Added)
@@ -646,4 +647,81 @@ fn a_file_in_conflict_is_discarded_alone() {
     assert_eq!(f.git(["status", "--porcelain"]), "");
     // The stash is still there.
     assert_eq!(f.git(["stash", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_stash_with_staged_files_that_do_not_fit_leaves_a_conflict() {
+    let f = Fixture::new();
+    f.write("a", "one\n");
+    f.commit("base");
+    f.write("a", "stashed\n");
+    f.git(["add", "a"]);
+    f.git(["stash"]);
+    f.write("a", "other\n");
+    f.git(["commit", "--all", "-m", "other"]);
+    let id = f.repo().stashes().unwrap()[0].id;
+    let pop = Operation::ApplyStash {
+        index: 0,
+        id,
+        drop: true,
+    };
+    let outcome = f.repo().perform(&pop).unwrap();
+    assert!(matches!(outcome, Outcome::Paused { .. }), "{outcome:?}");
+    assert!(f.repo().status().unwrap().files[0].is_conflicted());
+    assert_eq!(f.repo().stashes().unwrap().len(), 1, "it is still there");
+}
+
+#[test]
+fn settings_of_the_user_do_not_change_what_is_read() {
+    let f = Fixture::new();
+    f.write("файл один.txt", "a\n\nb\n");
+    f.commit("base");
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.suppressBlankEmpty", "true"),
+        ("core.quotePath", "true"),
+        ("log.showSignature", "true"),
+    ] {
+        f.git(["config", key, value]);
+    }
+    f.write("файл один.txt", "a\n\nc\n");
+    let sketch = f.repo().sketch(Comparison::Working, 9).unwrap();
+    assert_eq!(sketch.len(), 1);
+    assert_eq!(sketch[0].0, "файл один.txt");
+    let diff = working(&f, "файл один.txt");
+    assert_eq!(diff.hunks[0].lines.len(), 4, "the empty line counts, too");
+}
+
+#[test]
+fn lines_of_a_renamed_file_can_be_staged() {
+    let f = Fixture::new();
+    f.write("old", "1\n2\n3\n4\n5\n6\n7\n8\n");
+    f.commit("base");
+    f.git(["mv", "old", "new"]);
+    f.write("new", "1\nTWO\n3\n4\n5\n6\n7\nEIGHT\n");
+    let file = f.repo().status().unwrap().files.remove(0);
+    assert_eq!(file.paths(), ["old", "new"]);
+    let read = || {
+        let diff = f.repo().diff(Comparison::Working, "new", Some("old"), 3);
+        diff.unwrap()
+    };
+    let stage = |include: bool, added: Vec<u32>, removed: Vec<u32>| {
+        let operation = Operation::StageLines(StageLines {
+            path: "new".into(),
+            from: Some("old".into()),
+            include,
+            added,
+            removed,
+            seen: read().seen,
+        });
+        f.repo().perform(&operation).unwrap();
+        f.git(["show", ":new"])
+    };
+    assert_eq!(stage(true, vec![2], vec![2]), "1\nTWO\n3\n4\n5\n6\n7\n8");
+    assert_eq!(stage(false, vec![2], vec![2]), "1\n2\n3\n4\n5\n6\n7\n8");
+    assert_eq!(f.repo().status().unwrap().files.len(), 1, "still a rename");
+    let paths = vec!["old".to_owned(), "new".to_owned()];
+    let risks = f.repo().risks(&Operation::Discard { paths }).unwrap();
+    assert_eq!(risks, [Risk::DiscardsChanges { files: 1 }]);
 }

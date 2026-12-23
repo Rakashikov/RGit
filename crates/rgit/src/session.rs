@@ -28,7 +28,7 @@ pub struct Session {
     pub settings: Settings,
     /// The version that ran the last time.
     pub version: Option<String>,
-    /// Connected accounts. Their tokens stay with Git.
+    /// Connected accounts. Their tokens stay with Git's credential helper.
     pub accounts: Vec<Account>,
     /// Where to save. `None` in tests: they must not touch the real file.
     #[serde(skip)]
@@ -40,6 +40,9 @@ pub struct Account {
     pub service: Service,
     pub host: String,
     pub name: String,
+    /// It signs in with a token given to RGit, not with the sign-in of Git.
+    #[serde(default)]
+    pub has_token: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

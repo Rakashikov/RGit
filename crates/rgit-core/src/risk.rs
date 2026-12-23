@@ -110,15 +110,17 @@ impl Repo {
                 }
             }
             Operation::Discard { paths } => {
-                let files = paths.len();
+                let status = self.status()?;
+                // A renamed file has two paths.
+                let named = status.files.iter();
+                let named = named.filter(|file| paths.contains(&file.name()));
+                let files = named.count().max(1);
                 // Git cannot store files in conflict as they are, so nothing leads back to them.
-                risks.push(
-                    if self.status()?.files.iter().any(FileStatus::is_conflicted) {
-                        Risk::LosesChanges { files }
-                    } else {
-                        Risk::DiscardsChanges { files }
-                    },
-                );
+                risks.push(if status.files.iter().any(FileStatus::is_conflicted) {
+                    Risk::LosesChanges { files }
+                } else {
+                    Risk::DiscardsChanges { files }
+                });
             }
             Operation::RestoreFile { path, .. } => {
                 let status = self.status()?;

@@ -11,11 +11,21 @@ pub struct Step {
     title: String,
     before: Local,
     after: Local,
-    /// A commit goes back into the index instead of being thrown away.
-    keeps_index: bool,
+    rewind: Rewind,
     /// Set when the operation was about files. Then no name has moved.
     index: Option<Trees>,
     files: Option<Files>,
+}
+
+/// How the current branch goes back to where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rewind {
+    /// The files go back, too. What is not committed stays, or Git refuses.
+    Files,
+    /// Files and index stay: a commit goes back into the index instead of being thrown away.
+    Name,
+    /// Only the files stay.
+    Index,
 }
 
 /// Contents before and after, stored as Git trees.
@@ -77,11 +87,14 @@ impl Local {
             .map(|branch| branch.id)
     }
 
-    /// Whether every name points where it does in `other`. Upstreams do not matter: a fetch must
+    fn tag(&self, name: &str) -> Option<&Tag> {
+        self.tags.iter().find(|tag| tag.name == name)
+    }
+
+    /// Whether every branch points where it does in `other`. Upstreams do not matter: a fetch must
     /// not make the last commit irreversible.
     fn same_places(&self, other: &Self) -> bool {
         self.head == other.head
-            && self.tags == other.tags
             && self.branches.len() == other.branches.len()
             && self
                 .branches
@@ -93,20 +106,21 @@ impl Local {
 impl Step {
     pub(crate) fn between(
         title: String,
-        keeps_index: bool,
+        rewind: Rewind,
         before: Refs,
         after: Refs,
     ) -> Option<Self> {
         let (before, after) = (Local::from(before), Local::from(after));
         // The very first commit has nothing to go back to.
-        if before.same_places(&after) || before.head.id().is_none() {
+        let is_same = before.same_places(&after) && before.tags == after.tags;
+        if is_same || before.head.id().is_none() {
             return None;
         }
         Some(Self {
             title,
             before,
             after,
-            keeps_index,
+            rewind,
             index: None,
             files: None,
         })
@@ -132,7 +146,7 @@ impl Step {
             title: operation.title(),
             before: nowhere.clone(),
             after: nowhere,
-            keeps_index: false,
+            rewind: Rewind::Files,
             index: Some(index),
             files,
         })
@@ -162,7 +176,14 @@ impl Step {
 
     pub(crate) fn revert_commands(&self, now: &Refs) -> Result<Vec<GitCommand>> {
         let (before, after) = (&self.before, &self.after);
-        if !after.same_places(&now.clone().into()) {
+        let now = Local::from(now.clone());
+        // Tags also come with every fetch. Only those that the step has changed matter.
+        let mut changed = before.tags.iter().chain(&after.tags);
+        let has_moved_tags = changed.any(|tag| {
+            let (was, is) = (before.tag(&tag.name), after.tag(&tag.name));
+            was != is && now.tag(&tag.name) != is
+        });
+        if !after.same_places(&now) || has_moved_tags {
             return Err(Error::Outdated);
         }
         let mut commands = Vec::new();
@@ -209,7 +230,11 @@ impl Step {
         match &before.head {
             Head::Branch { name, id } if after.head.branch() == Some(name) => {
                 if after.head.id() != Some(*id) {
-                    let mode = if self.keeps_index { "--soft" } else { "--keep" };
+                    let mode = match self.rewind {
+                        Rewind::Files => "--keep",
+                        Rewind::Name => "--soft",
+                        Rewind::Index => "--mixed",
+                    };
                     commands.push(GitCommand::new(["reset", "--quiet", mode]).arg(id.to_string()));
                 }
             }
@@ -228,11 +253,8 @@ impl Step {
         // 3. Remove names that did not exist. `HEAD` has left them by now.
         for branch in &after.branches {
             if before.id(&branch.name).is_none() {
-                commands.push(
-                    GitCommand::new(["update-ref", "-d"])
-                        .arg(format!("refs/heads/{}", branch.name))
-                        .arg(branch.id.to_string()),
-                );
+                // Its settings go with it, or the next branch of this name would inherit them.
+                commands.push(GitCommand::new(["branch", "-D", "--quiet", "--"]).arg(&branch.name));
             }
         }
         for tag in &after.tags {

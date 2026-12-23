@@ -14,6 +14,16 @@ pub struct GitCommand {
     input: Option<Vec<u8>>,
 }
 
+/// Settings of the user that would change what the commands print. Names stay readable, and
+/// nothing is added between the lines.
+const PRINT_PLAINLY: [&str; 5] = [
+    "core.quotePath=false",
+    "log.showSignature=false",
+    "diff.suppressBlankEmpty=false",
+    "diff.interHunkContext=0",
+    "diff.submodule=short",
+];
+
 impl GitCommand {
     pub fn new<A: Into<String>>(args: impl IntoIterator<Item = A>) -> Self {
         Self {
@@ -65,6 +75,7 @@ impl GitCommand {
         tracing::debug!(command = %self, "run");
         let mut git = Command::new("git");
         git.current_dir(dir)
+            .args(PRINT_PLAINLY.iter().flat_map(|setting| ["-c", setting]))
             .args(&self.args)
             .stdin(if self.input.is_some() {
                 Stdio::piped()

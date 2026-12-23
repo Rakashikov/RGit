@@ -3,11 +3,10 @@
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Instant};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, ClipboardItem,
-    Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     canvas,
     component::{
@@ -17,7 +16,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState, Textarea, TextareaState},
         menu::ContextMenuExt as _,
-        resizable::{resizable_panel, v_resizable},
+        resizable::resizable_panel,
         scroll::ScrollableElement as _,
         v_flex,
     },
@@ -44,8 +43,8 @@ use crate::{
     session, theme, time,
 };
 
-/// How long the title of another commit needs to come in.
-const APPEAR: std::time::Duration = std::time::Duration::from_millis(320);
+/// The text of a commit comes in this many rows after its title.
+const TEXT_AFTER: usize = 6;
 
 pub struct FilePanel {
     repository: Entity<Repository>,
@@ -64,6 +63,8 @@ pub struct FilePanel {
     subject: Entity<InputState>,
     body: Entity<TextareaState>,
     amend: bool,
+    /// The message of the last commit, as it was put into the fields to amend it.
+    amended: Option<String>,
     /// The commit that runs now is followed by a push.
     push_after: bool,
     is_merging: bool,
@@ -183,7 +184,12 @@ impl Row {
     fn working(file: &FileStatus) -> Self {
         Self {
             path: file.name(),
-            from: file.from.as_ref().map(ToString::to_string),
+            // The source of a copy is a file of its own, with changes of its own.
+            from: file
+                .from
+                .as_ref()
+                .filter(|_| [file.staged, file.unstaged].contains(&Some(Change::Renamed)))
+                .map(ToString::to_string),
             change: file.change(),
             counts: file.counts,
             staged: match (file.staged, file.unstaged) {
@@ -255,6 +261,7 @@ impl FilePanel {
             subject,
             body,
             amend: false,
+            amended: None,
             push_after: false,
             is_merging: false,
             prepared: None,
@@ -507,7 +514,15 @@ impl FilePanel {
             Operation::Commit { .. } | Operation::Continue(_)
         ) {
             self.amend = false;
-            self.write_message("", window, cx);
+            self.amended = None;
+            // While hooks run there is time to begin the next message. That one stays.
+            let is_next = match &**operation {
+                Operation::Commit { message, .. } => *message != self.message(cx),
+                _ => false,
+            };
+            if !is_next {
+                self.write_message("", window, cx);
+            }
             if std::mem::take(&mut self.push_after) {
                 cx.emit(FilesEvent::Push);
             }
@@ -788,12 +803,19 @@ impl FilePanel {
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
         cx.notify();
+        if !amend {
+            // Its message belongs to the last commit and not to a new one.
+            if self.amended.take() == Some(self.message(cx)) {
+                self.write_message("", window, cx);
+            }
+            return;
+        }
         let head = self
             .repository
             .read(cx)
             .refs()
             .and_then(|refs| refs.head.id());
-        if let (true, true, Some(head)) = (amend, self.message(cx).is_empty(), head) {
+        if let (true, Some(head)) = (self.message(cx).is_empty(), head) {
             let read = self
                 .repository
                 .read(cx)
@@ -801,12 +823,13 @@ impl FilePanel {
             cx.spawn_in(window, async move |this, cx| {
                 let details = read.await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if let Ok(details) = details {
-                        this.subject.update(cx, |input, cx| {
-                            input.set_value(details.subject, window, cx);
-                        });
-                        this.body
-                            .update(cx, |input, cx| input.set_value(details.body, window, cx));
+                    // Something may have been typed, or the box cleared, in the meantime.
+                    if let (Ok(details), true, true) =
+                        (details, this.amend, this.message(cx).is_empty())
+                    {
+                        let message = format!("{}\n\n{}", details.subject, details.body);
+                        this.write_message(&message, window, cx);
+                        this.amended = Some(this.message(cx));
                     }
                 });
             })
@@ -1212,6 +1235,8 @@ impl FilePanel {
                 let stash = stashes.iter().find(|stash| stash.id == id);
                 let parents = if stash.is_some() { 1 } else { usize::MAX };
                 let subject = stash.map_or(&*details.subject, |stash| stash.title());
+                // The text comes in after its title.
+                let (title, text) = (self.entrance.part(0), self.entrance.part(TEXT_AFTER));
                 v_flex()
                     .gap_1p5()
                     .child(
@@ -1220,27 +1245,24 @@ impl FilePanel {
                             .text_lg()
                             .font_medium()
                             .child(subject.to_owned())
-                            .with_animation(
-                                SharedString::from(format!("title {id}")),
-                                Animation::new(APPEAR).with_easing(motion::settle),
-                                |title, part| title.opacity(part).left(theme::ENTRY * (1. - part)),
-                            ),
+                            .opacity(title)
+                            .left(theme::ENTRY * (1. - title)),
                     )
                     .when(!details.body.is_empty(), |about| {
-                        about.child(appear(
-                            format!("body {id}"),
+                        about.child(
                             div()
                                 .id("body")
+                                .opacity(text)
                                 .max_h_24()
                                 .overflow_y_scroll()
                                 .text_sm()
                                 .text_color(colors.muted_foreground)
                                 .child(details.body.clone()),
-                        ))
+                        )
                     })
-                    .child(appear(
-                        format!("about {id}"),
+                    .child(
                         h_flex()
+                            .opacity(text)
                             .flex_wrap()
                             .gap_x_3()
                             .text_size(theme::SMALL_TEXT)
@@ -1276,7 +1298,7 @@ impl FilePanel {
                                 let label = format!("parent {}", parent.to_hex_with_len(7));
                                 id_button(label.into(), *parent)
                             })),
-                    ))
+                    )
             }
             _ => v_flex(),
         };
@@ -1772,18 +1794,6 @@ impl Focusable for FilePanel {
     }
 }
 
-/// Text that comes in after its title.
-fn appear<E>(id: String, text: E) -> impl IntoElement + use<E>
-where
-    E: IntoElement + gpui_kit::Styled + 'static,
-{
-    text.with_animation(
-        SharedString::from(id),
-        Animation::new(APPEAR + APPEAR / 2).with_easing(|part| motion::settle(part * 1.5 - 0.5)),
-        gpui_kit::Styled::opacity,
-    )
-}
-
 impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.animate(window, cx);
@@ -1828,7 +1838,7 @@ impl Render for FilePanel {
                 if is_parted {
                     panel.child(
                         div().flex_1().min_h_0().child(
-                            v_resizable("parts")
+                            controls::rows("parts", cx)
                                 .child(resizable_panel().child(self.render_part(
                                     Part::Unstaged,
                                     window,

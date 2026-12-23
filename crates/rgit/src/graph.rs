@@ -315,10 +315,10 @@ fn lane_x(bounds: Bounds<Pixels>, lane: u16) -> Pixels {
     bounds.left() + theme::LANE_WIDTH * (f32::from(lane) + 0.75)
 }
 
-/// Straight lines are most of the graph. A rectangle costs less than a path.
 /// The colour of a line and its width without the glow.
 type Ink = (Hsla, Pixels);
 
+/// Straight lines are most of the graph. A rectangle costs less than a path.
 fn straight(window: &mut Window, (color, core): Ink, x: Pixels, top: Pixels, bottom: Pixels) {
     for (width, opacity) in [(theme::GLOW_WIDTH, theme::GLOW), (core, 1.)] {
         let line = Bounds::from_corners(point(x - width / 2., top), point(x + width / 2., bottom));

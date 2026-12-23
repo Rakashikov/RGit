@@ -63,6 +63,7 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - A button whose number changes has a minimum width. A tool without use keeps its place, invisible.
 - Work done within 250 ms is not shown as running, so buttons do not flicker.
 - In the overview a name, a chip and a point are the same target.
+- Another tab is there at once and in its place, and the panels have the same sizes in all of them.
 - Another commit appears in one step, once its text and files have been read. Until then the old one stays.
 - Text that changes the height of a panel opens smoothly, so what is below it glides.
 

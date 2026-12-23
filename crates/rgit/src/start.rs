@@ -208,7 +208,12 @@ impl Start {
         });
         let rows: Vec<_> = rows.collect();
         if rows.is_empty() {
-            return list.child(note("No repository matches".into()));
+            let text = if filter.is_empty() {
+                "This account has no repositories yet"
+            } else {
+                "No repository matches"
+            };
+            return list.child(note(text.into()));
         }
         list.children(rows)
     }

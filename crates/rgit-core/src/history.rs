@@ -172,6 +172,7 @@ impl Repo {
     }
 
     /// Commits that touch a file with `text` in its path, newest first.
+    /// The commits that have changed a file or folder with `text` in its name.
     pub fn commits_touching(&self, text: &str) -> Result<Vec<ObjectId>> {
         let text: String = text
             .chars()

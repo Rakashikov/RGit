@@ -6,8 +6,9 @@ use std::{
 use gix::{ObjectId, bstr::ByteSlice as _, remote::Direction};
 
 use crate::{
-    Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch, Result,
-    Status, Step, Tag, Unfinished, Upstream, diff::count_untracked, error::read,
+    Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch,
+    ResetMode, Result, Status, Step, Tag, Unfinished, Upstream, diff::count_untracked, error::read,
+    journal::Rewind, operation::apply_stash,
 };
 
 /// New files whose lines are counted. More of them are usually a folder that should be ignored.
@@ -173,7 +174,7 @@ impl Repo {
             return Ok(status);
         }
         // Without the numbers the list is still right.
-        let changes = changes.unwrap_or_else(|_| Ok(Vec::new()))?;
+        let changes = changes.ok().and_then(Result::ok).unwrap_or_default();
         let mut counts: HashMap<_, _> = changes
             .into_iter()
             .map(|change| (change.path, change.counts))
@@ -239,7 +240,7 @@ impl Repo {
         let commands = operation.commands()?;
         let refs = self.refs()?;
         let was_paused = self.progress().is_some();
-        let unfinished = unfinished.filter(|_| was_paused).unwrap_or(Unfinished {
+        let mut unfinished = unfinished.filter(|_| was_paused).unwrap_or(Unfinished {
             title: operation.title(),
             before: refs,
         });
@@ -259,7 +260,19 @@ impl Repo {
         }
         let goes_on = matches!(operation, Operation::Continue(_) | Operation::Skip(_));
         for command in commands {
-            if let Err(error) = command.run(&self.root()) {
+            let mut result = command.run(&self.root());
+            // What was staged does not fit into this index any more. The files still may.
+            if let (Err(Error::Command { .. }), Operation::ApplyStash { index, drop, .. }) =
+                (&result, operation)
+                && !self.has_conflicts()?
+            {
+                result = apply_stash(*index, *drop, &[]).run(&self.root());
+            }
+            // Tags that came from the server are not the work of the user: undo leaves them alone.
+            if matches!(operation, Operation::Pull { .. }) {
+                unfinished.before.tags = self.refs()?.tags;
+            }
+            if let Err(error) = result {
                 let Error::Command { said, .. } = &error else {
                     return Err(error);
                 };
@@ -275,12 +288,28 @@ impl Repo {
                 return Err(error);
             }
         }
-        if self.progress().is_some() || matches!(operation, Operation::Abort(_)) {
+        // Reading from a server moves none of the user's names, but it may bring tags.
+        let is_step = !matches!(
+            operation,
+            Operation::Abort(_) | Operation::Fetch | Operation::AddRemote { .. }
+        );
+        if self.progress().is_some() || !is_step {
             return Ok(Outcome::Done(None));
         }
-        let keeps_index = matches!(operation, Operation::Commit { .. }) && !was_paused;
+        let rewind = match operation {
+            Operation::Commit { .. } if !was_paused => Rewind::Name,
+            Operation::Reset {
+                mode: ResetMode::Soft,
+                ..
+            } => Rewind::Name,
+            Operation::Reset {
+                mode: ResetMode::Mixed,
+                ..
+            } => Rewind::Index,
+            _ => Rewind::Files,
+        };
         let Unfinished { title, before } = unfinished;
-        let step = Step::between(title, keeps_index, before, self.refs()?);
+        let step = Step::between(title, rewind, before, self.refs()?);
         Ok(Outcome::Done(step.map(Box::new)))
     }
 
@@ -349,7 +378,6 @@ impl Repo {
         Ok(line)
     }
 
-    /// Names and addresses of the servers.
     /// Where two lines of history have parted. `None` when they never met.
     pub fn merge_base(&self, one: ObjectId, other: ObjectId) -> Result<Option<ObjectId>> {
         let repo = self.gix();
@@ -357,6 +385,7 @@ impl Repo {
         Ok(base.map(gix::Id::detach))
     }
 
+    /// Names and addresses of the servers. One with several addresses is known by its first.
     pub fn remotes(&self) -> Result<Vec<(String, String)>> {
         let command = GitCommand::new(["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
         let output = match command.run(&self.root()) {
@@ -366,12 +395,20 @@ impl Repo {
             Err(error) => return Err(error),
         };
         let output = String::from_utf8_lossy(&output);
-        let remotes = output.split('\0').filter_map(|record| {
-            let (key, url) = record.split_once('\n')?;
-            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
-            Some((name.to_owned(), url.to_owned()))
-        });
-        Ok(remotes.collect())
+        let mut remotes: Vec<(String, String)> = Vec::new();
+        for record in output.split('\0') {
+            let Some((key, url)) = record.split_once('\n') else {
+                continue;
+            };
+            let name = key.strip_prefix("remote.");
+            let Some(name) = name.and_then(|name| name.strip_suffix(".url")) else {
+                continue;
+            };
+            if remotes.iter().all(|(known, _)| known != name) {
+                remotes.push((name.to_owned(), url.to_owned()));
+            }
+        }
+        Ok(remotes)
     }
 
     /// Lets Git work in a folder of another user, for all programs of this user.

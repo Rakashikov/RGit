@@ -871,3 +871,130 @@ async fn a_new_version_waits_until_the_user_has_time(cx: &mut TestAppContext) {
     let exe = folder.path().join("rgit.exe");
     assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
 }
+
+#[gpui_kit::test]
+async fn another_tab_is_there_at_once_and_has_the_same_panels(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let other = repository();
+    // The second one is read behind the first.
+    f.in_window(cx, |window, cx| {
+        let open = actions::OpenPath(other.path().to_owned());
+        window.dispatch_action(Box::new(open), cx);
+        window.dispatch_action(Box::new(actions::NextTab), cx);
+    });
+    let width = |window: &Window| window.find("branches").bounds().size.width;
+    f.dispatch(actions::NextTab, cx);
+    f.in_window(cx, |window, cx| {
+        assert_eq!(f.project(cx).repository().read(cx).path(), other.path());
+        let (before, edge) = (width(window), window.find("branches").bounds());
+        let from = point(edge.right(), edge.center().y);
+        window.drag(from, point(from.x + px(60.), from.y), cx);
+        window.render_frame(cx);
+        assert!(width(window) > before + px(40.), "the border did not move");
+    });
+    let mut widths = Vec::new();
+    for _ in 0..2 {
+        f.in_window(cx, |window, _| widths.push(width(window)));
+        f.dispatch(actions::NextTab, cx);
+    }
+    assert_eq!(widths[0], widths[1]);
+}
+
+#[gpui_kit::test]
+async fn a_tab_with_a_message_is_not_closed_without_a_question(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    std::fs::write(f.dir.path().join("new"), "").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
+    f.in_window(cx, |window, cx| {
+        subject.update(cx, |subject, cx| subject.set_value("half a", window, cx));
+    });
+    f.dispatch(actions::CloseTab, cx);
+    cx.update(|cx| assert_eq!(f.view.read(cx).len(), 1));
+    f.in_window(cx, |window, cx| window.click("ok", cx));
+    cx.update(|cx| assert!(f.view.read(cx).is_empty()));
+}
+
+#[gpui_kit::test]
+async fn text_written_for_a_conflict_goes_along_to_the_next_one(cx: &mut TestAppContext) {
+    let f = Fixture::open(long_disagreement(), cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    let choices =
+        |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).merge().read(cx).choices().to_vec());
+    // Only looking into the editor decides nothing.
+    f.in_window(cx, |window, cx| window.click("edit", cx));
+    f.in_window(cx, |window, cx| window.click("next conflict", cx));
+    assert_eq!(choices(cx), [None, None]);
+    f.in_window(cx, |window, cx| window.click("edit", cx));
+    f.in_window(cx, |window, cx| window.input("mine ", cx));
+    f.in_window(cx, |window, cx| window.click("previous conflict", cx));
+    let choices = choices(cx);
+    assert_eq!(choices[0], None);
+    let Some(Choice::Text(text)) = &choices[1] else {
+        panic!("{choices:?}");
+    };
+    assert!(text.contains("mine "), "{text}");
+}
+
+#[gpui_kit::test]
+async fn a_message_with_paragraphs_is_edited_as_it_is(cx: &mut TestAppContext) {
+    let dir = repository();
+    let body = "One \\n is no line.\n\nAnother paragraph.";
+    git(dir.path(), ["commit", "--amend", "-m", "old", "-m", body]);
+    let f = Fixture::open(dir, cx).await;
+    let commit = f.git(["rev-parse", "HEAD"]).parse().unwrap();
+    f.dispatch(actions::Ask(actions::Question::EditMessage { commit }), cx);
+    // The subject has the focus.
+    f.in_window(cx, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("new", cx);
+    });
+    f.in_window(cx, |window, cx| window.click("submit", cx));
+    assert_eq!(
+        f.git(["log", "-1", "--format=%B"]),
+        format!("new\n\n{body}")
+    );
+}
+
+#[gpui_kit::test]
+async fn the_old_message_goes_when_the_commit_is_not_amended(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    std::fs::write(f.dir.path().join("new"), "").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    let subject = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let subject = f.project(cx).files().read(cx).subject().clone();
+            subject.read(cx).value().to_string()
+        })
+    };
+    f.in_window(cx, |window, cx| window.click("amend", cx));
+    assert_eq!(subject(cx), "second");
+    f.in_window(cx, |window, cx| window.click("amend", cx));
+    assert_eq!(subject(cx), "");
+}
+
+#[gpui_kit::test]
+async fn a_fetch_nobody_asked_for_reports_a_trouble_once(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.git(["remote", "add", "origin", "./missing"]);
+    f.dispatch(actions::Refresh, cx);
+    let repository = cx.update(|cx| f.project(cx).repository().clone());
+    for _ in 0..2 {
+        cx.update(|cx| repository.update(cx, |repository, cx| repository.fetch_routinely(cx)));
+        cx.run_until_parked();
+    }
+    cx.update_window(f.window, |_, window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(repository.read(cx).fetched().is_none());
+        assert!(repository.read(cx).fetch_tried().is_some());
+    });
+    // One that the user wants always answers.
+    f.dispatch(Perform(Operation::Fetch), cx);
+    cx.update_window(f.window, |_, window, cx| {
+        assert_eq!(window.notifications(cx).len(), 2);
+    })
+    .unwrap();
+}

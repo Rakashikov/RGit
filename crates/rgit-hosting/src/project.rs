@@ -44,6 +44,20 @@ impl Service {
         matches!(self, Self::GitHub | Self::GitLab | Self::Gitea)
     }
 
+    /// The page of `host` where an access token is made, filled in where the service can do that.
+    pub fn token_page(self, host: &str) -> Option<String> {
+        match self {
+            Self::GitHub => Some(format!(
+                "https://{host}/settings/tokens/new?description=RGit&scopes=repo"
+            )),
+            Self::GitLab => Some(format!(
+                "https://{host}/-/user_settings/personal_access_tokens?name=RGit&scopes=api"
+            )),
+            Self::Gitea => Some(format!("https://{host}/user/settings/applications")),
+            Self::Bitbucket | Self::Azure => None,
+        }
+    }
+
     /// Guesses by the name of the server. `None` for a server that could be anything.
     pub fn of_host(host: &str) -> Option<Self> {
         let host = host.to_ascii_lowercase();
@@ -83,8 +97,13 @@ impl fmt::Display for Project {
 impl Project {
     /// Understands the address of a remote, over HTTPS or SSH.
     pub fn of_remote(url: &str) -> Option<Self> {
+        Self::of_known_remote(url, |_| None)
+    }
+
+    /// Like [`Self::of_remote`], but asks `known` first what runs on a server.
+    pub fn of_known_remote(url: &str, known: impl Fn(&str) -> Option<Service>) -> Option<Self> {
         let (host, path) = split(url)?;
-        let service = Service::of_host(&host)?;
+        let service = known(&host).or_else(|| Service::of_host(&host))?;
         Some(Self::tidy(Self {
             service,
             host,
@@ -232,6 +251,21 @@ mod tests {
         ] {
             assert_eq!(Project::of_remote(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_connected_server_is_known_whatever_its_name() {
+        let known = |host: &str| (host == "git.example.com").then_some(Service::GitLab);
+        for url in [
+            "https://git.example.com/team/engine.git",
+            "ssh://git@git.example.com:2222/team/engine",
+        ] {
+            let project = Project::of_known_remote(url, known).unwrap();
+            assert_eq!(project.service, Service::GitLab);
+            assert_eq!(project.page(), "https://git.example.com/team/engine");
+        }
+        let other = Project::of_known_remote("https://github.com/ada/engine", known).unwrap();
+        assert_eq!(other.service, Service::GitHub);
     }
 
     #[test]

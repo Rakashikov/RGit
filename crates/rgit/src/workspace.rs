@@ -2,14 +2,15 @@
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, EntityId, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -25,7 +26,6 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     size,
 };
-use rgit_core::Operation;
 use rgit_hosting::Service;
 
 use crate::{
@@ -54,6 +54,9 @@ use crate::{
     theme, time, update,
 };
 
+/// So many closed tabs can be opened again.
+const CLOSED_TABS: usize = 20;
+
 pub struct Workspace {
     tabs: Vec<Tab>,
     /// `None` is the start page.
@@ -64,7 +67,6 @@ pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
     /// The mark of the open tab, and the page that comes in under it.
     slider: motion::Slider,
-    entrance: motion::Entrance<Option<EntityId>>,
     focus: FocusHandle,
     _fetching: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -101,6 +103,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        controls::init(cx);
         let subscriptions = vec![
             // The user comes back from an editor or a terminal: files and names may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -135,7 +138,6 @@ impl Workspace {
             shows_panels: false,
             start: cx.new(|cx| Start::new(window, cx)),
             slider: motion::Slider::default(),
-            entrance: motion::Entrance::default(),
             menu_bar: AppMenuBar::new(cx),
             focus,
             _fetching: fetching,
@@ -190,12 +192,13 @@ impl Workspace {
         for tab in &self.tabs {
             let repository = tab.project.read(cx).repository().clone();
             repository.update(cx, |repository, cx| {
+                // Also after a failure: without a network every minute would bring another one.
                 let is_due = repository
-                    .fetched()
-                    .is_none_or(|fetched| time::now() - fetched >= minutes * 60);
+                    .fetch_tried()
+                    .is_none_or(|tried| time::now() - tried >= minutes * 60);
                 let is_free = repository.running().is_none() && repository.progress().is_none();
                 if is_due && is_free && !repository.remotes().is_empty() {
-                    repository.perform(Operation::Fetch, cx);
+                    repository.fetch_routinely(cx);
                 }
             });
         }
@@ -217,6 +220,11 @@ impl Workspace {
 
     fn activate(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.filter(|ix| *ix < self.tabs.len());
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let is_on_screen = self.active == Some(ix);
+            tab.project
+                .update(cx, |project, cx| project.set_on_screen(is_on_screen, cx));
+        }
         match self.active.and_then(|ix| self.tabs.get(ix)) {
             Some(tab) => {
                 let project = tab.project.clone();
@@ -248,17 +256,40 @@ impl Workspace {
     }
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
-            return;
+        if let Some(tab) = self.tabs.get(ix) {
+            self.close_tabs(vec![tab.path.clone()], window, cx);
         }
-        self.closed.push(self.tabs.remove(ix).path);
-        let active = match self.active {
-            Some(active) if active > ix => Some(active - 1),
-            Some(active) if active == ix => {
-                (!self.tabs.is_empty()).then(|| active.min(self.tabs.len() - 1))
-            }
-            active => active,
+    }
+
+    /// Asks first when something would go that is only on the screen.
+    fn close_tabs(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.tabs.iter().filter(|tab| paths.contains(&tab.path));
+        let Some(lost) = lost(closing, cx) else {
+            return self.remove_tabs(&paths, window, cx);
         };
+        let title = match &*paths {
+            [path] => format!("Close {}", folder_name(path)),
+            paths => format!("Close {} tabs", paths.len()),
+        };
+        let view = cx.entity();
+        let close = move |window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| this.remove_tabs(&paths, window, cx));
+        };
+        dialogs::confirm_text(title, lost.into(), true, close, window, cx);
+    }
+
+    fn remove_tabs(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.active.and_then(|ix| self.tabs.get(ix));
+        let shown = shown.map(|tab| tab.path.clone());
+        self.tabs.retain(|tab| !paths.contains(&tab.path));
+        self.closed.extend_from_slice(paths);
+        let too_many = self.closed.len().saturating_sub(CLOSED_TABS);
+        self.closed.drain(..too_many);
+        let active = shown.zip(self.active).and_then(|(path, ix)| {
+            let place = self.tabs.iter().position(|tab| tab.path == path);
+            // The neighbour takes the place of the one that has gone.
+            place.or_else(|| Some(ix.min(self.tabs.len().checked_sub(1)?)))
+        });
         self.activate(active, window, cx);
     }
 
@@ -352,22 +383,45 @@ impl Workspace {
     }
 
     fn connect_account(&mut self, _: &ConnectAccount, window: &mut Window, cx: &mut Context<Self>) {
-        let services = Service::ALL.map(|service| (service, service.has_api()));
-        let services: Vec<_> = services
-            .into_iter()
-            .filter_map(|(service, has_api)| has_api.then_some(service))
-            .collect();
+        self.ask_for_account(0, String::new(), None, window, cx);
+    }
+
+    /// The form to connect an account. After a failure it is back with what was typed, but
+    /// without the token.
+    fn ask_for_account(
+        &mut self,
+        chosen: usize,
+        server: String,
+        problem: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Service::ALL.into_iter();
+        let services: Vec<_> = services.filter(|service| service.has_api()).collect();
+        let page = {
+            let services = services.clone();
+            move |answers: &dialogs::Answers| {
+                let service = *services.get(answers.choice)?;
+                service.token_page(&server_of(answers.text(1), service))
+            }
+        };
         let questions = Questions {
             choices: services
                 .iter()
                 .map(|service| service.name().into())
                 .collect(),
-            fields: vec![Field::new(
-                "Server, if it is your own",
-                "github.com, gitlab.com or codeberg.org",
-                "",
-            )],
-            option: None,
+            chosen,
+            fields: vec![
+                Field::new("Access token", "Empty: use the sign-in that Git has", "").secret(),
+                Field::new(
+                    "Server, if it is your own",
+                    "github.com, gitlab.com or codeberg.org",
+                    server,
+                ),
+            ],
+            problem,
+            link: Some(("Create a token in the browser", Rc::new(page))),
+            ..Questions::default()
         };
         let view = cx.entity();
         dialogs::ask(
@@ -375,26 +429,32 @@ impl Workspace {
             "Connect",
             questions,
             move |answers, window, cx| {
-                let service = services.get(answers.choice).copied();
+                struct Connecting;
+                let chosen = answers.choice;
+                let service = services.get(chosen).copied();
                 let service = service.ok_or("Choose a service.")?;
-                let host = answers.text(0).trim_start_matches("https://");
-                let host = match (host.trim_end_matches('/'), service) {
-                    ("", Service::GitLab) => "gitlab.com",
-                    ("", Service::Gitea) => "codeberg.org",
-                    ("", _) => "github.com",
-                    (host, _) => host,
+                let server = answers.text(1).to_owned();
+                let token = Some(answers.text(0).to_owned()).filter(|token| !token.is_empty());
+                let text = if token.is_some() {
+                    "The service checks the token."
+                } else {
+                    "Git asks for your sign-in. It may open a window."
                 };
-                let connecting = hosting::connect(service, host.to_owned(), cx);
+                let host = server_of(&server, service);
+                let connecting = hosting::connect(service, host, token, cx);
                 window.push_notification(
-                    Notification::info("Git asks for your sign-in. It may open a window.")
-                        .title("Connecting…"),
+                    Notification::info(text)
+                        .title("Connecting…")
+                        .id::<Connecting>()
+                        .autohide(false),
                     cx,
                 );
                 view.update(cx, |_, cx| {
                     cx.spawn_in(window, async move |this, cx| {
                         let result = connecting.await;
-                        let _ = this.update_in(cx, |_, window, cx| {
-                            let note = match result {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            window.remove_notification::<Connecting>(cx);
+                            match result {
                                 Ok(account) => {
                                     let text =
                                         format!("Connected {} on {}", account.name, account.host);
@@ -402,13 +462,12 @@ impl Workspace {
                                         session.accounts.retain(|old| old.host != account.host);
                                         session.accounts.push(account);
                                     });
-                                    Notification::success(text)
+                                    window.push_notification(Notification::success(text), cx);
                                 }
-                                Err(problem) => Notification::error(problem)
-                                    .title("Could not connect")
-                                    .autohide(false),
-                            };
-                            window.push_notification(note, cx);
+                                Err(problem) => {
+                                    this.ask_for_account(chosen, server, Some(problem), window, cx);
+                                }
+                            }
                         });
                     })
                     .detach();
@@ -612,16 +671,8 @@ impl Workspace {
             let note = Notification::warning(format!("Wait until this is done: {title}"));
             return window.push_notification(note, cx);
         }
-        let messages = projects().any(|project| project.files().read(cx).has_draft(cx));
-        let choices = projects().any(|project| {
-            let choices = project.merge().read(cx).choices();
-            choices.iter().any(Option::is_some)
-        });
-        let lost = match (messages, choices) {
-            (false, false) => return restart(window, cx),
-            (true, false) => "The commit message you have begun will be lost.",
-            (false, true) => "The decisions in the open conflict will be lost.",
-            (true, true) => "The commit message and the decisions in the conflict will be lost.",
+        let Some(lost) = lost(&self.tabs, cx) else {
+            return restart(window, cx);
         };
         let title = "Restart RGit".to_owned();
         dialogs::confirm_text(title, lost.into(), true, restart, window, cx);
@@ -721,11 +772,9 @@ impl Workspace {
                     .item(
                         PopupMenuItem::new("Close Others").on_click(move |_, window, cx| {
                             others.update(cx, |this, cx| {
-                                while let Some(ix) =
-                                    this.tabs.iter().position(|tab| tab.path != kept)
-                                {
-                                    this.close(ix, window, cx);
-                                }
+                                let paths = this.tabs.iter().map(|tab| tab.path.clone());
+                                let paths = paths.filter(|path| *path != kept).collect();
+                                this.close_tabs(paths, window, cx);
                             });
                         }),
                     )
@@ -924,6 +973,22 @@ impl Workspace {
     }
 }
 
+/// What is only on the screen and goes with these tabs.
+fn lost<'a>(tabs: impl IntoIterator<Item = &'a Tab>, cx: &App) -> Option<&'static str> {
+    let (mut messages, mut choices) = (false, false);
+    for tab in tabs {
+        let project = tab.project.read(cx);
+        messages |= project.files().read(cx).has_draft(cx);
+        choices |= project.merge().read(cx).has_decisions(cx);
+    }
+    match (messages, choices) {
+        (false, false) => None,
+        (true, false) => Some("The commit message you have begun will be lost."),
+        (false, true) => Some("The decisions in the open conflict will be lost."),
+        (true, true) => Some("The commit message and the decisions in the conflict will be lost."),
+    }
+}
+
 /// Registers actions that only the active repository can answer.
 macro_rules! forward {
     ($root:expr, $cx:expr, { $($action:ty => $act:expr),+ $(,)? }) => {
@@ -956,8 +1021,6 @@ fn ask_here(
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_focus_on_screen(window, cx);
-        let page = self.project().map(Entity::entity_id);
-        self.entrance.update(page, window, cx);
         let root = v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -1159,9 +1222,8 @@ impl Render for Workspace {
             ),
         )
         .child(
-            self.entrance
-                .page(div().flex_1().min_h_0())
-                .child(self.render_page(cx)),
+            // Another tab is there at once: its toolbar and panels stand where the last ones did.
+            div().flex_1().min_h_0().child(self.render_page(cx)),
         )
         .child(self.render_status(cx))
     }
@@ -1170,5 +1232,39 @@ impl Render for Workspace {
 fn restart(window: &mut Window, cx: &mut App) {
     if let Some(problem) = update::restart(cx) {
         window.push_notification(Notification::error(problem).autohide(false), cx);
+    }
+}
+
+/// The server that was typed, whole address or not, or the usual one of the service.
+fn server_of(typed: &str, service: Service) -> String {
+    let typed = typed.trim();
+    let bare = typed.split_once("://").map_or(typed, |(_, rest)| rest);
+    let host = bare.split('/').next().unwrap_or_default();
+    match (host, service) {
+        ("", Service::GitLab) => "gitlab.com".into(),
+        ("", Service::Gitea) => "codeberg.org".into(),
+        ("", _) => "github.com".into(),
+        (host, _) => host.to_ascii_lowercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_may_be_typed_as_it_is_in_the_browser() {
+        for (typed, service, host) in [
+            ("", Service::GitHub, "github.com"),
+            ("  ", Service::GitLab, "gitlab.com"),
+            ("git.example.com", Service::GitLab, "git.example.com"),
+            (
+                "https://Git.example.com:8443/team/a",
+                Service::Gitea,
+                "git.example.com:8443",
+            ),
+        ] {
+            assert_eq!(server_of(typed, service), host);
+        }
     }
 }

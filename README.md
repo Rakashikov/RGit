@@ -76,6 +76,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 ## Known limits
 
 - Sign-in and pull requests for GitHub and GitLab are written, but not yet tested with real accounts.
+- GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
 - Bitbucket and Azure DevOps only open their pages in the browser.
 - macOS and Linux are untested.
 

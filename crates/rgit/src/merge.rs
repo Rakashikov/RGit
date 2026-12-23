@@ -87,6 +87,8 @@ pub struct MergeView {
     is_changed: bool,
     /// The result of the current conflict, while it is written by hand.
     editor: Option<Entity<TextareaState>>,
+    /// The text it began with.
+    unedited: String,
     failure: Option<SharedString>,
     reading: Option<Task<()>>,
     is_wide: bool,
@@ -125,6 +127,7 @@ impl MergeView {
             is_new: true,
             is_changed: false,
             editor: None,
+            unedited: String::new(),
             failure: None,
             reading: None,
             is_wide: true,
@@ -156,6 +159,21 @@ impl MergeView {
         self.is_alone = is_alone;
     }
 
+    /// Whether there are answers that are not in any file yet, here or in a file seen before.
+    pub fn has_decisions(&self, cx: &App) -> bool {
+        let is_written = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| *editor.read(cx).value() != *self.unedited);
+        let still_in_conflict = |path: &String| {
+            let mut files = self.repository.read(cx).status().files.iter();
+            files.any(|file| file.is_conflicted() && file.name() == *path)
+        };
+        is_written
+            || self.choices.iter().any(Option::is_some)
+            || self.drafts.keys().any(still_in_conflict)
+    }
+
     pub fn choices(&self) -> &[Option<Choice>] {
         &self.choices
     }
@@ -168,6 +186,9 @@ impl MergeView {
 
     pub fn show(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         let is_same = self.path == path;
+        if !is_same {
+            self.keep_text(cx);
+        }
         if let Some(before) = self.path.take_if(|_| !is_same) {
             // Decisions wait here while another file is on the screen.
             let decided = (self.found.clone(), std::mem::take(&mut self.choices));
@@ -247,9 +268,23 @@ impl MergeView {
         cx.notify();
     }
 
+    /// Going on takes what was written by hand along. Only Cancel throws it away.
+    fn keep_text(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        if text != self.unedited
+            && let Some(slot) = self.choices.get_mut(self.current)
+        {
+            *slot = Some(Choice::Text(text));
+            self.update_result(cx);
+        }
+    }
+
     fn go(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.keep_text(cx);
         self.current = ix.min(self.choices.len().saturating_sub(1));
-        self.editor = None;
         self.reveal = self.versions.heads.get(self.current).copied();
         cx.notify();
     }
@@ -257,8 +292,8 @@ impl MergeView {
     /// Makes a conflict the current one without moving anything.
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.current != ix {
+            self.keep_text(cx);
             self.current = ix;
-            self.editor = None;
             cx.notify();
         }
     }
@@ -323,7 +358,7 @@ impl MergeView {
 
     /// Answers with the whole of one version, or takes it out of the answer.
     fn switch(&mut self, conflict: usize, side: Side, cx: &mut Context<Self>) {
-        self.current = conflict;
+        self.select(conflict, cx);
         let (ours, theirs) = self.counts(conflict);
         let choice = self.choices.get(conflict).and_then(Option::as_ref);
         self.choose(switched(choice, side, ours, theirs), cx);
@@ -341,13 +376,14 @@ impl MergeView {
     }
 
     fn start_over(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
         self.choices.fill(None);
         self.update_result(cx);
         self.go(0, cx);
     }
 
     fn toggle(&mut self, conflict: usize, line: (Side, usize), cx: &mut Context<Self>) {
-        self.current = conflict;
+        self.select(conflict, cx);
         let (ours, theirs) = self.counts(conflict);
         let choice = self.choices.get(conflict).and_then(Option::as_ref);
         let lines = picked(choice, ours, theirs).unwrap_or_default();
@@ -372,6 +408,7 @@ impl MergeView {
                 lines.collect::<Vec<_>>().join("\n")
             }
         };
+        self.unedited.clone_from(&text);
         let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         self.editor = Some(editor);

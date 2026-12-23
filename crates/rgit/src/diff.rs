@@ -335,7 +335,7 @@ impl Prepared {
             .collect()
     }
 
-    fn stage(&self, path: &str, lines: &[&Line], include: bool) -> Option<Operation> {
+    fn stage(&self, target: &Target, lines: &[&Line], include: bool) -> Option<Operation> {
         let lines = lines.iter().filter(|line| line.is_staged != include);
         let (mut added, mut removed) = (Vec::new(), Vec::new());
         for line in lines {
@@ -347,7 +347,8 @@ impl Prepared {
         }
         (!added.is_empty() || !removed.is_empty()).then(|| {
             Operation::StageLines(StageLines {
-                path: path.to_owned(),
+                path: target.path.clone(),
+                from: target.from.clone(),
                 include,
                 added,
                 removed,
@@ -363,15 +364,16 @@ impl DiffView {
             if !session::settings(cx).motion {
                 this.appeared = None;
             }
-            // The setting for two columns may have changed.
-            if let Content::Diff(old) = &this.content {
-                let path = this.target.as_ref().map_or("", |target| &target.path);
-                let is_split = session::settings(cx).split_diff;
-                if is_split != old.is_split {
-                    this.to_line_start();
-                }
-                this.content =
-                    Content::Diff(Rc::new(Prepared::new(old.diff.clone(), path, is_split)));
+            let is_split = session::settings(cx).split_diff;
+            if let Content::Diff(old) = &this.content
+                && old.is_split != is_split
+            {
+                let path = this.drawn.as_deref().unwrap_or_default();
+                let prepared = Prepared::new(old.diff.clone(), path, is_split);
+                this.content = Content::Diff(Rc::new(prepared));
+                this.to_line_start();
+                // The rows are others now.
+                this.marked = None;
             }
             cx.notify();
         });
@@ -615,7 +617,7 @@ impl DiffView {
         {
             let rows = marked.from.min(marked.to)..=marked.from.max(marked.to);
             let lines = prepared.changed_lines(rows);
-            if let Some(operation) = prepared.stage(&target.path, &lines, include) {
+            if let Some(operation) = prepared.stage(target, &lines, include) {
                 window.dispatch_action(Box::new(Perform(operation)), cx);
             }
         }
@@ -868,7 +870,7 @@ impl DiffView {
             )
         });
         let (staged, count) = changed.unwrap_or_default();
-        let path = self.target.as_ref().map(|target| target.path.clone());
+        let target = self.target.clone().filter(|_| self.is_working());
         h_flex()
             .id(ix)
             .h(theme::code_row_height())
@@ -877,7 +879,7 @@ impl DiffView {
             .gap_2()
             .text_size(theme::SMALL_TEXT)
             .text_color(colors.muted_foreground)
-            .when_some(path.filter(|_| self.is_working()), |row, path| {
+            .when_some(target, |row, target| {
                 let prepared = prepared.clone();
                 row.child(
                     Checkbox::new(SharedString::from(format!("hunk {hunk}")))
@@ -889,7 +891,7 @@ impl DiffView {
                                 return;
                             };
                             let lines: Vec<_> = hunk.lines.iter().collect();
-                            let operation = prepared.stage(&path, &lines, staged < count);
+                            let operation = prepared.stage(&target, &lines, staged < count);
                             if let Some(operation) = operation {
                                 window.dispatch_action(Box::new(Perform(operation)), cx);
                             }

@@ -154,6 +154,8 @@ pub enum Operation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageLines {
     pub path: String,
+    /// The old path of a renamed file: its lines are compared with that one.
+    pub from: Option<String>,
     pub include: bool,
     /// Line numbers in the file on disk.
     pub added: Vec<u32>,
@@ -457,11 +459,8 @@ impl Operation {
                     command.arg(format!("--message={message}"))
                 }
             }
-            Self::ApplyStash { index, drop, .. } => {
-                let verb = if *drop { "pop" } else { "apply" };
-                // With `--index` it is staged again exactly as it was.
-                GitCommand::new(["stash", verb, "--index"]).arg(format!("stash@{{{index}}}"))
-            }
+            // With `--index` it is staged again exactly as it was.
+            Self::ApplyStash { index, drop, .. } => apply_stash(*index, *drop, &["--index"]),
             Self::DropStash { index, .. } => {
                 GitCommand::new(["stash", "drop"]).arg(format!("stash@{{{index}}}"))
             }
@@ -523,6 +522,12 @@ impl Operation {
                 | Self::RestoreFile { .. }
         )
     }
+}
+
+pub(crate) fn apply_stash(index: usize, drop: bool, options: &[&str]) -> GitCommand {
+    GitCommand::new(["stash", if drop { "pop" } else { "apply" }])
+        .args(options.iter().copied())
+        .arg(format!("stash@{{{index}}}"))
 }
 
 /// The files as they were in `source`, in the index and on disk.

@@ -84,6 +84,10 @@ fn every_local_operation_can_be_undone_and_redone() {
         Operation::Merge {
             branch: "here".into(),
         },
+        Operation::Reset {
+            to: base,
+            mode: ResetMode::Mixed,
+        },
     ];
     let mut journal = Journal::default();
     let mut states = vec![f.state()];
@@ -332,4 +336,93 @@ fn a_refusal_carries_the_words_of_git() {
     };
     assert_eq!(command, "git switch --no-guess missing");
     assert!(said.contains("missing"), "{said}");
+}
+
+#[test]
+fn a_reset_that_keeps_the_changes_is_undone_and_redone() {
+    for mode in [ResetMode::Soft, ResetMode::Mixed] {
+        let f = Fixture::new();
+        f.commit("a");
+        let first = f.id("HEAD");
+        f.write("a.txt", "changed");
+        f.git(["commit", "--all", "-m", "b"]);
+        let second = f.id("HEAD");
+        f.write("a.txt", "in work");
+        let before = f.state();
+        let mut journal = Journal::default();
+        perform(&f, &mut journal, &Operation::Reset { to: first, mode });
+        let after = f.state();
+        f.repo().revert(journal.next_undo().unwrap()).unwrap();
+        journal.undone();
+        assert_eq!(f.id("HEAD"), second);
+        assert_eq!(f.state(), before, "{mode:?}");
+        f.repo().revert(journal.next_redo().unwrap()).unwrap();
+        assert_eq!(f.state(), after, "{mode:?}");
+        assert_eq!(f.read("a.txt"), "in work");
+    }
+}
+
+#[test]
+fn a_fetch_with_new_tags_is_no_step_and_spoils_none() {
+    let server = Fixture::new();
+    server.commit("base");
+    let f = Fixture::new();
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    f.git(["fetch", "origin"]);
+    f.git(["reset", "--hard", "origin/main"]);
+    f.git(["branch", "--set-upstream-to=origin/main"]);
+    let mut journal = Journal::default();
+    let here = f.id("HEAD");
+    let new_branch = Operation::CreateBranch {
+        name: "mine".into(),
+        at: here,
+        switch: false,
+    };
+    perform(&f, &mut journal, &new_branch);
+
+    server.commit("next");
+    server.git(["tag", "v1"]);
+    let fetched = f.repo().perform(&Operation::Fetch).unwrap();
+    assert!(matches!(fetched, Outcome::Done(None)), "{fetched:?}");
+    assert_eq!(f.git(["tag"]), "v1");
+    f.repo().revert(journal.next_undo().unwrap()).unwrap();
+    journal.undone();
+    assert_eq!(f.git(["branch", "--list", "mine"]), "");
+
+    // Taking a pull back leaves the tags that came with it.
+    server.commit("last");
+    server.git(["tag", "v2"]);
+    perform(&f, &mut journal, &Operation::Pull { rebase: false });
+    assert_eq!(f.id("HEAD"), server.id("HEAD"));
+    f.repo().revert(journal.next_undo().unwrap()).unwrap();
+    assert_eq!(f.id("HEAD"), here);
+    assert_eq!(f.git(["tag"]), "v1\nv2");
+}
+
+#[test]
+fn undo_removes_a_branch_with_its_settings() {
+    let server = Fixture::new();
+    server.commit("base");
+    let f = Fixture::new();
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    f.git(["fetch", "origin"]);
+    f.git(["switch", "-c", "work", "--no-track", "origin/main"]);
+    server.git(["branch", "topic"]);
+    f.git(["fetch", "origin"]);
+    let mut journal = Journal::default();
+    let track = Operation::Track {
+        remote_branch: "origin/topic".into(),
+    };
+    perform(&f, &mut journal, &track);
+    f.repo().revert(journal.next_undo().unwrap()).unwrap();
+    assert!(!f.read(".git/config").contains("topic"));
+}
+
+#[test]
+fn a_remote_with_two_addresses_is_one_remote() {
+    let f = Fixture::new();
+    f.git(["remote", "add", "origin", "one"]);
+    f.git(["remote", "set-url", "--add", "origin", "two"]);
+    let remotes = f.repo().remotes().unwrap();
+    assert_eq!(remotes, [("origin".to_owned(), "one".to_owned())]);
 }

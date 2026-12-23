@@ -33,9 +33,12 @@ impl FileStatus {
         self.path.to_string()
     }
 
-    /// All paths a command has to name to cover the whole change.
+    /// All paths a command has to name to cover the whole change. The source of a copy is a file
+    /// of its own.
     pub fn paths(&self) -> Vec<String> {
-        let from = self.from.iter().map(ToString::to_string);
+        let is_renamed = [self.staged, self.unstaged].contains(&Some(Change::Renamed));
+        let from = self.from.iter().filter(|_| is_renamed);
+        let from = from.map(ToString::to_string);
         from.chain([self.name()]).collect()
     }
 

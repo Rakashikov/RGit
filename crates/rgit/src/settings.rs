@@ -518,9 +518,7 @@ impl SettingsView {
                         controls::text(SharedString::from(format!("disconnect {host}")), true, cx)
                             .label("Disconnect")
                             .on_click(move |_, _, cx| {
-                                session::update(cx, |session| {
-                                    session.accounts.retain(|account| account.host != host);
-                                });
+                                crate::hosting::disconnect(&host, cx);
                             }),
                     )
                     .into_any_element()

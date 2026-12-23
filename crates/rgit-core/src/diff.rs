@@ -184,7 +184,14 @@ impl Repo {
 }
 
 /// Settings of the user must not change the format.
-const PLAIN: [&str; 4] = ["-M", "--no-color", "--no-ext-diff", "--no-textconv"];
+const PLAIN: [&str; 6] = [
+    "-M",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
 
 fn working(options: &[&str]) -> GitCommand {
     GitCommand::literal(["--no-optional-locks", "diff"])
@@ -239,9 +246,15 @@ pub(crate) struct Working {
 }
 
 impl Working {
-    pub(crate) fn read(repo: &Repo, path: &str) -> Result<Self> {
+    /// `from` is the old path of a renamed file.
+    pub(crate) fn read(repo: &Repo, path: &str, from: Option<&str>) -> Result<Self> {
         let root = repo.root();
-        let diff = |options: &[&str]| working(options).arg("--").arg(path).run(&root);
+        let diff = |options: &[&str]| {
+            let command = from
+                .into_iter()
+                .fold(working(options).arg("--"), GitCommand::arg);
+            command.arg(path).run(&root)
+        };
         Ok(Self {
             patch: diff(&[&repo.head_tree()?, "-U0"])?,
             marks: StagedMarks::read(diff)?,

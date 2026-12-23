@@ -12,7 +12,7 @@ use gpui_kit::{
         button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::DropdownMenu as _,
         v_flex,
     },
@@ -25,13 +25,36 @@ use crate::{controls, theme};
 
 /// A form with a few text fields, and at most one choice and one option.
 pub struct Form {
-    fields: Vec<(SharedString, Entity<InputState>)>,
+    fields: Vec<(SharedString, Entry)>,
     choices: Vec<SharedString>,
     chosen: usize,
     option: Option<(SharedString, bool)>,
     problem: Option<SharedString>,
+    link: Option<(&'static str, Rc<Link>)>,
     submit: Rc<Submit>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where an answer is typed.
+enum Entry {
+    Line(Entity<InputState>),
+    Text(Entity<TextareaState>),
+}
+
+impl Entry {
+    fn value(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Line(input) => input.read(cx).value(),
+            Self::Text(input) => input.read(cx).value(),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Line(input) => input.update(cx, |input, cx| input.focus(window, cx)),
+            Self::Text(input) => input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    }
 }
 
 /// An error is shown, and the form stays open.
@@ -44,7 +67,16 @@ pub struct Questions {
     /// One of these has to be chosen.
     pub choices: Vec<SharedString>,
     pub option: Option<(&'static str, bool)>,
+    /// The choice at the start.
+    pub chosen: usize,
+    /// What went wrong the last time.
+    pub problem: Option<SharedString>,
+    /// Words below the fields that open a page, which may depend on the answers.
+    pub link: Option<(&'static str, Rc<Link>)>,
 }
+
+/// `None` when there is no page for these answers.
+type Link = dyn Fn(&Answers) -> Option<String>;
 
 pub struct Answers {
     texts: Vec<String>,
@@ -71,6 +103,8 @@ pub struct Field {
     pub label: SharedString,
     pub placeholder: SharedString,
     pub value: SharedString,
+    is_secret: bool,
+    is_long: bool,
 }
 
 impl Field {
@@ -79,7 +113,23 @@ impl Field {
             label: label.to_owned().into(),
             placeholder: placeholder.to_owned().into(),
             value: value.into(),
+            is_secret: false,
+            is_long: false,
         }
+    }
+
+    /// Has room for several lines. Enter begins a new one.
+    #[must_use]
+    pub fn long(mut self) -> Self {
+        self.is_long = true;
+        self
+    }
+
+    /// Shows dots instead of letters.
+    #[must_use]
+    pub fn secret(mut self) -> Self {
+        self.is_secret = true;
+        self
     }
 }
 
@@ -97,18 +147,31 @@ pub fn ask(
             .fields
             .into_iter()
             .map(|field| {
+                if field.is_long {
+                    let input = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .placeholder(field.placeholder)
+                            .default_value(field.value)
+                    });
+                    return (field.label, Entry::Text(input));
+                }
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
                         .placeholder(field.placeholder)
                         .default_value(field.value)
+                        .masked(field.is_secret)
                 });
-                (field.label, input)
+                (field.label, Entry::Line(input))
             })
             .collect();
         let subscriptions =
             fields
                 .iter()
-                .map(|(_, input)| {
+                .filter_map(|(_, entry)| match entry {
+                    Entry::Line(input) => Some(input),
+                    Entry::Text(_) => None,
+                })
+                .map(|input| {
                     cx.subscribe_in(input, window, |this: &mut Form, _, event, window, cx| {
                         match event {
                             InputEvent::PressEnter { .. } => {
@@ -128,23 +191,24 @@ pub fn ask(
         Form {
             fields,
             choices: questions.choices,
-            chosen: 0,
+            chosen: questions.chosen,
+            link: questions.link,
             option: questions
                 .option
                 .map(|(label, value)| (label.to_owned().into(), value)),
-            problem: None,
+            problem: questions.problem,
             submit: Rc::new(submit),
             _subscriptions: subscriptions,
         }
     });
-    let first = form.read(cx).fields.first().map(|(_, input)| input.clone());
     let (title, verb) = (title.into(), verb.into());
+    let shown = form.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let submitted = form.clone();
+        let (form, submitted) = (shown.clone(), shown.clone());
         dialog
             .title(title.clone())
             .w(theme::DIALOG_WIDTH)
-            .child(form.clone())
+            .child(form)
             .footer(
                 h_flex()
                     .justify_end()
@@ -165,26 +229,32 @@ pub fn ask(
                     ),
             )
     });
-    if let Some(first) = first {
-        first.update(cx, |input, cx| input.focus(window, cx));
-    }
+    form.update(cx, |form, cx| {
+        if let Some((_, first)) = form.fields.first() {
+            first.focus(window, cx);
+        }
+    });
 }
 
 impl Form {
-    /// Whether everything was fine and the form can go.
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn answers(&self, cx: &App) -> Answers {
         let texts: Vec<_> = self
             .fields
             .iter()
-            .map(|(_, input)| input.read(cx).value().trim().to_owned())
+            .map(|(_, entry)| entry.value(cx).trim().to_owned())
             .collect();
         let option = self.option.as_ref().is_some_and(|(_, value)| *value);
-        let submit = self.submit.clone();
-        let answers = Answers {
+        Answers {
             texts,
             choice: self.chosen,
             option,
-        };
+        }
+    }
+
+    /// Whether everything was fine and the form can go.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let answers = self.answers(cx);
+        let submit = self.submit.clone();
         self.problem = submit(&answers, window, cx).err();
         cx.notify();
         self.problem.is_none()
@@ -211,7 +281,7 @@ impl Render for Form {
             .when(!choices.is_empty(), |form| {
                 form.child(h_flex().flex_wrap().gap_2().children(choices))
             })
-            .children(self.fields.iter().map(|(label, input)| {
+            .children(self.fields.iter().map(|(label, entry)| {
                 v_flex()
                     .gap_1()
                     .child(
@@ -220,7 +290,25 @@ impl Render for Form {
                             .text_color(cx.theme().muted_foreground)
                             .child(label.clone()),
                     )
-                    .child(Input::new(input).h(theme::CONTROL_HEIGHT))
+                    .child(match entry {
+                        Entry::Line(input) => Input::new(input)
+                            .h(theme::CONTROL_HEIGHT)
+                            .into_any_element(),
+                        Entry::Text(input) => Textarea::new(input)
+                            .h(theme::DESCRIPTION_HEIGHT)
+                            .into_any_element(),
+                    })
+            }))
+            .children(self.link.clone().map(|(label, page)| {
+                h_flex().child(
+                    controls::text("link", true, cx)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(page) = page(&this.answers(cx)) {
+                                cx.open_url(&page);
+                            }
+                        })),
+                )
             }))
             .children(self.option.clone().map(|(label, value)| {
                 Checkbox::new("option")

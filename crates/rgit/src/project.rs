@@ -13,7 +13,7 @@ use gpui_kit::{
         h_flex,
         menu::DropdownMenu as _,
         notification::Notification,
-        resizable::{h_resizable, resizable_panel, v_resizable},
+        resizable::resizable_panel,
         v_flex,
     },
     div,
@@ -60,8 +60,12 @@ pub struct Project {
     overview: Option<Entity<Overview>>,
     /// The history has folded into the list once.
     has_appeared: bool,
+    /// Its tab is the chosen one.
+    is_on_screen: bool,
     /// Something that waits for the repository to be read.
     waiting: Option<Subscription>,
+    /// A repository was created on a service. The branch follows as soon as its remote is there.
+    is_publishing: bool,
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
     was_on_changes: bool,
@@ -160,7 +164,9 @@ impl Project {
             requests,
             overview: None,
             has_appeared: false,
+            is_on_screen: false,
             waiting: None,
+            is_publishing: false,
             finds: false,
             entrance: motion::Entrance::default(),
             was_on_changes: false,
@@ -259,6 +265,15 @@ impl Project {
     }
 
     /// Reads again what may have been changed in an editor or a terminal.
+    /// Tells whether its tab is the chosen one.
+    pub fn set_on_screen(&mut self, is_on_screen: bool, cx: &App) {
+        self.is_on_screen = is_on_screen;
+        // An overview on its way out would go on with that when the tab comes back.
+        if !is_on_screen && !self.has_overview(cx) {
+            self.overview = None;
+        }
+    }
+
     pub fn look_around(&mut self, cx: &mut Context<Self>) {
         self.repository.update(cx, |repository, cx| {
             let is_free = !repository.is_reading() && repository.running().is_none();
@@ -284,7 +299,8 @@ impl Project {
             RepositoryEvent::HistoryReplaced => {
                 if !self.has_appeared {
                     self.has_appeared = true;
-                    if session::settings(cx).motion {
+                    // One read behind another tab is simply there when its turn comes.
+                    if self.is_on_screen && session::settings(cx).motion {
                         let repository = self.repository.clone();
                         let overview = cx.new(|cx| Overview::folding(repository, cx));
                         self.show_overview(overview, window, cx);
@@ -301,6 +317,15 @@ impl Project {
             } => {
                 self.history
                     .update(cx, |history, cx| history.performed(operation, cx));
+                if matches!(**operation, Operation::AddRemote { .. })
+                    && std::mem::take(&mut self.is_publishing)
+                {
+                    self.push_when_ready(window, cx);
+                }
+                // Nobody has asked for it, so nobody waits for the answer.
+                if self.repository.read(cx).is_routine() {
+                    return;
+                }
                 let Some(text) = done(operation) else {
                     return;
                 };
@@ -327,9 +352,12 @@ impl Project {
                 Notification::warning("Resolve the conflicts, then go on or abort.")
                     .title(format!("{title} is paused"))
             }
-            RepositoryEvent::Failed { title, said } => Notification::error(said.clone())
-                .title(title.clone())
-                .autohide(false),
+            RepositoryEvent::Failed { title, said } => {
+                self.is_publishing = false;
+                Notification::error(said.clone())
+                    .title(title.clone())
+                    .autohide(false)
+            }
         };
         window.push_notification(note, cx);
     }
@@ -601,8 +629,7 @@ impl Project {
                     let (subject, body) = old.split_once('\n').unwrap_or((&old, ""));
                     let fields = vec![
                         Field::new("Message", "", subject.to_owned()),
-                        // One line in a form: paragraphs are kept as they are when not touched.
-                        Field::new("Description", "Optional", body.trim().replace('\n', "\\n")),
+                        Field::new("Description", "Optional", body.trim().to_owned()).long(),
                     ];
                     dialogs::ask(
                         "Edit message",
@@ -614,8 +641,7 @@ impl Project {
                         },
                         move |answers, window, cx| {
                             let subject = answers.required(0, "Enter a message.")?;
-                            let body = answers.text(1);
-                            let message = format!("{subject}\n\n{}", body.replace("\\n", "\n"));
+                            let message = format!("{subject}\n\n{}", answers.text(1));
                             let message = message.trim().to_owned();
                             let plan = line.iter().map(|(id, _)| Planned {
                                 commit: *id,
@@ -644,6 +670,11 @@ impl Project {
 
     /// Creates an empty repository on a service and pushes the current branch there.
     fn publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let refs = self.repository.read(cx).refs();
+        if refs.is_none_or(|refs| refs.current().is_none()) {
+            let note = Notification::warning("Make a commit on a branch first.");
+            return window.push_notification(note.title("Nothing to push"), cx);
+        }
         let accounts = session::session(cx).accounts.clone();
         if accounts.is_empty() {
             return self.ask(&Ask(Question::AddRemote), window, cx);
@@ -655,6 +686,7 @@ impl Project {
             choices: choices.collect(),
             fields: vec![Field::new("Name", "", self.repository.read(cx).name())],
             option: Some(("Private", true)),
+            ..Questions::default()
         };
         let view = cx.entity();
         dialogs::ask(
@@ -674,7 +706,17 @@ impl Project {
                         let created = create.await;
                         let _ = this.update_in(cx, |this, window, cx| match created {
                             Ok(created) => {
-                                this.push_when_ready(window, cx);
+                                let running = this.repository.read(cx).running().cloned();
+                                if let Some(title) = running {
+                                    let problem = format!(
+                                        "{} was created, but {title} is running. Add it as a \
+                                         remote afterwards.",
+                                        created.url
+                                    );
+                                    let title = "Not pushed yet";
+                                    return fail(title, problem.into(), window, cx);
+                                }
+                                this.is_publishing = true;
                                 this.run(
                                     Operation::AddRemote {
                                         name: "origin".into(),
@@ -720,11 +762,7 @@ impl Project {
         let Some(account) = requests.account(cx) else {
             return cx.open_url(&project.new_request_page(&branch));
         };
-        let remotes = self.repository.read(cx).refs().map(|refs| &refs.remotes);
-        let is_there = |name: &str| {
-            let mut remotes = remotes.into_iter().flatten();
-            remotes.any(|remote| remote.name.split_once('/').is_some_and(|(_, n)| n == name))
-        };
+        let is_there = |name: &str| self.known_remote_branch(name, cx).is_some();
         if !is_there(&branch) {
             let note = Notification::warning(format!("Push {branch} first."));
             return window.push_notification(note, cx);
@@ -741,7 +779,7 @@ impl Project {
         let questions = Questions {
             fields: vec![
                 Field::new("Title", "", title),
-                Field::new("Description", "Optional", ""),
+                Field::new("Description", "Optional", "").long(),
                 Field::new("Into branch", "main", into.unwrap_or_default()),
             ],
             ..Questions::default()
@@ -883,16 +921,20 @@ impl Project {
 
     /// The name under which this computer knows a branch of the service.
     fn remote_branch(&self, branch: &str, cx: &App) -> String {
-        let refs = self.repository.read(cx).refs();
-        let known = refs.and_then(|refs| {
-            let mut remotes = refs.remotes.iter();
-            remotes.find(|r| {
-                r.name
-                    .split_once('/')
-                    .is_some_and(|(_, name)| name == branch)
-            })
-        });
-        known.map_or_else(|| format!("origin/{branch}"), |known| known.name.clone())
+        let known = self.known_remote_branch(branch, cx);
+        known.unwrap_or_else(|| format!("origin/{branch}"))
+    }
+
+    fn known_remote_branch(&self, branch: &str, cx: &App) -> Option<String> {
+        let repository = self.repository.read(cx);
+        let refs = repository.refs()?;
+        // `origin` first: that is the one whose requests are shown. The name of a remote may
+        // contain a slash, so it cannot be cut off at the first one.
+        let remotes = repository.remotes().iter().map(|(name, _)| name.as_str());
+        let mut names = std::iter::once("origin")
+            .chain(remotes)
+            .map(|remote| format!("{remote}/{branch}"));
+        names.find(|name| refs.remotes.iter().any(|remote| remote.name == *name))
     }
 
     /// Shows what a pull request changes. Its commits may have to be fetched before.
@@ -1418,7 +1460,7 @@ impl Render for Project {
                     page.child(
                         div().size_full().opacity(panels).child(
                             // The branches stay where they are, whatever is beside them.
-                            h_resizable("columns")
+                            controls::columns("columns", cx)
                                 .child(
                                     resizable_panel()
                                         .size(theme::SIDEBAR_WIDTH)
@@ -1455,7 +1497,7 @@ impl Project {
         } else {
             self.diff.clone().into_any_element()
         };
-        h_resizable("changes")
+        controls::columns("changes", cx)
             .child(
                 resizable_panel()
                     .size(theme::FILES_WIDTH)
@@ -1475,14 +1517,13 @@ impl Project {
     }
 
     fn render_panels(&self, window: &Window, cx: &App) -> AnyElement {
-        let merge = self.merge.read(cx);
-        let file = if merge.is_active() {
+        let file = if self.merge.read(cx).is_active() {
             self.merge.clone().into_any_element()
         } else {
             self.diff.clone().into_any_element()
         };
         if self.is_wide(cx) {
-            return h_resizable("merging")
+            return controls::columns("merging", cx)
                 .child(
                     resizable_panel()
                         .size(theme::FILES_WIDTH)
@@ -1492,10 +1533,10 @@ impl Project {
                 .child(resizable_panel().child(file))
                 .into_any_element();
         }
-        v_resizable("rows")
+        controls::rows("rows", cx)
             .child(
                 resizable_panel().size(theme::HISTORY_HEIGHT).child(
-                    h_resizable("above")
+                    controls::columns("above", cx)
                         .child(resizable_panel().child(self.history.clone()))
                         .child(
                             resizable_panel()
@@ -1511,7 +1552,7 @@ impl Project {
             )
             .child(
                 resizable_panel().child(
-                    h_resizable("below")
+                    controls::columns("below", cx)
                         .child(
                             resizable_panel()
                                 .size(theme::FILES_WIDTH)

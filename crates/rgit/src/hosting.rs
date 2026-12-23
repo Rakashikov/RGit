@@ -1,14 +1,14 @@
 //! Accounts on GitHub, GitLab and Gitea, and the pull requests of a repository.
 //!
 //! Nothing here runs until the user has connected an account. Tokens come from Git's credential
-//! helper for every call and are never saved.
+//! helper for every call and are never in a file of RGit.
 
 use std::collections::HashMap;
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rgit_hosting::{Checks, Client, Listed, Project, Request};
+use rgit_hosting::{Checks, Client, Error, Listed, Project, Request};
 
 use crate::{
     repository::Repository,
@@ -20,18 +20,31 @@ use crate::{
 const FRESH: i64 = 120;
 
 /// The service behind the first remote, `origin` before all others.
-pub fn project_of(repository: &Repository) -> Option<Project> {
+pub fn project_of(repository: &Repository, cx: &App) -> Option<Project> {
+    let accounts = &session::session(cx).accounts;
+    // The name of a server does not have to say what runs there. An account does.
+    let known = |host: &str| {
+        let mut accounts = accounts.iter();
+        accounts
+            .find(|account| account.host.eq_ignore_ascii_case(host))
+            .map(|account| account.service)
+    };
     let remotes = repository.remotes();
     let origin = remotes.iter().find(|(name, _)| name == "origin");
     origin
         .into_iter()
         .chain(remotes)
-        .find_map(|(_, url)| Project::of_remote(url))
+        .find_map(|(_, url)| Project::of_known_remote(url, known))
 }
 
 fn client(account: &Account) -> Result<Client, SharedString> {
     let host = &account.host;
-    let token = rgit_core::credential(host, false).map_err(|error| error.to_string())?;
+    let token = if account.has_token {
+        rgit_core::token(host)
+    } else {
+        rgit_core::credential(host, false)
+    };
+    let token = token.map_err(|error| error.to_string())?;
     let token = token.ok_or_else(|| format!("Sign in to {host} again: connect the account"))?;
     Client::new(account.service, host, token)
         .ok_or_else(|| format!("RGit cannot talk to {} yet", account.service.name()).into())
@@ -49,26 +62,79 @@ pub fn call<T: Send + 'static>(
     })
 }
 
-/// Signs in, maybe through a window of the credential helper, and remembers the account.
+/// Signs in with `token`, or without one with the sign-in of Git. That may open a window of the
+/// credential helper.
 pub fn connect(
     service: rgit_hosting::Service,
     host: String,
+    token: Option<String>,
     cx: &App,
 ) -> Task<Result<Account, SharedString>> {
     cx.background_spawn(async move {
-        let token = rgit_core::credential(&host, true).map_err(|error| error.to_string())?;
-        let token = token.ok_or_else(|| {
-            format!("Git has no sign-in for {host}. Fetch from it once in a terminal, or install Git Credential Manager")
-        })?;
-        let client = Client::new(service, &host, token)
+        let has_token = token.is_some();
+        let secret = match token {
+            Some(token) => token,
+            None => rgit_core::credential(&host, true)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    format!("Git has no sign-in for {host}. Paste an access token instead.")
+                })?,
+        };
+        let client = Client::new(service, &host, secret.clone())
             .ok_or_else(|| format!("RGit cannot talk to {} yet", service.name()))?;
-        let name = client.account().map_err(|error| error.to_string())?;
+        let name = client.account().map_err(|error| match error {
+            Error::NotSignedIn { .. } if has_token => {
+                format!("{host} does not know this token. It may be expired, or not fully copied.")
+            }
+            Error::Refused { said } if has_token => format!(
+                "{host} knows this token but refused it: {said}. It may lack the right to use the \
+                 API."
+            ),
+            // Git needs less than RGit: its sign-in often opens repositories and nothing else.
+            Error::NotSignedIn { .. } | Error::Refused { .. } => format!(
+                "The sign-in that Git has for {host} does not work for pull requests. Paste an \
+                 access token instead."
+            ),
+            error => error.to_string(),
+        })?;
+        if has_token {
+            let kept = rgit_core::keep_token(&host, &name, &secret);
+            if !kept.map_err(|error| error.to_string())? {
+                return Err(
+                    "Git has no credential helper that keeps the token. Install Git \
+                            Credential Manager."
+                        .into(),
+                );
+            }
+        }
         Ok(Account {
             service,
             host,
             name,
+            has_token,
         })
     })
+}
+
+/// Forgets an account and the token that was given for it. The sign-in of Git stays.
+pub fn disconnect(host: &str, cx: &mut App) {
+    let mut had_token = false;
+    session::update(cx, |session| {
+        session.accounts.retain(|account| {
+            let stays = account.host != host;
+            had_token |= !stays && account.has_token;
+            stays
+        });
+    });
+    if had_token {
+        let host = host.to_owned();
+        cx.background_spawn(async move {
+            if let Err(error) = rgit_core::forget_token(&host) {
+                tracing::warn!(%error, "the token could not be removed");
+            }
+        })
+        .detach();
+    }
 }
 
 pub fn projects(account: Account, cx: &App) -> Task<Result<Vec<Listed>, SharedString>> {
@@ -82,6 +148,8 @@ pub struct Requests {
     list: Vec<Request>,
     checks: HashMap<String, Checks>,
     read_at: i64,
+    /// Reading is repeated, the same trouble is told once.
+    reported: Option<SharedString>,
     reading: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
 }
@@ -106,6 +174,7 @@ impl Requests {
             list: Vec::new(),
             checks: HashMap::new(),
             read_at: 0,
+            reported: None,
             reading: None,
             _subscriptions: subscriptions,
         }
@@ -133,16 +202,17 @@ impl Requests {
         let project = self.project.as_ref()?;
         let mut accounts = session::session(cx).accounts.iter();
         accounts
-            .find(|account| account.host == project.host)
+            .find(|account| account.host.eq_ignore_ascii_case(&project.host))
             .cloned()
     }
 
     pub fn refresh(&mut self, now: bool, cx: &mut Context<Self>) {
-        let project = project_of(self.repository.read(cx));
+        let project = project_of(self.repository.read(cx), cx);
         if self.project != project {
             self.project = project;
             self.list.clear();
             self.read_at = 0;
+            self.reported = None;
             self.reading = None;
             cx.notify();
         }
@@ -151,6 +221,8 @@ impl Requests {
                 self.list.clear();
                 cx.notify();
             }
+            self.reading = None;
+            self.reported = None;
             self.read_at = 0;
             return;
         };
@@ -180,8 +252,14 @@ impl Requests {
                     Ok((list, checks)) => {
                         this.list = list;
                         this.checks = checks;
+                        this.reported = None;
                     }
-                    Err(problem) => cx.emit(RequestsEvent::Failed(problem)),
+                    Err(problem) => {
+                        if this.reported.as_ref() != Some(&problem) {
+                            this.reported = Some(problem.clone());
+                            cx.emit(RequestsEvent::Failed(problem));
+                        }
+                    }
                 }
                 cx.notify();
             });

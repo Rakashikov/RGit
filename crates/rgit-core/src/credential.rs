@@ -1,6 +1,7 @@
 //! Sign-ins of the user, from the credential helper that Git uses for them.
 //!
-//! RGit has no store of its own: what works in a terminal works here, and nothing is kept twice.
+//! RGit has no store of its own: what works in a terminal works here. A token that the user gives
+//! to RGit goes to the same helper, under a name of its own, so that Git never uses it.
 
 use crate::{Error, GitCommand, Result};
 
@@ -9,8 +10,7 @@ use crate::{Error, GitCommand, Result};
 /// With `ask` the helper may open its own window or the browser to sign in. Without it the
 /// answer comes at once.
 pub fn credential(host: &str, ask: bool) -> Result<Option<String>> {
-    // The format is one `key=value` per line, so a line break would add keys.
-    if host.is_empty() || host.contains(|c: char| c.is_control() || c.is_whitespace()) {
+    if !is_one_line(&[host]) {
         return Ok(None);
     }
     let command = if ask {
@@ -32,6 +32,65 @@ pub fn credential(host: &str, ask: bool) -> Result<Option<String>> {
         Err(Error::Command { .. }) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Makes the helper keep our tokens apart from the sign-ins of Git, and never ask for one.
+const OURS: [&str; 8] = [
+    "-c",
+    "credential.namespace=rgit",
+    "-c",
+    "credential.provider=generic",
+    "-c",
+    "credential.interactive=false",
+    "-c",
+    "core.askPass=",
+];
+
+/// The token that was given to RGit for `host`.
+pub fn token(host: &str) -> Result<Option<String>> {
+    if !is_one_line(&[host]) {
+        return Ok(None);
+    }
+    match ours("fill", &format!("protocol=https\nhost={host}\n\n")) {
+        Ok(answer) => Ok(password(&String::from_utf8_lossy(&answer))),
+        Err(Error::Command { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Gives a token to the helper. `false` when it did not keep it, for example without a helper.
+pub fn keep_token(host: &str, user: &str, secret: &str) -> Result<bool> {
+    if !is_one_line(&[host, user, secret]) {
+        return Ok(false);
+    }
+    // An older one of another account would be found first.
+    forget_token(host)?;
+    ours(
+        "approve",
+        &format!("protocol=https\nhost={host}\nusername={user}\npassword={secret}\n\n"),
+    )?;
+    Ok(token(host)?.as_deref() == Some(secret))
+}
+
+pub fn forget_token(host: &str) -> Result<()> {
+    if is_one_line(&[host]) {
+        ours("reject", &format!("protocol=https\nhost={host}\n\n"))?;
+    }
+    Ok(())
+}
+
+fn ours(verb: &str, input: &str) -> Result<Vec<u8>> {
+    GitCommand::new(OURS)
+        .args(["credential", verb])
+        .input(input)
+        .run(&std::env::temp_dir())
+}
+
+/// The format is one `key=value` per line, so a line break would add keys.
+fn is_one_line(values: &[&str]) -> bool {
+    values
+        .iter()
+        .all(|value| !value.is_empty() && !value.contains(|c: char| c.is_control() || c == ' '))
 }
 
 fn password(answer: &str) -> Option<String> {
@@ -56,5 +115,11 @@ mod tests {
     fn a_host_cannot_bring_lines_of_its_own() {
         let host = "example.com\npath=other";
         assert!(matches!(credential(host, false), Ok(None)));
+        assert!(matches!(token(host), Ok(None)));
+        assert!(matches!(keep_token(host, "ada", "secret"), Ok(false)));
+        assert!(matches!(
+            keep_token("example.com", "ada", "a\nhost=b"),
+            Ok(false)
+        ));
     }
 }

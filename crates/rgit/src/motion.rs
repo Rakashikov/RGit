@@ -165,7 +165,8 @@ const ROWS: usize = 14;
 /// Whoever leafs through things faster than this wants to see them, not to wait for them.
 const LEAFING: Duration = Duration::from_millis(350);
 
-/// Lets content come in when it is about something else than before.
+/// Lets content come in when it is about something else than before. What is shown first is simply
+/// there: it comes with its page.
 pub struct Entrance<K> {
     shown: Option<K>,
     changed: Option<Instant>,
@@ -188,7 +189,8 @@ impl<K: PartialEq> Entrance<K> {
     pub fn update(&mut self, key: K, window: &Window, cx: &App) {
         if self.shown.as_ref() != Some(&key) {
             let is_leafing = self.changed.is_some_and(|at| at.elapsed() < LEAFING);
-            let moves = crate::session::settings(cx).motion && !is_leafing;
+            let is_first = self.shown.is_none();
+            let moves = crate::session::settings(cx).motion && !is_leafing && !is_first;
             self.since = moves.then(Instant::now);
             self.changed = Some(Instant::now());
             self.shown = Some(key);

@@ -152,7 +152,6 @@ pub fn row(ix: usize) -> f32 {
     row
 }
 
-/// The rows from `from` to `to`, both rounded outwards.
 /// The row a place in the picture belongs to.
 #[expect(
     clippy::cast_possible_truncation,
@@ -163,6 +162,7 @@ fn ix_of(row: f32) -> usize {
     row.round().max(0.) as usize
 }
 
+/// The rows from `from` to `to`, both rounded outwards.
 fn between(from: f32, to: f32, count: usize) -> std::ops::Range<usize> {
     #[expect(
         clippy::cast_possible_truncation,

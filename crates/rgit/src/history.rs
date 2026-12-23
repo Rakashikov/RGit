@@ -743,7 +743,10 @@ impl HistoryList {
                         self.bounds.get().size.width,
                         cx,
                     ));
-                Some(commit_menu(element, commit, repository, current.clone()).into_any_element())
+                Some(
+                    commit_menu(element, commit, repository, current.clone(), cx)
+                        .into_any_element(),
+                )
             })
             .collect()
     }
@@ -1008,6 +1011,7 @@ fn commit_menu(
     commit: &Commit,
     repository: &Repository,
     current: Option<SharedString>,
+    cx: &App,
 ) -> impl IntoElement {
     let id = commit.id;
     let is_merge = commit.parents.len() > 1;
@@ -1018,7 +1022,7 @@ fn commit_menu(
     let head = repository.refs().and_then(|refs| refs.head.id());
     let is_head = head == Some(id);
     let labels = repository.labels(id).to_vec();
-    let service = hosting::project_of(repository).map(|project| project.service.name());
+    let service = hosting::project_of(repository, cx).map(|project| project.service.name());
     let stash = repository.stashes().iter().find(|stash| stash.id == id);
     let stash = stash.map(|stash| stash.index);
     row.context_menu(move |menu, window, cx| {
@@ -1031,11 +1035,12 @@ fn commit_menu(
             .iter()
             .filter(|label| label.kind == LabelKind::Branch)
         {
-            menu = menu.menu(
+            menu = menu.menu_with_enable(
                 format!("Switch to {}", label.name),
                 Box::new(Perform(Operation::Switch {
                     branch: label.name.to_string(),
                 })),
+                !is_paused,
             );
         }
         let menu = menu

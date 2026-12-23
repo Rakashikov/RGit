@@ -20,9 +20,9 @@ use crate::actions::Scope;
 const READ_AHEAD: usize = 8;
 /// Reading how many files a commit has changed takes time, so only the newest are asked.
 const SIZED_COMMITS: usize = 5000;
-/// Entries of the command log. Older ones are forgotten.
 /// Work that is done sooner is not shown as running.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Entries of the command log. Older ones are forgotten.
 const LOG_ENTRIES: usize = 200;
 
 type Known = Option<(Arc<Refs>, Scope)>;
@@ -58,11 +58,19 @@ pub struct Repository {
     patience: Option<Task<()>>,
     log: VecDeque<LogEntry>,
     fetched: Option<i64>,
+    /// When a fetch was begun, also one that failed.
+    fetch_tried: Option<i64>,
+    /// The running work was not asked for by the user.
+    is_routine: bool,
+    /// Why the last routine work failed. The same trouble is told once.
+    routine_problem: Option<SharedString>,
     failure: Option<SharedString>,
     /// Git refuses to work here until the user trusts the folder. Written as Git wants it.
     distrusted: Option<String>,
     /// The last trouble that was reported. Reading is repeated, the message is not.
     reported: Option<SharedString>,
+    /// The reading that goes on now has met trouble.
+    is_troubled: bool,
     /// Dropping it closes the channel, and the reader behind it stops within one page.
     reading: Option<Task<()>>,
     working: Option<Task<()>>,
@@ -220,6 +228,9 @@ impl Repository {
             side: Side::default(),
             unfinished: None,
             fetched: None,
+            fetch_tried: None,
+            is_routine: false,
+            routine_problem: None,
             history: History::default(),
             sizes: Arc::default(),
             sized: None,
@@ -234,6 +245,7 @@ impl Repository {
             failure: None,
             distrusted: None,
             reported: None,
+            is_troubled: false,
             reading: None,
             working: None,
         };
@@ -322,6 +334,16 @@ impl Repository {
         self.fetched
     }
 
+    /// When a fetch was tried the last time, with or without success.
+    pub fn fetch_tried(&self) -> Option<i64> {
+        self.fetch_tried
+    }
+
+    /// Whether the last work was done without being asked for.
+    pub fn is_routine(&self) -> bool {
+        self.is_routine
+    }
+
     /// The name of the folder.
     pub fn name(&self) -> SharedString {
         folder_name(&self.path)
@@ -339,13 +361,13 @@ impl Repository {
         &self.journal
     }
 
-    /// The title of the operation that runs now.
     /// What is running, once it is worth showing. Most work is done before anybody could read it,
     /// and buttons that go grey and come back at once look like a flicker.
     pub fn busy(&self) -> Option<&SharedString> {
         self.running.as_ref().filter(|_| self.is_slow)
     }
 
+    /// The title of the operation that runs now.
     pub fn running(&self) -> Option<&SharedString> {
         self.running.as_ref()
     }
@@ -421,6 +443,7 @@ impl Repository {
             })
             .detach();
         }
+        self.is_troubled = false;
         self.reading = Some(cx.spawn(async move |this, cx| {
             while let Some(updates) = next_batch(&receiver).await {
                 if this.update(cx, |this, cx| this.apply(updates, cx)).is_err() {
@@ -429,6 +452,9 @@ impl Repository {
             }
             let _ = this.update(cx, |this, cx| {
                 this.reading = None;
+                if !this.is_troubled {
+                    this.reported = None;
+                }
                 cx.notify();
             });
         }));
@@ -457,7 +483,6 @@ impl Repository {
                         self.pending.clear();
                     }
                     self.distrusted = None;
-                    self.reported = None;
                     cx.emit(RepositoryEvent::StatusRead);
                 }
                 Update::Side(side) => {
@@ -482,6 +507,7 @@ impl Repository {
                     self.failure = Some(error.to_string().into());
                 }
                 Update::Failed(error) => {
+                    self.is_troubled = true;
                     let said = SharedString::from(error.to_string());
                     if self.reported.as_ref() != Some(&said) {
                         self.reported = Some(said.clone());
@@ -529,6 +555,9 @@ impl Repository {
             self.queue.push_back(operation);
             return cx.notify();
         }
+        if operation == Operation::Fetch {
+            self.fetch_tried = Some(crate::time::now());
+        }
         let is_staging = whole_files.is_some() || matches!(operation, Operation::StageLines(_));
         let command = operation.describe().into();
         let unfinished = self.unfinished.clone();
@@ -563,6 +592,14 @@ impl Repository {
             cx,
         );
         self.is_staging = is_staging;
+    }
+
+    /// A fetch nobody has asked for. It speaks only when something is wrong, and says it once.
+    pub fn fetch_routinely(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_none() {
+            self.perform(Operation::Fetch, cx);
+            self.is_routine = true;
+        }
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -606,6 +643,7 @@ impl Repository {
             return;
         }
         self.running = Some(title.clone());
+        self.is_routine = false;
         self.is_slow = false;
         self.patience = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
@@ -638,11 +676,26 @@ impl Repository {
                     }
                 }
                 match result {
-                    Ok(result) => then(this, title, result, cx),
-                    Err(error) => cx.emit(RepositoryEvent::Failed {
-                        title: format!("{title} failed").into(),
-                        said: error.to_string().into(),
-                    }),
+                    Ok(result) => {
+                        if this.is_routine {
+                            this.routine_problem = None;
+                        }
+                        then(this, title, result, cx);
+                    }
+                    Err(error) => {
+                        let said = SharedString::from(error.to_string());
+                        let is_known =
+                            this.is_routine && this.routine_problem.as_ref() == Some(&said);
+                        if this.is_routine {
+                            this.routine_problem = Some(said.clone());
+                        }
+                        if !is_known {
+                            cx.emit(RepositoryEvent::Failed {
+                                title: format!("{title} failed").into(),
+                                said,
+                            });
+                        }
+                    }
                 }
                 if !is_done {
                     this.queue.clear();
@@ -694,7 +747,6 @@ fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_
     Ok(())
 }
 
-/// The last part of the path, which people know a repository by.
 /// What the start page says about a repository that is not open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
@@ -726,6 +778,7 @@ pub fn clone_into(url: &str, path: &Path) -> rgit_core::Result<()> {
     Repo::clone_from(url, path).map(drop)
 }
 
+/// The last part of the path, which people know a repository by.
 pub fn folder_name(path: &Path) -> SharedString {
     std::path::absolute(path)
         .ok()

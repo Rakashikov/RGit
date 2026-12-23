@@ -57,8 +57,17 @@ impl Repo {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if !found.is_empty() {
-                    restore(&source, &found).run(&root)?;
+                if !found.is_empty()
+                    && let Err(error) = restore(&source, &found).run(&root)
+                {
+                    // Another program may hold a file. Then nothing is discarded at all.
+                    if let Some(saved) = saved {
+                        let _ = restore(&saved.to_string(), &found).run(&root);
+                    }
+                    if let Some(before) = before {
+                        self.read_tree(before)?;
+                    }
+                    return Err(error);
                 }
                 files = saved.zip(self.index_tree()?).map(|(before, after)| Files {
                     paths: paths.clone(),
@@ -154,14 +163,16 @@ impl Repo {
                 .arg(path)
                 .run(&root)?;
         }
-        let working = Working::read(self, path)?;
+        let working = Working::read(self, path, lines.from.as_deref())?;
         if lines.seen != 0 && working.seen() != lines.seen {
             return Err(Error::Outdated);
         }
-        let head = self.refs()?.head.id();
-        let base = head
+        let old_path = lines.from.as_ref().unwrap_or(path);
+        let base = self
+            .head_id()
             .and_then(|head| {
-                let command = GitCommand::new(["cat-file", "blob"]).arg(format!("{head}:{path}"));
+                let command =
+                    GitCommand::new(["cat-file", "blob"]).arg(format!("{head}:{old_path}"));
                 command.run(&root).ok()
             })
             .unwrap_or_default();
@@ -184,7 +195,8 @@ impl Repo {
         if partial.left == 0 {
             return whole(Operation::Stage { paths });
         }
-        if partial.kept == 0 {
+        // A renamed file stays renamed, also without any of its changed lines.
+        if partial.kept == 0 && lines.from.is_none() {
             return whole(Operation::Unstage { paths });
         }
         let blob = GitCommand::new(["hash-object", "-w", "--stdin"])

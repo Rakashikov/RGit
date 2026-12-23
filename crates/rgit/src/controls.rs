@@ -1,18 +1,53 @@
 //! The few controls everything is built from, in the sizes of the design.
 
+use std::collections::HashMap;
+
 use gpui_kit::{
-    App, ClickEvent, ElementId, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    Styled as _, Window,
+    App, AppContext as _, ClickEvent, ElementId, Entity, Global, IntoElement, ParentElement as _,
+    RenderOnce, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, StyledExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
+        resizable::{ResizablePanelGroup, ResizableState, h_resizable, v_resizable},
     },
     div, fill,
     prelude::FluentBuilder as _,
 };
 
 use crate::{motion::Slider, theme};
+
+/// How the room is divided between panels, by the name of the group.
+struct Divisions(HashMap<&'static str, Entity<ResizableState>>);
+
+impl Global for Divisions {}
+
+/// All repositories share the sizes: another tab finds every panel where the last one had it.
+pub fn init(cx: &mut App) {
+    let names = [
+        "columns", "changes", "merging", "rows", "above", "below", "parts",
+    ];
+    let divisions = names.map(|name| (name, cx.new(|_| ResizableState::default())));
+    cx.set_global(Divisions(divisions.into()));
+}
+
+fn divided(group: ResizablePanelGroup, name: &str, cx: &App) -> ResizablePanelGroup {
+    let divisions = cx.try_global::<Divisions>();
+    match divisions.and_then(|divisions| divisions.0.get(name)) {
+        Some(state) => group.with_state(state),
+        None => group,
+    }
+}
+
+/// Panels side by side, with borders to drag.
+pub fn columns(name: &'static str, cx: &App) -> ResizablePanelGroup {
+    divided(h_resizable(name), name, cx)
+}
+
+/// Panels one above the other, with borders to drag.
+pub fn rows(name: &'static str, cx: &App) -> ResizablePanelGroup {
+    divided(v_resizable(name), name, cx)
+}
 
 /// A quiet button in a bar: only its icon and word, until the mouse is over it.
 pub fn tool(id: impl Into<ElementId>) -> Button {

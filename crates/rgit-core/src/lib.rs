@@ -28,7 +28,7 @@ mod status;
 pub use aligned::{Aligned, Numbered};
 pub use command::GitCommand;
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};
-pub use credential::credential;
+pub use credential::{credential, forget_token, keep_token, token};
 pub use details::{BlameLine, Details, FileVersion};
 pub use diff::{Comparison, FileChange, FileDiff, Hunk, Line, LineKind};
 pub use error::{Error, Result};
