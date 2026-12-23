@@ -8,8 +8,8 @@ use gpui_kit::{
     Subscription, Task, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
-        button::{Button, ButtonVariants as _, DropdownButton},
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
         h_flex,
         menu::DropdownMenu as _,
         notification::Notification,
@@ -196,7 +196,7 @@ impl Project {
     /// Whether the files have the place of the history: two versions side by side need all the room
     /// there is. It depends on the repository and not on the chosen file, so going from file to file
     /// moves nothing.
-    fn is_wide(&self, cx: &App) -> bool {
+    pub fn is_wide(&self, cx: &App) -> bool {
         let mut files = self.repository.read(cx).status().files.iter();
         !self.is_on_changes(cx)
             && self.merge.read(cx).is_wide()
@@ -1183,50 +1183,66 @@ impl Project {
                     counted("Pull", divergence.behind),
                     IconName::ArrowDown,
                 )
-                .min_w(theme::COUNTED_WIDTH)
                 .disabled(is_busy || is_paused || !has_remote || is_new)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(Pull), cx)),
             )
             .child(
-                DropdownButton::new("push")
-                    .button(
-                        tool(
-                            "push now",
-                            if is_new && has_remote {
-                                "Publish".into()
-                            } else if has_shift && has_remote {
-                                "Push tags".into()
-                            } else {
-                                counted("Push", divergence.ahead)
-                            },
-                            IconName::ArrowUp,
-                        )
-                        .min_w(theme::PUSH_WIDTH)
-                        .when(divergence.ahead > 0, |button| {
-                            controls::lit(button, cx).font_semibold()
-                        })
-                        .on_click(move |event, window, cx| {
-                            if event.modifiers().shift && has_remote && !is_new {
-                                window.dispatch_action(Box::new(PushWithTags), cx);
-                            } else {
-                                window.dispatch_action(Box::new(Push), cx);
-                            }
-                        }),
+                // Two buttons that touch. They light up together when there is something to push.
+                h_flex()
+                    .flex_none()
+                    .child(
+                        controls::tool("push now")
+                            .rounded_r_none()
+                            .disabled(is_busy || is_paused)
+                            .icon(IconName::ArrowUp)
+                            .accessibility_label("Push")
+                            .when(has_shift, |button| {
+                                button.tooltip("Push the branch with all tags")
+                            })
+                            .child(controls::word(
+                                if is_new && has_remote {
+                                    "Publish".into()
+                                } else {
+                                    counted("Push", divergence.ahead)
+                                },
+                                (has_shift && has_remote && !is_new).then_some("Tags"),
+                            ))
+                            .when(divergence.ahead > 0, |button| {
+                                controls::lit(button, cx).font_semibold()
+                            })
+                            .on_click(move |event, window, cx| {
+                                if event.modifiers().shift && has_remote && !is_new {
+                                    window.dispatch_action(Box::new(PushWithTags), cx);
+                                } else {
+                                    window.dispatch_action(Box::new(Push), cx);
+                                }
+                            }),
                     )
-                    .h(theme::CONTROL_HEIGHT)
-                    .menu_accessibility_label("Push options")
-                    .disabled(is_busy || is_paused)
-                    .dropdown_menu(move |menu, _, _| {
-                        menu.menu("Push", Box::new(Push))
-                            .menu_with_enable(
-                                "Push with All Tags",
-                                Box::new(PushWithTags),
-                                has_remote,
-                            )
-                            .menu_with_enable("Force Push…", Box::new(ForcePush), has_remote)
-                            .separator()
-                            .menu_with_enable("Push To…", Box::new(PushOptions), has_remote)
-                    }),
+                    .child(
+                        controls::tool("push options")
+                            .rounded_l_none()
+                            .px_0()
+                            .w(theme::ICON_BUTTON)
+                            .disabled(is_busy || is_paused)
+                            .icon(Icon::new(IconName::ChevronDown).small())
+                            .accessibility_label("Push options")
+                            .when(divergence.ahead > 0, |button| controls::lit(button, cx))
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.menu("Push", Box::new(Push))
+                                    .menu_with_enable(
+                                        "Push with All Tags",
+                                        Box::new(PushWithTags),
+                                        has_remote,
+                                    )
+                                    .menu_with_enable(
+                                        "Force Push…",
+                                        Box::new(ForcePush),
+                                        has_remote,
+                                    )
+                                    .separator()
+                                    .menu_with_enable("Push To…", Box::new(PushOptions), has_remote)
+                            }),
+                    ),
             )
             .child(
                 tool("stash", "Stash".into(), IconName::Archive)
@@ -1234,28 +1250,26 @@ impl Project {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(StashAll), cx)),
             )
             .child(
-                tool(
-                    "undo",
-                    if has_shift { "Redo" } else { "Undo" }.into(),
-                    if has_shift {
+                controls::tool("undo")
+                    .icon(if has_shift {
                         IconName::Redo2
                     } else {
                         IconName::Undo2
-                    },
-                )
-                .min_w(theme::UNDO_WIDTH)
-                .disabled(undo.is_none() || is_busy)
-                .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
-                    let verb = if has_shift { "Redo" } else { "Undo" };
-                    button.tooltip(format!("{verb}: {title}"))
-                })
-                .on_click(|event, window, cx| {
-                    if event.modifiers().shift {
-                        window.dispatch_action(Box::new(Redo), cx);
-                    } else {
-                        window.dispatch_action(Box::new(Undo), cx);
-                    }
-                }),
+                    })
+                    .accessibility_label(if has_shift { "Redo" } else { "Undo" })
+                    .child(controls::word("Undo".into(), has_shift.then_some("Redo")))
+                    .disabled(undo.is_none() || is_busy)
+                    .when_some(undo.map(|step| step.title().to_owned()), |button, title| {
+                        let verb = if has_shift { "Redo" } else { "Undo" };
+                        button.tooltip(format!("{verb}: {title}"))
+                    })
+                    .on_click(|event, window, cx| {
+                        if event.modifiers().shift {
+                            window.dispatch_action(Box::new(Redo), cx);
+                        } else {
+                            window.dispatch_action(Box::new(Undo), cx);
+                        }
+                    }),
             )
             .child(
                 tool("overview", "Overview".into(), IconName::Waypoints)
@@ -1275,7 +1289,7 @@ impl Project {
                     .outline()
                     .h(theme::CONTROL_HEIGHT)
                     .w(theme::SEARCH_WIDTH)
-                    .min_w(theme::COUNTED_WIDTH)
+                    .min_w(theme::SEARCH_MIN_WIDTH)
                     .flex_shrink(1.)
                     .overflow_hidden()
                     .px_2p5()
@@ -1303,7 +1317,7 @@ impl Project {
 
 fn counted(label: &str, count: usize) -> String {
     if count > 0 {
-        format!("{label}  {count}")
+        format!("{label} {count}")
     } else {
         label.to_owned()
     }

@@ -69,7 +69,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+Enter` / `Ctrl+Shift+Enter` | Commit / commit and push |
 | `Ctrl+Shift+P` / `Ctrl+Shift+L` | Push / pull |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| Hold `Shift` | Buttons offer more: Stage all, Commit and push, Push tags, Redo |
+| Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
 | `G` | Overview |
 | `F1` | All shortcuts |
 

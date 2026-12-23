@@ -94,11 +94,8 @@ pub const HASH_FROM: Pixels = px(620.);
 pub const AUTHOR_FROM: Pixels = px(500.);
 /// From this width of the window there is room for the layers.
 pub const LAYERS_FROM: Pixels = px(1000.);
-/// A button with a number keeps its width when the number goes.
-pub const COUNTED_WIDTH: Pixels = px(88.);
-/// These two change their word while Shift is held, and nothing beside them moves.
-pub const PUSH_WIDTH: Pixels = px(104.);
-pub const UNDO_WIDTH: Pixels = px(76.);
+/// In a narrow window the search button shrinks to this.
+pub const SEARCH_MIN_WIDTH: Pixels = px(88.);
 /// The bar of a file in conflict, and its button that leads on.
 pub const MERGE_HEADER: Pixels = px(46.);
 pub const RESOLVE_WIDTH: Pixels = px(124.);

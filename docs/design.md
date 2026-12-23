@@ -53,8 +53,9 @@ Use both. Numbers of what waits are, too. Everything else is grey.
   for it: selected rows look selected. Whatever is done to one of them is done to all, and the button says to how
   many. The file clicked last is the one on the screen.
 - While Shift is held, a button offers its bigger step and says so: Stage becomes "Stage all", Commit "Commit and
-  push", Push "Push tags", Undo "Redo" (`controls::has_shift`). The bigger step never destroys work.
-- The button keeps its width, so nothing beside it moves. Capital letters in a message do not switch it.
+  push", Push "Tags" (the branch with all its tags), Undo "Redo" (`controls::has_shift`). The bigger step never destroys work.
+- The button keeps its width, so nothing beside it moves (`controls::word`). Tools in a bar are as wide as
+  what is in them, with the same space around it: a reserved width looks like a mistake. Capital letters in a message do not switch it.
 
 ## Nothing jumps
 
@@ -92,6 +93,9 @@ A checkbox takes a line, a whole version of one conflict, or, beside the name, a
 conflict. What is ticked first stands above. A choice does not move the lines after it.
 Keys: `1` ours, `2` theirs, `3` both. One button in one place leads on: next conflict, then
 "Resolve file", then the next file opens by itself.
+
+A conflict is never a dead end. "Back to graph" and Escape make room for the history again. Where Git has
+nothing to abort, as after a stash, "Discard…" brings the file back to the last commit.
 
 ## Motion
 

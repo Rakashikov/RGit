@@ -1607,16 +1607,21 @@ fn batch_menu(
                     (false, false) => format!("Include {count} {many} in Commit"),
                     (false, true) => format!("Exclude {count} {many} from Commit"),
                 };
-                let paths = movable(&rows).flat_map(Row::paths).collect();
                 menu.menu(label, Box::new(Perform(operation)))
-                    .menu_with_enable(
-                        format!("Discard Changes in {count} {many}…"),
-                        Box::new(Perform(Operation::Discard { paths })),
-                        !is_paused,
-                    )
-                    .separator()
             }
             None => menu,
+        };
+        let menu = if is_working {
+            // Files in conflict, too: discarding them settles the conflict.
+            let paths = rows.iter().flat_map(Row::paths).collect();
+            menu.menu_with_enable(
+                format!("Discard Changes in {} Files…", rows.len()),
+                Box::new(Perform(Operation::Discard { paths })),
+                !is_paused,
+            )
+            .separator()
+        } else {
+            menu
         };
         let paths: Vec<_> = rows.iter().map(|row| row.path.as_str()).collect();
         menu.menu(
@@ -1667,6 +1672,15 @@ fn file_menu(
                         side: Side::Ours,
                         is_deleted: true,
                     })),
+                )
+                .separator()
+                .menu_with_enable(
+                    "Discard Changes…",
+                    Box::new(Perform(Operation::Discard {
+                        paths: paths.clone(),
+                    })),
+                    // In a merge the way back is to abort it.
+                    !is_paused,
                 )
                 .separator()
         } else if is_working {

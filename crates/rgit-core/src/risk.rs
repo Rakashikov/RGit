@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{Operation, Repo, ResetMode, Result};
+use crate::{FileStatus, Operation, Repo, ResetMode, Result};
 
 /// Something an operation would destroy. The user has to agree to it first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +110,15 @@ impl Repo {
                 }
             }
             Operation::Discard { paths } => {
-                risks.push(Risk::DiscardsChanges { files: paths.len() });
+                let files = paths.len();
+                // Git cannot store files in conflict as they are, so nothing leads back to them.
+                risks.push(
+                    if self.status()?.files.iter().any(FileStatus::is_conflicted) {
+                        Risk::LosesChanges { files }
+                    } else {
+                        Risk::DiscardsChanges { files }
+                    },
+                );
             }
             Operation::RestoreFile { path, .. } => {
                 let status = self.status()?;

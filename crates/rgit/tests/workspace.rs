@@ -386,6 +386,32 @@ async fn a_conflict_is_decided_with_one_key(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn there_is_a_way_out_of_a_conflict(cx: &mut TestAppContext) {
+    let dir = repository();
+    let write = |text: &str| std::fs::write(dir.path().join("first"), text).unwrap();
+    write("stashed\n");
+    git(dir.path(), ["stash"]);
+    write("newer\n");
+    git(dir.path(), ["commit", "-am", "newer"]);
+    let popped = GitCommand::new(["stash", "pop"]).run(dir.path());
+    assert!(popped.is_err());
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    let is_wide = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).is_wide(cx));
+    assert!(is_wide(cx));
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+    assert!(!is_wide(cx));
+    f.in_window(cx, |window, cx| window.click("merge size", cx));
+    assert!(is_wide(cx));
+    f.in_window(cx, |window, cx| window.click("merge size", cx));
+    assert!(!is_wide(cx));
+
+    f.in_window(cx, |window, cx| window.click("discard file", cx));
+    f.in_window(cx, |window, cx| window.click("ok", cx));
+    assert_eq!(f.git(["status", "--porcelain"]), "");
+}
+
+#[gpui_kit::test]
 async fn a_push_goes_where_the_branch_belongs(cx: &mut TestAppContext) {
     let server = tempfile::tempdir().unwrap();
     git(server.path(), ["init", "--bare", "-b", "main"]);

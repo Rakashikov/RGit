@@ -541,6 +541,20 @@ impl MergeView {
                             .child(folder.to_owned()),
                     ),
             )
+            // After a stash there is nothing to abort. This is the way out of the conflict.
+            .when(self.repository.read(cx).progress().is_none(), |header| {
+                let paths = vec![path.to_owned()];
+                header.child(
+                    controls::text("discard file", !is_busy, cx)
+                        .label("Discard…")
+                        .tooltip("Bring the file back to the last commit")
+                        .on_click(move |_, window, cx| {
+                            let paths = paths.clone();
+                            let discard = Perform(Operation::Discard { paths });
+                            window.dispatch_action(Box::new(discard), cx);
+                        }),
+                )
+            })
             .when(count > 0, |header| {
                 header
                     .child(
@@ -589,17 +603,18 @@ impl MergeView {
             })
             .when(!self.is_alone, |header| {
                 header.child(
-                    controls::icon("merge size")
+                    controls::tool("merge size")
                         .icon(if self.is_wide {
-                            IconName::Minimize2
+                            IconName::Waypoints
                         } else {
                             IconName::Maximize2
                         })
-                        .tooltip(if self.is_wide {
-                            "Show the history"
+                        .label(if self.is_wide {
+                            "Back to graph"
                         } else {
-                            "Use the whole window"
+                            "Full window"
                         })
+                        .when(self.is_wide, |button| button.tooltip("Or press Escape"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_wide(!this.is_wide, cx);
                         })),

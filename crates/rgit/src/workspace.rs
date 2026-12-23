@@ -1120,6 +1120,10 @@ impl Render for Workspace {
                 if project.has_overview(cx) {
                     project.toggle_overview(&ToggleOverview, window, cx);
                 } else {
+                    if project.is_wide(cx) {
+                        let merge = project.merge().clone();
+                        merge.update(cx, |merge, cx| merge.set_wide(false, cx));
+                    }
                     project.focus_handle(cx).focus(window, cx);
                 }
             },

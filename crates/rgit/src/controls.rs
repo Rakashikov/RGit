@@ -25,6 +25,21 @@ pub fn has_shift(window: &Window) -> bool {
     window.modifiers().shift && !window.last_input_was_keyboard()
 }
 
+/// The word on a button, and another one that stands in its place for as long as Shift is held. The
+/// first one keeps its room, so the button has one width.
+pub fn word(word: String, instead: Option<&'static str>) -> impl IntoElement {
+    div()
+        .relative()
+        .flex_none()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .when(instead.is_some(), |word| word.opacity(0.))
+                .child(word),
+        )
+        .children(instead.map(|instead| div().absolute().top_0().left_0().child(instead)))
+}
+
 /// Words in the accent that do something where they stand.
 pub fn text(id: impl Into<ElementId>, is_enabled: bool, cx: &App) -> Button {
     tool(id)

@@ -9,8 +9,8 @@ mod common;
 
 use common::Fixture;
 use rgit_core::{
-    Choice, Comparison, Error, FileDiff, Journal, LineKind, Operation, Outcome, Part, Planned,
-    PlannedAction, Progress, Side, StageLines, Unfinished,
+    Choice, Comparison, Error, FileDiff, GitCommand, Journal, LineKind, Operation, Outcome, Part,
+    Planned, PlannedAction, Progress, Risk, Side, StageLines, Unfinished,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -616,4 +616,34 @@ fn a_real_merge_in_the_stash_list_hides_nothing() {
     let history = f.history();
     assert_eq!(history.len(), 3);
     assert!(history.iter().all(|commit| !commit.is_stash));
+}
+
+/// Two files that a stash has brought into conflict. Git leaves no operation to abort.
+#[test]
+fn a_file_in_conflict_is_discarded_alone() {
+    let f = Fixture::new();
+    f.commit("one");
+    f.commit("two");
+    f.write("one.txt", "stashed");
+    f.write("two.txt", "stashed");
+    f.git(["stash"]);
+    f.write("one.txt", "newer");
+    f.write("two.txt", "newer");
+    f.git(["commit", "-am", "newer"]);
+    let popped = GitCommand::new(["stash", "pop"]).run(f.path());
+    assert!(popped.is_err());
+
+    let discard = |path: &str| Operation::Discard {
+        paths: vec![path.into()],
+    };
+    // Nothing can bring a conflict back, and the question says so.
+    let risks = f.repo().risks(&discard("one.txt")).unwrap();
+    assert_eq!(risks, [Risk::LosesChanges { files: 1 }]);
+    f.repo().perform(&discard("one.txt")).unwrap();
+    assert_eq!(f.read("one.txt"), "newer");
+    assert_eq!(f.git(["status", "--porcelain"]), "UU two.txt");
+    f.repo().perform(&discard("two.txt")).unwrap();
+    assert_eq!(f.git(["status", "--porcelain"]), "");
+    // The stash is still there.
+    assert_eq!(f.git(["stash", "list"]).lines().count(), 1);
 }
