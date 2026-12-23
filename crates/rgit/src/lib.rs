@@ -6,6 +6,7 @@
 
 mod about;
 pub mod actions;
+mod chart;
 mod conflict;
 pub mod controls;
 mod dialogs;
@@ -31,6 +32,7 @@ mod sidebar;
 mod stage;
 mod start;
 pub mod state;
+pub mod summary;
 mod syntax;
 pub mod theme;
 mod time;

@@ -18,6 +18,7 @@ use crate::{
     diff::FileView,
     motion::{self, Motion},
     state::{self, ProjectState, WindowPlace},
+    summary::Period,
     theme::{self, Look},
 };
 
@@ -91,6 +92,9 @@ pub struct Settings {
     pub reopens: bool,
     /// Look for new versions, and install them when RGit is closed.
     pub updates: bool,
+    /// How far back the summary of a project goes.
+    #[serde(deserialize_with = "state::lenient")]
+    pub summary_period: Period,
     pub look: Look,
 }
 
@@ -106,6 +110,7 @@ impl Default for Settings {
             clone_into: None,
             reopens: true,
             updates: true,
+            summary_period: Period::default(),
             look: Look::default(),
         }
     }

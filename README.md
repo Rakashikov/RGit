@@ -31,6 +31,7 @@ installed when you close RGit. You can switch this off in the settings.
   See what each side has changed, take a version, both or single lines, or write your own.
 - **Rewrite history.** Reorder, squash, reword and drop commits.
 - **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
+- **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
@@ -40,6 +41,8 @@ installed when you close RGit. You can switch this off in the settings.
 | Conflicts | Overview |
 | --- | --- |
 | ![Two versions of a file and the result](docs/images/merge.png) | ![All branches along a time line](docs/images/overview.png) |
+
+![Commits, people and lines of a project in charts](docs/images/summary.png)
 
 ## Build it
 
@@ -71,6 +74,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
 | `G` | Overview |
+| `M` | Summary |
 | `F1` | All shortcuts |
 
 ## Known limits

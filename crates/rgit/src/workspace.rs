@@ -39,7 +39,7 @@ use crate::{
         Redo, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame, ShowDiff, ShowHistory,
         ShowLog, ShowOnly, ShowPalette, ShowSettings, ShowShortcuts, ShowStart, StashAll,
         ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSplit,
-        TrustFolder, Undo,
+        ToggleSummary, TrustFolder, Undo,
     },
     controls,
     dialogs::{self, Field, Questions},
@@ -1180,11 +1180,13 @@ impl Render for Workspace {
             FindInHistory => |project, _, window, cx| {
                 project.find(window, cx);
             },
-            GoToChanges => |project, _, _, cx| {
+            GoToChanges => |project, _, window, cx| {
+                project.close_summary(window, cx);
                 let history = project.history().clone();
                 history.update(cx, |history, cx| history.go_to_changes(cx));
             },
             GoToHead => |project, _, window, cx| {
+                project.close_summary(window, cx);
                 let refs = project.repository().read(cx).refs();
                 if let Some(head) = refs.and_then(|refs| refs.head.id()) {
                     let history = project.history().clone();
@@ -1205,12 +1207,15 @@ impl Render for Workspace {
             ToggleOverview => |project, action, window, cx| {
                 project.toggle_overview(action, window, cx);
             },
+            ToggleSummary => |project, _, window, cx| project.toggle_summary(window, cx),
             ToggleSidebar => |project, _, _, cx| project.toggle_sidebar(cx),
             ToggleLayers => |project, _, _, cx| project.toggle_layers(cx),
             // Escape leads back to the list, from wherever the focus is.
             Dismiss => |project, _, window, cx| {
                 if project.has_overview(cx) {
                     project.toggle_overview(&ToggleOverview, window, cx);
+                } else if project.shows_summary() {
+                    project.close_summary(window, cx);
                 } else {
                     if project.is_wide(cx) {
                         let merge = project.merge().clone();

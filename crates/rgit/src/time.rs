@@ -60,7 +60,7 @@ fn month_name(month: i64) -> &'static str {
 /// `Oct 31`, and `Oct 2025` in another year.
 pub fn day(time: i64, now: i64) -> String {
     let (year, month, day) = civil(time);
-    let name: String = month_name(month).chars().take(3).collect();
+    let name = short_month(month);
     if year == civil(now).0 {
         format!("{name} {day}")
     } else {
@@ -83,6 +83,32 @@ pub fn month(time: i64, now: i64) -> String {
     } else {
         format!("{} {year}", month_name(month))
     }
+}
+
+/// `Oct 31, 2026`, from a day counted from the Unix epoch.
+pub fn full_day(day: i64) -> String {
+    let (year, month, day) = civil(day * DAY);
+    format!("{} {day}, {year}", short_month(month))
+}
+
+/// Below a chart: `Oct 31`, or `Oct 2026` when it is about years.
+pub fn tick(day: i64, has_years: bool) -> String {
+    let (year, month, day) = civil(day * DAY);
+    if has_years {
+        format!("{} {year}", short_month(month))
+    } else {
+        format!("{} {day}", short_month(month))
+    }
+}
+
+/// The name of the month that begins in the seven days from `day`.
+pub fn new_month(day: i64) -> Option<String> {
+    let begins = (day..day + 7).find(|day| civil(day * DAY).2 == 1)?;
+    Some(short_month(civil(begins * DAY).1))
+}
+
+fn short_month(month: i64) -> String {
+    month_name(month).chars().take(3).collect()
 }
 
 fn date(time: i64) -> String {
@@ -121,5 +147,9 @@ mod tests {
         assert_eq!(age(951_782_400, now), "Feb 2000");
         assert_eq!(age(0, now), "Jan 1970");
         assert_eq!(age(-DAY, now), "Dec 1969");
+        assert_eq!(full_day(now / DAY), "Dec 22, 2026");
+        assert_eq!(tick(now / DAY, true), "Dec 2026");
+        assert_eq!(new_month(now / DAY), None);
+        assert_eq!(new_month(now / DAY + 9).as_deref(), Some("Jan"));
     }
 }

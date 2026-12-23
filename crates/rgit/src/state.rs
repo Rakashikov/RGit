@@ -45,6 +45,8 @@ pub struct ProjectState {
     pub commit: Option<String>,
     /// The uncommitted changes were on the screen, and not that commit.
     pub is_on_changes: bool,
+    /// The summary was on the screen.
+    pub shows_summary: bool,
     pub file: Option<String>,
     /// The message that was begun.
     pub subject: String,

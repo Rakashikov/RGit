@@ -14,7 +14,7 @@ use gpui_kit::{
 use rgit::{
     actions::{
         self, CheckForUpdates, FindInHistory, GoToChanges, Perform, PushWithTags, Redo, SelectNext,
-        SelectPrevious, ToggleFile, ToggleSeparateChanges, Undo,
+        SelectPrevious, ToggleFile, ToggleSeparateChanges, ToggleSummary, Undo,
     },
     diff::FileView,
     files::{Part, Showing},
@@ -22,7 +22,9 @@ use rgit::{
     motion::Motion,
     project::Project,
     repository::{LabelKind, Repository},
-    session, theme,
+    session,
+    summary::Period,
+    theme,
     update::{self, State},
     workspace::Workspace,
 };
@@ -1228,4 +1230,68 @@ async fn leafing_through_commits_never_outruns_their_files(cx: &mut TestAppConte
             assert!(f.repository(cx).content(id).is_some());
         });
     }
+}
+
+#[gpui_kit::test]
+async fn the_summary_counts_and_leads_back_to_the_graph(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(ToggleSummary, cx);
+    let summary = cx.update(|cx| f.project(cx).summary().unwrap().clone());
+    let commits = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let summary = summary.read(cx);
+            assert!(!summary.is_counting());
+            summary.digest().totals
+        })
+    };
+    let totals = commits(cx);
+    assert_eq!((totals.commits, totals.people, totals.added), (2, 1, 2));
+
+    // A commit made while it is open is counted, too.
+    std::fs::write(f.dir.path().join("third"), "a\nb\n").unwrap();
+    f.git(["add", "."]);
+    f.git(["-c", "user.name=Bob", "commit", "-m", "third"]);
+    f.dispatch(actions::Refresh, cx);
+    let totals = commits(cx);
+    assert_eq!((totals.commits, totals.people, totals.added), (3, 2, 4));
+
+    // One person, and another period.
+    f.in_window(cx, |_, cx| {
+        summary.update(cx, |summary, cx| {
+            summary.choose_person(Some("Bob".into()), cx);
+            summary.choose_period(Period::Month, cx);
+        });
+    });
+    assert_eq!(commits(cx).commits, 1);
+    cx.update(|cx| assert_eq!(summary.read(cx).digest().people.len(), 2));
+
+    // Keys for files must do nothing here: the files cannot be seen.
+    std::fs::write(f.dir.path().join("first"), "changed").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    f.in_window(cx, |window, cx| window.press("space", cx));
+    assert_eq!(f.git(["diff", "--cached", "--name-only"]), "");
+
+    f.dispatch(actions::Dismiss, cx);
+    cx.update(|cx| assert!(!f.project(cx).shows_summary()));
+    f.dispatch(ToggleSummary, cx);
+    f.dispatch(actions::GoToHead, cx);
+    cx.update(|cx| {
+        assert!(!f.project(cx).shows_summary());
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(matches!(selected, Some(Selection::Commit { .. })));
+    });
+}
+
+#[gpui_kit::test]
+async fn an_open_summary_is_there_again_after_a_restart(cx: &mut TestAppContext) {
+    let saved = tempfile::tempdir().unwrap();
+    let file = saved.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    f.dispatch(ToggleSummary, cx);
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        assert!(f.project(cx).shows_summary());
+        let summary = f.project(cx).summary().unwrap().read(cx);
+        assert_eq!(summary.digest().totals.commits, 2);
+    });
 }

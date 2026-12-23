@@ -114,6 +114,29 @@ pub const STRIP_WIDTH: Pixels = px(12.);
 /// Labels beside the fields of a form.
 pub const LABEL_WIDTH: Pixels = px(56.);
 pub const HAIRLINE: Pixels = px(1.);
+/// Charts: the room for numbers on the left and for dates below.
+pub const AXIS_WIDTH: Pixels = px(40.);
+pub const AXIS_HEIGHT: Pixels = px(22.);
+pub const DATE_WIDTH: Pixels = px(76.);
+pub const DAY_NAME_WIDTH: Pixels = px(34.);
+pub const CHART_HEIGHT: Pixels = px(200.);
+pub const SMALL_CHART_HEIGHT: Pixels = px(168.);
+/// A day in the calendar, with the space to the next one.
+pub const CELL_MOST: Pixels = px(18.);
+pub const BAR_MOST: Pixels = px(24.);
+pub const BAR_HEIGHT: Pixels = px(6.);
+pub const TREND_WIDTH: Pixels = px(120.);
+pub const PERSON_LINES_WIDTH: Pixels = px(130.);
+pub const RANK_WIDTH: Pixels = px(48.);
+pub const TILE_WIDTH: Pixels = px(120.);
+/// The number a tile is about.
+pub const FIGURE: Pixels = px(26.);
+/// Two of them stand side by side in one tile.
+pub const LINES_TILE_WIDTH: Pixels = px(190.);
+/// From these widths the page of the summary has two charts side by side, and all columns about
+/// people.
+pub const TWO_CHARTS_FROM: Pixels = px(720.);
+pub const ALL_COLUMNS_FROM: Pixels = px(940.);
 pub const DOT_SIZE: Pixels = px(1.);
 /// The light around a line: how wide, and how much of its colour.
 pub const GLOW_WIDTH: Pixels = px(8.);

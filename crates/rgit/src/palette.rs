@@ -17,7 +17,7 @@ use crate::{
         ForcePush, GoToChanges, GoToHead, NewBranchHere, NewRepository, NewTagHere, OpenPath,
         OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh, ShowLog,
         ShowSettings, ShowShortcuts, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSplit, Undo,
+        ToggleSidebar, ToggleSplit, ToggleSummary, Undo,
     },
     project::Project,
     repository::folder_name,
@@ -136,6 +136,11 @@ fn commands() -> Vec<Entry> {
         entry("Undo", IconName::Undo2, Undo),
         entry("Redo", IconName::Redo2, Redo),
         entry("Overview", IconName::Waypoints, ToggleOverview),
+        entry(
+            "Summary of the project",
+            IconName::ChartColumn,
+            ToggleSummary,
+        ),
         entry("Find in history", IconName::Search, FindInHistory),
         entry(
             "Go to uncommitted changes",

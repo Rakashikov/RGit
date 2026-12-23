@@ -592,6 +592,15 @@ impl HistoryList {
         self.announce(cx);
     }
 
+    /// Shows only what matches `text`, as if it had been typed.
+    pub fn find_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+        });
+        self.touching.clear();
+        self.find(true, cx);
+    }
+
     pub fn go_to_changes(&mut self, cx: &mut Context<Self>) {
         self.selected = Some(Selection::Uncommitted);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);

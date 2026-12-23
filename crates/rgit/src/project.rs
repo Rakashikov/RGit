@@ -26,7 +26,7 @@ use crate::{
     actions::{
         Ask, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform, Pull, Push,
         PushOptions, PushWithTags, Question, Redo, RequestStep, ShowFile, ShowPalette, StashAll,
-        TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
+        TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, ToggleSummary, Undo,
     },
     controls,
     dialogs::{self, Answers, Field, Questions},
@@ -44,6 +44,7 @@ use crate::{
     sidebar::{Sidebar, SidebarEvent},
     stage::{Stage, StageEvent},
     state::ProjectState,
+    summary::{Summary, SummaryEvent},
     theme,
 };
 
@@ -60,6 +61,9 @@ pub struct Project {
     stage: Entity<Stage>,
     requests: Entity<Requests>,
     overview: Option<Entity<Overview>>,
+    /// Kept when it is closed: what it has counted is good for the next time.
+    summary: Option<Entity<Summary>>,
+    shows_summary: bool,
     /// The history has folded into the list once.
     has_appeared: bool,
     /// Its tab is the chosen one.
@@ -71,8 +75,9 @@ pub struct Project {
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
     was_on_changes: bool,
-    /// By page: whether it is the one with the changes, and whether a conflict has it all.
-    entrance: motion::Entrance<(bool, bool)>,
+    /// By page: whether it is the one with the changes, whether a conflict has it all, and whether
+    /// it is the summary.
+    entrance: motion::Entrance<(bool, bool, bool)>,
     _subscriptions: Vec<Subscription>,
     _looking: Task<()>,
 }
@@ -100,6 +105,7 @@ impl Project {
             None => Showing::Working,
         };
         files.update(cx, |files, cx| files.restore(&state, showing, window, cx));
+        let shows_summary = state.shows_summary;
         merge.update(cx, |merge, _| merge.restore(state));
         let subscriptions = vec![
             cx.observe(&repository, |_, _, cx| cx.notify()),
@@ -115,6 +121,7 @@ impl Project {
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
                 SidebarEvent::Reveal(id) => this.reveal(*id, window, cx),
                 SidebarEvent::ShowCommits => {
+                    this.close_summary(window, cx);
                     this.history.update(cx, |history, cx| {
                         history.go_to_commits(window, cx);
                     });
@@ -124,6 +131,7 @@ impl Project {
                     if history.row_of(*id).is_some() {
                         return this.reveal(*id, window, cx);
                     }
+                    this.close_summary(window, cx);
                     let showing = Showing::Commit(*id);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
@@ -169,7 +177,7 @@ impl Project {
             }
         });
         history.focus_handle(cx).focus(window, cx);
-        Self {
+        let mut this = Self {
             repository,
             history,
             sidebar,
@@ -179,6 +187,8 @@ impl Project {
             stage,
             requests,
             overview: None,
+            summary: None,
+            shows_summary: false,
             has_appeared: false,
             is_on_screen: false,
             waiting: None,
@@ -188,7 +198,11 @@ impl Project {
             was_on_changes: false,
             _subscriptions: subscriptions,
             _looking: looking,
+        };
+        if shows_summary {
+            this.toggle_summary(window, cx);
         }
+        this
     }
 
     /// How this repository is now, to find it like that the next time.
@@ -201,6 +215,7 @@ impl Project {
             collapsed: self.sidebar.read(cx).collapsed().collect(),
             commit: commit.map(|id| id.to_string()),
             is_on_changes,
+            shows_summary: self.shows_summary,
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
@@ -258,6 +273,7 @@ impl Project {
 
     /// Leads to the filter of the history, from whatever page.
     pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_summary(window, cx);
         if self.is_on_changes(cx) {
             self.finds = self
                 .history
@@ -336,7 +352,7 @@ impl Project {
                 if !self.has_appeared {
                     self.has_appeared = true;
                     // One read behind another tab is simply there when its turn comes.
-                    if self.is_on_screen && motion::is_smooth(cx) {
+                    if self.is_on_screen && !self.shows_summary && motion::is_smooth(cx) {
                         let repository = self.repository.clone();
                         let overview = cx.new(|cx| Overview::folding(repository, cx));
                         self.show_overview(overview, window, cx);
@@ -442,6 +458,7 @@ impl Project {
     }
 
     fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_summary(window, cx);
         self.history
             .update(cx, |history, cx| history.reveal(id, window, cx));
     }
@@ -1165,6 +1182,7 @@ impl Project {
     ) {
         let is_open = !self.has_overview(cx);
         if is_open {
+            self.close_summary(window, cx);
             let selected = match self.history.read(cx).selected() {
                 Some(Selection::Commit { id, .. }) => Some(id),
                 _ => None,
@@ -1208,6 +1226,59 @@ impl Project {
         })
         .detach();
         self.overview = Some(overview);
+    }
+
+    pub fn shows_summary(&self) -> bool {
+        self.shows_summary
+    }
+
+    pub fn summary(&self) -> Option<&Entity<Summary>> {
+        self.summary.as_ref()
+    }
+
+    pub fn toggle_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_summary {
+            return self.close_summary(window, cx);
+        }
+        if self.has_overview(cx) {
+            self.toggle_overview(&ToggleOverview, window, cx);
+        }
+        let summary = match &self.summary {
+            Some(summary) => summary.clone(),
+            None => {
+                let summary = cx.new(|cx| Summary::new(self.repository.clone(), cx));
+                cx.subscribe_in(&summary, window, |this, _, event, window, cx| match event {
+                    SummaryEvent::Reveal(id) => this.reveal(*id, window, cx),
+                    SummaryEvent::Find(path) => {
+                        this.close_summary(window, cx);
+                        this.history.update(cx, |history, cx| {
+                            history.go_to_commits(window, cx);
+                            history.find_text(path, window, cx);
+                        });
+                    }
+                    SummaryEvent::Close => this.close_summary(window, cx),
+                })
+                .detach();
+                self.summary = Some(summary.clone());
+                summary
+            }
+        };
+        self.shows_summary = true;
+        summary.update(cx, |summary, cx| summary.set_open(true, cx));
+        summary.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Back to what was there before. Does nothing on another page.
+    pub fn close_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.shows_summary) {
+            return;
+        }
+        if let Some(summary) = &self.summary {
+            summary.update(cx, |summary, cx| summary.set_open(false, cx));
+        }
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     pub fn has_overview(&self, cx: &App) -> bool {
@@ -1407,6 +1478,18 @@ impl Project {
                         window.dispatch_action(Box::new(ToggleOverview), cx);
                     }),
             )
+            .child(
+                tool("summary", "Summary".into(), IconName::ChartColumn)
+                    .when(self.shows_summary, |button| controls::lit(button, cx))
+                    .tooltip_with_action(
+                        "The commits of the project in charts",
+                        &ToggleSummary,
+                        Some(crate::actions::LIST),
+                    )
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleSummary), cx);
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("palette")
@@ -1483,6 +1566,9 @@ fn done(operation: &Operation) -> Option<String> {
 
 impl Focusable for Project {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(summary) = self.summary.as_ref().filter(|_| self.shows_summary) {
+            return summary.focus_handle(cx);
+        }
         match &self.overview {
             // One that folds away has nothing more to say.
             Some(overview) if overview.read(cx).is_open() => overview.focus_handle(cx),
@@ -1509,12 +1595,16 @@ impl Render for Project {
         self.merge
             .update(cx, |merge, _| merge.set_alone(is_on_changes));
         self.diff.update(cx, |diff, _| diff.set_alone(is_wide));
-        self.entrance.update((is_on_changes, is_wide), window, cx);
+        let page = (is_on_changes, is_wide, self.shows_summary);
+        self.entrance.update(page, window, cx);
         self.sidebar
             .update(cx, |sidebar, _| sidebar.set_on_changes(is_on_changes));
         self.files
             .update(cx, |files, _| files.set_composer_apart(is_on_changes));
-        let panels_now = if is_on_changes {
+        let summary = self.summary.clone().filter(|_| self.shows_summary);
+        let panels_now = if let Some(summary) = summary {
+            summary.into_any_element()
+        } else if is_on_changes {
             self.render_changes(window, cx)
         } else {
             self.render_panels(window, cx)

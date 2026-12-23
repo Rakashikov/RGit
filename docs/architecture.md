@@ -56,6 +56,11 @@ from memory in the same frame. Commits never change, so that is always right. Un
 their text is shown from memory and read again at once. Never start Git once per step of the user: holding a key
 would outrun it, and nothing would be shown at all.
 
+**The summary reads once and counts often.** `Repo::statistics` lists the commits, `Repo::count_lines` adds their
+lines a part at a time, because Git has to compare files for that, and only for the newest 10,000. Commits that
+were counted are never read again. `Statistics::digest` counts one period and person without Git, in the
+background. `summary.rs` turns that into numbers from 0 to 1, and `chart.rs` moves and paints them.
+
 **One change at a time, but no lost clicks.** While files are being staged, whatever is asked for next
 waits in a queue. The boxes show the wish at once (`Repository::pending`) and Git confirms it with
 the next status. Everything else is ignored while a change runs.

@@ -43,7 +43,7 @@ the system. In "About" it draws itself once.
 ## Where the accent is
 
 It says "this is on", "this is waiting" or "this can be done here". One filled button at a time is the next
-step (`main_action`). A tool that is on, or has something to do, is tinted (`lit`): Push with commits, Overview,
+step (`main_action`). A tool that is on, or has something to do, is tinted (`lit`): Push with commits, Overview, Summary,
 the next conflict. Words that do something where they stand are in the accent (`text`): Stage, Start over,
 Use both. Numbers of what waits are, too. Everything else is grey.
 
@@ -66,6 +66,18 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - Another tab is there at once and in its place, and the panels have the same sizes in all of them.
 - Another commit appears in one step, once its text and files have been read. Until then the old one stays.
 - Text that changes the height of a panel opens smoothly, so what is below it glides.
+
+## Summary
+
+The commits of a project as a page of charts, beside the branches. One period and one person apply to all of them.
+
+- One hue, the accent: length, area or light say how much. Only added and removed lines have their green and coral,
+  above and below a line. Text is never in the colour of a chart.
+- Titles say what is counted, a note on the right says what is worth knowing or what a click does.
+- Charts along the same time share the line under the mouse. The number comes first in the note at the mouse.
+- A chart draws itself when it comes into sight. Another period or person changes the shapes, not the page.
+- A few huge commits do not flatten the rest: their bars have a gap and go beyond the scale.
+- Everything leads somewhere: a day and a commit to the graph, a file to its commits, a person to their part.
 
 ## Code
 
@@ -115,7 +127,7 @@ It answers something the user did, shows where things went, and is over in a qua
 | Off | Nothing |
 | Subtle | Things fade in and glide to their place |
 | Smooth | Unpushed commits run along their line, layers breathe, a new commit sends a wave |
-| Vivid | Changes fly to their place in the graph, a push arrives with sparks, undo draws them together. The usual one |
+| Vivid | A light leads a curve that draws itself. Changes fly to their place in the graph, a push arrives with sparks, undo draws them together. The usual one |
 | Wild | Lights run along all branches and through layers and code, with a faint light behind the views |
 
 One thing that was done gets one answer. No fireworks, no confetti, nothing that follows the mouse.
