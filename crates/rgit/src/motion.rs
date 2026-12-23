@@ -7,11 +7,81 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Bounds, Global, Hsla, IntoElement, Pixels, Point, Styled as _, Window, canvas, fill,
-    point, size,
+    App, Bounds, Global, IntoElement, Pixels, Point, Styled as _, Window, canvas, fill, point, size,
 };
 
-use crate::{graph, theme};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{graph, session, theme};
+
+/// How much moves, from nothing to everything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Motion {
+    Off,
+    /// Things fade in and glide to their place, and that is all.
+    Subtle,
+    /// Lines run, layers breathe, and the graph answers.
+    Smooth,
+    /// Sparks and light when something was done.
+    #[default]
+    Vivid,
+    /// Lights on all branches, in the layers and in the code, and a faint one behind everything.
+    Wild,
+}
+
+impl Motion {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Subtle,
+        Self::Smooth,
+        Self::Vivid,
+        Self::Wild,
+    ];
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Off => "Nothing moves",
+            Self::Subtle => "Things fade in and glide to their place",
+            Self::Smooth => "Commits that wait for a push run along their line",
+            Self::Vivid => "Sparks and light when something was done",
+            Self::Wild => "Lights on all branches. Needs more power",
+        }
+    }
+}
+
+/// Reads the setting, also from a version that had only a switch. A word from a newer version
+/// must not cost the rest of the session.
+pub fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Motion, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Level(Motion),
+        Switch(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Level(level) => level,
+        Stored::Switch(false) => Motion::Off,
+        Stored::Switch(true) | Stored::Other(_) => Motion::default(),
+    })
+}
+
+pub fn level(cx: &App) -> Motion {
+    session::settings(cx).animations
+}
+
+pub fn is_on(cx: &App) -> bool {
+    level(cx) > Motion::Off
+}
+
+/// Whether things may move that nobody has touched.
+pub fn is_smooth(cx: &App) -> bool {
+    level(cx) >= Motion::Smooth
+}
+
+pub fn is_vivid(cx: &App) -> bool {
+    level(cx) >= Motion::Vivid
+}
 
 /// Without the mouse and the keyboard for this long, nobody is looking.
 const REST: Duration = Duration::from_secs(20);
@@ -68,10 +138,14 @@ pub fn field(
     offset: Pixels,
     mouse: Option<Point<Pixels>>,
     waves: Vec<Wave>,
+    flow: Option<f32>,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| {
+        move |bounds, (), window, cx| {
+            let is_vivid = is_vivid(cx);
+            // How far a wave pushes the dots away.
+            let push_by = if is_vivid { 16. } else { 8. };
             if !theme::has_grid() {
                 return;
             }
@@ -99,11 +173,28 @@ pub fn field(
                     }
                     for wave in &waves {
                         let near = (1. - (far(wave.center) - wave.part * 170.).abs() / 36.).max(0.);
-                        light += push(wave.center, near, 1. - wave.part, 8.);
+                        light += push(
+                            wave.center,
+                            near,
+                            1. - wave.part,
+                            push_by * (1. - wave.part * 0.6),
+                        );
+                    }
+                    if let Some(flow) = flow {
+                        // Light wanders through the grid.
+                        let place = f32::from(x) * 0.013 + f32::from(y) * 0.021;
+                        let near = (place - flow * std::f32::consts::TAU).sin().max(0.);
+                        light += near.powi(6) * 0.5 * edge;
                     }
                     let dot = size(theme::DOT_SIZE * 1.4, theme::DOT_SIZE * 1.4);
                     let at = point(x + Pixels::from(right), y + Pixels::from(down));
-                    let color = theme::ring().opacity(light.min(0.95));
+                    // The dots keep their colour until something lights them up.
+                    let color = if is_vivid && light > 0.2 {
+                        theme::light(f32::from(x + y) / 420.)
+                    } else {
+                        theme::ring()
+                    };
+                    let color = color.opacity(light.min(0.95));
                     window.paint_quad(fill(Bounds::new(at, dot), color));
                     x += step;
                 }
@@ -119,13 +210,22 @@ pub fn field(
 pub fn lights(waves: Vec<Wave>, charge: Option<Charge>) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |_, (), window, _| {
+        move |_, (), window, cx| {
+            let is_vivid = is_vivid(cx);
             for wave in &waves {
                 let light = theme::ring().opacity((1. - wave.part) * 0.9);
                 graph::ring(window, wave.center, theme::WAVE_RADIUS * wave.part, light);
+                for ix in 1..3_u8 {
+                    let part = wave.part - f32::from(ix) * 0.12;
+                    if is_vivid && part > 0. {
+                        let light = theme::light(part * 0.5 + f32::from(ix) * 0.25);
+                        let light = light.opacity((1. - part) * 0.7);
+                        graph::ring(window, wave.center, theme::WAVE_RADIUS * part * 1.3, light);
+                    }
+                }
             }
             if let Some(charge) = charge {
-                paint_charge(window, charge, theme::ring());
+                paint_charge(window, charge, is_vivid);
             }
         },
     )
@@ -133,7 +233,7 @@ pub fn lights(waves: Vec<Wave>, charge: Option<Charge>) -> impl IntoElement {
     .size_full()
 }
 
-fn paint_charge(window: &mut Window, charge: Charge, color: Hsla) {
+fn paint_charge(window: &mut Window, charge: Charge, is_vivid: bool) {
     for ix in 0..26_u8 {
         let late = f32::from(ix);
         let part = (charge.part - late * 0.012).clamp(0., 1.);
@@ -142,6 +242,13 @@ fn paint_charge(window: &mut Window, charge: Charge, color: Hsla) {
             charge.from.y + (charge.to.y - charge.from.y) * part,
         );
         let radius = theme::CHARGE_RADIUS * (1. - late * 0.028);
+        let color = if is_vivid {
+            let color = theme::light(late / 26. + charge.part);
+            graph::circle(window, at, radius * 3., color.opacity(0.14));
+            color
+        } else {
+            theme::ring()
+        };
         graph::circle(window, at, radius, color.opacity(1. - late / 26.));
     }
 }
@@ -149,7 +256,7 @@ fn paint_charge(window: &mut Window, charge: Charge, color: Hsla) {
 /// Moves `value` towards `target`. Returns whether it still has to go on.
 pub fn approach(value: &mut f32, target: f32, passed: f32, speed: f32, cx: &App) -> bool {
     let rest = target - *value;
-    if rest.abs() < 0.01 || !crate::session::settings(cx).motion {
+    if rest.abs() < 0.01 || !is_on(cx) {
         *value = target;
         return false;
     }
@@ -172,6 +279,8 @@ pub struct Entrance<K> {
     changed: Option<Instant>,
     /// Set while it moves.
     since: Option<Instant>,
+    /// It only gets visible, where it is.
+    stays: bool,
 }
 
 impl<K> Default for Entrance<K> {
@@ -180,6 +289,7 @@ impl<K> Default for Entrance<K> {
             shown: None,
             changed: None,
             since: None,
+            stays: false,
         }
     }
 }
@@ -190,8 +300,9 @@ impl<K: PartialEq> Entrance<K> {
         if self.shown.as_ref() != Some(&key) {
             let is_leafing = self.changed.is_some_and(|at| at.elapsed() < LEAFING);
             let is_first = self.shown.is_none();
-            let moves = crate::session::settings(cx).motion && !is_leafing && !is_first;
+            let moves = is_on(cx) && !is_leafing && !is_first;
             self.since = moves.then(Instant::now);
+            self.stays = !is_smooth(cx);
             self.changed = Some(Instant::now());
             self.shown = Some(key);
         }
@@ -216,9 +327,8 @@ impl<K: PartialEq> Entrance<K> {
     /// A whole page: it gets visible, and settles into its place.
     pub fn page(&self, page: gpui_kit::Div) -> gpui_kit::Div {
         let part = self.part(0);
-        page.relative()
-            .top(theme::ENTRY * 0.6 * (1. - part))
-            .opacity(part)
+        let way = if self.stays { 0. } else { 1. - part };
+        page.relative().top(theme::ENTRY * 0.6 * way).opacity(part)
     }
 }
 

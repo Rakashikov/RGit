@@ -11,7 +11,7 @@ The rules behind the look of RGit, so that new screens look like they belong. Va
 5. **Green and coral** mean added and removed code, and conflicts. They are never branch colours.
 6. **Selection** is a light layer with a 2 px white bar on the left, everywhere.
 7. **Geist** for the interface. **Geist Mono** only for code and hashes.
-8. **Motion explains a change:** a commit joins the graph, a branch moves. Only unpushed commits run along a line. Reduced motion switches it off, and what moves by itself rests when nobody has touched the window for 20 seconds.
+8. **Motion explains a change:** a commit joins the graph, a branch moves. Only unpushed commits run along a line. The level "Off" stops everything, and what moves by itself rests when nobody has touched the window for 20 seconds.
 9. Dark only: black, graphite or midnight. Sentence case. Name the object and the verb: "Delete branch".
 
 ## Tokens
@@ -106,7 +106,23 @@ It answers something the user did, shows where things went, and is over in a qua
 - The mark of a chosen tab, segment or section slides to the next one (`Slider`).
 - Rows below a folded heading glide to their place. The code glides to the next conflict, and chosen lines glow
   in the result.
-- Who leafs through quickly sees the content at once. "Animations" in the settings turns everything off.
+- Who leafs through quickly sees the content at once.
+
+"Animations" in the settings has five levels. Each has everything of the one before:
+
+| Level | What moves |
+| --- | --- |
+| Off | Nothing |
+| Subtle | Things fade in and glide to their place |
+| Smooth | Unpushed commits run along their line, layers breathe, a new commit sends a wave |
+| Vivid | Changes fly to their place in the graph, a push arrives with sparks, undo draws them together. The usual one |
+| Wild | Lights run along all branches and through layers and code, with a faint light behind the views |
+
+One thing that was done gets one answer. No fireworks, no confetti, nothing that follows the mouse.
+
+The light (`effects.rs`) is painted over or under the views: it moves nothing and never gets the mouse. It has
+the accent and its shades (`theme::light`), never a rainbow. Green, amber and coral keep their meaning: taken
+in, put back or paused, gone or failed.
 
 ## Window
 

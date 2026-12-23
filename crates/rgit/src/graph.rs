@@ -12,7 +12,7 @@ use gpui_kit::{
 use rgit_core::{PAGE_ROWS, Page};
 use rgit_graph::{Color, Side};
 
-use crate::theme;
+use crate::{motion, theme};
 
 /// Where the dashed line from the uncommitted changes to `HEAD` passes this row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct Look {
     pub is_alone: bool,
     /// How far the commits that wait for a push have run along their line, from 0 to 1.
     pub phase: Option<f32>,
+    /// How far the lights are that run along all branches, from 0 to 1.
+    pub flow: Option<f32>,
     /// The branch under the mouse, by the number of its colour.
     pub highlighted: Option<(usize, f32)>,
     /// How many files it has changed. A bigger commit is a bigger dot.
@@ -93,10 +95,21 @@ pub fn row(page: Arc<Page>, ix: usize, look: Look) -> impl IntoElement {
                     Side::In => bend(window, color, point(x, bounds.top()), node),
                     Side::Out => bend(window, color, point(x, bounds.bottom()), node),
                 }
+                if let Some(flow) = look.flow {
+                    let (top, bottom) = match edge.side {
+                        Side::Through => (bounds.top(), bounds.bottom()),
+                        // Around a corner there is no light: it goes on in the next row.
+                        Side::In if x == node.x => (bounds.top(), node.y),
+                        Side::Out if x == node.x => (node.y, bounds.bottom()),
+                        _ => continue,
+                    };
+                    let own = flow + f32::from(edge.lane) * 0.37;
+                    comets(window, x, (top, bottom), own, color.0);
+                }
             }
             if let (Some(phase), false, true) = (look.phase, commit.is_published, commit.is_current)
             {
-                run(window, bounds, node.x, phase);
+                run(window, bounds, node.x, phase, motion::is_vivid(cx));
             }
             let head = lane_x(bounds, 0) + drift.of(Color::HEAD.index());
             let end = match look.uncommitted {
@@ -364,7 +377,7 @@ fn dashes(window: &mut Window, from: Point<Pixels>, to: Point<Pixels>) {
 }
 
 /// Short bright marks that move up, towards the server.
-fn run(window: &mut Window, bounds: Bounds<Pixels>, x: Pixels, phase: f32) {
+fn run(window: &mut Window, bounds: Bounds<Pixels>, x: Pixels, phase: f32, is_vivid: bool) {
     let gap = bounds.size.height / 2.;
     let mark = size(theme::LINE_WIDTH, gap * 0.4);
     let mut y = bounds.top() + gap * (1. - phase) - gap;
@@ -376,9 +389,45 @@ fn run(window: &mut Window, bounds: Bounds<Pixels>, x: Pixels, phase: f32) {
                 point(x - mark.width / 2., top),
                 point(x + mark.width / 2., bottom),
             );
-            window.paint_quad(fill(mark, theme::ring()));
+            let color = if is_vivid {
+                theme::light(f32::from(y) / 180. + phase)
+            } else {
+                theme::ring()
+            };
+            window.paint_quad(fill(mark, color));
         }
         y += gap;
+    }
+}
+
+/// Lights with a tail that run up a straight line. Their place depends only on the window, so
+/// they go on from row to row.
+fn comets(window: &mut Window, x: Pixels, (top, bottom): (Pixels, Pixels), flow: f32, color: Hsla) {
+    let gap = f32::from(theme::COMET_GAP);
+    let pieces = 9_u8;
+    let piece = f32::from(theme::COMET_LENGTH) / f32::from(pieces);
+    for ix in 0..pieces {
+        let behind = f32::from(ix) * piece;
+        // The first one at or below the upper end.
+        let start = (behind - flow * gap - f32::from(top)).rem_euclid(gap) + f32::from(top);
+        let rest = 1. - f32::from(ix) / f32::from(pieces);
+        let mut y = Pixels::from(start - gap);
+        while y < bottom {
+            let (from, to) = (y.max(top), (y + Pixels::from(piece)).min(bottom));
+            if to > from {
+                for (width, light) in [
+                    (theme::GLOW_WIDTH * rest, color.opacity(0.3 * rest)),
+                    (theme::LINE_WIDTH * 1.4, theme::ring().opacity(0.9 * rest)),
+                ] {
+                    let place = Bounds::from_corners(
+                        point(x - width / 2., from),
+                        point(x + width / 2., to),
+                    );
+                    window.paint_quad(fill(place, light));
+                }
+            }
+            y += Pixels::from(gap);
+        }
     }
 }
 

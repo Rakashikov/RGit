@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use rgit_core::GitCommand;
 
-use crate::{controls, graph, logo::logo, motion, session, theme, update};
+use crate::{controls, graph, logo::logo, motion, theme, update};
 
 /// How long the sign draws itself.
 const DRAWING: Duration = Duration::from_millis(1100);
@@ -72,7 +72,7 @@ impl About {
 
 impl Render for About {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let part = if session::settings(cx).motion {
+        let part = if motion::is_on(cx) {
             motion::part(self.opened.elapsed(), DRAWING)
         } else {
             1.

@@ -31,8 +31,9 @@ use crate::{
     controls,
     dialogs::{self, Answers, Field, Questions},
     diff::{DiffEvent, DiffView, Target},
+    effects::{self, Cue},
     files::{FilePanel, FilesEvent, Showing},
-    history::{HistoryEvent, HistoryList, Selection},
+    history::{self, HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
     merge::{MergeEvent, MergeView},
     motion,
@@ -42,6 +43,7 @@ use crate::{
     session,
     sidebar::{Sidebar, SidebarEvent},
     stage::{Stage, StageEvent},
+    state::ProjectState,
     theme,
 };
 
@@ -77,7 +79,10 @@ pub struct Project {
 
 impl Project {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let repository = cx.new(|cx| Repository::new(path, cx));
+        let state = session::session(cx).project(&path).cloned();
+        let state = state.unwrap_or_default();
+        let scope = state.scope.clone();
+        let repository = cx.new(|cx| Repository::new(path, scope, cx));
         let history = cx.new(|cx| HistoryList::new(repository.clone(), window, cx));
         let requests = cx.new(|cx| Requests::new(repository.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), requests.clone(), window, cx));
@@ -85,6 +90,17 @@ impl Project {
         let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
         let merge = cx.new(|cx| MergeView::new(repository.clone(), cx));
         let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
+        let commit = state.commit.as_ref().and_then(|id| id.parse().ok());
+        history.update(cx, |history, _| {
+            history.restore(commit, state.is_on_changes)
+        });
+        sidebar.update(cx, |sidebar, cx| sidebar.restore(&state, cx));
+        let showing = match commit.filter(|_| !state.is_on_changes) {
+            Some(id) => Showing::Commit(id),
+            None => Showing::Working,
+        };
+        files.update(cx, |files, cx| files.restore(&state, showing, window, cx));
+        merge.update(cx, |merge, _| merge.restore(state));
         let subscriptions = vec![
             cx.observe(&repository, |_, _, cx| cx.notify()),
             cx.subscribe_in(&repository, window, Self::repository_event),
@@ -173,6 +189,23 @@ impl Project {
             _subscriptions: subscriptions,
             _looking: looking,
         }
+    }
+
+    /// How this repository is now, to find it like that the next time.
+    pub fn state(&self, cx: &App) -> ProjectState {
+        let repository = self.repository.read(cx);
+        let (commit, is_on_changes) = self.history.read(cx).place_to_keep();
+        let mut state = ProjectState {
+            path: repository.path().to_owned(),
+            scope: repository.scope().clone(),
+            collapsed: self.sidebar.read(cx).collapsed().collect(),
+            commit: commit.map(|id| id.to_string()),
+            is_on_changes,
+            ..ProjectState::default()
+        };
+        self.files.read(cx).keep_in(&mut state, cx);
+        self.merge.read(cx).keep_in(&mut state, cx);
+        state
     }
 
     /// A file in conflict has a page of its own.
@@ -291,6 +324,9 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         let note = match event {
+            RepositoryEvent::ContentRead => {
+                return self.diff.update(cx, DiffView::content_read);
+            }
             RepositoryEvent::StatusRead => {
                 self.diff.update(cx, DiffView::refresh);
                 self.merge.update(cx, MergeView::refresh);
@@ -300,15 +336,19 @@ impl Project {
                 if !self.has_appeared {
                     self.has_appeared = true;
                     // One read behind another tab is simply there when its turn comes.
-                    if self.is_on_screen && session::settings(cx).motion {
+                    if self.is_on_screen && motion::is_smooth(cx) {
                         let repository = self.repository.clone();
                         let overview = cx.new(|cx| Overview::folding(repository, cx));
                         self.show_overview(overview, window, cx);
                         cx.notify();
                     }
                 }
-                self.history
+                let commit = self
+                    .history
                     .update(cx, |history, cx| history.change_arrived(cx));
+                if let Some(at) = commit.filter(|_| self.is_on_screen) {
+                    effects::play(Cue::Committed(at), cx);
+                }
                 return;
             }
             RepositoryEvent::Performed {
@@ -326,6 +366,7 @@ impl Project {
                 if self.repository.read(cx).is_routine() {
                     return;
                 }
+                self.light_up(operation, window, cx);
                 let Some(text) = done(operation) else {
                     return;
                 };
@@ -347,12 +388,14 @@ impl Project {
                 }
             }
             RepositoryEvent::Paused { title, .. } => {
+                effects::play(Cue::Paused, cx);
                 self.history
                     .update(cx, |history, cx| history.go_to_changes(cx));
                 Notification::warning("Resolve the conflicts, then go on or abort.")
                     .title(format!("{title} is paused"))
             }
             RepositoryEvent::Failed { title, said } => {
+                effects::play(Cue::Failed, cx);
                 self.is_publishing = false;
                 Notification::error(said.clone())
                     .title(title.clone())
@@ -360,6 +403,42 @@ impl Project {
             }
         };
         window.push_notification(note, cx);
+    }
+
+    /// The window answers to what was done, where it was done. New commits have their own light.
+    fn light_up(&self, operation: &Operation, window: &Window, cx: &mut Context<Self>) {
+        if !self.is_on_screen {
+            return;
+        }
+        let head = self.history.read(cx).head_place(cx);
+        let changes = self.history.read(cx).changes_place(cx);
+        let mouse = (!window.last_input_was_keyboard()).then(|| window.mouse_position());
+        let cue = match operation {
+            Operation::Push { .. } | Operation::PushTag { .. } => {
+                head.map(|at| Cue::Pushed(at, history::CHARGE))
+            }
+            Operation::Switch { .. }
+            | Operation::Track { .. }
+            | Operation::Checkout { .. }
+            | Operation::Fetch
+            | Operation::Pull { .. } => Some(Cue::Turned),
+            Operation::Stage { .. }
+            | Operation::StageLines(_)
+            | Operation::TakeSide { .. }
+            | Operation::Settle { .. } => mouse.map(|at| Cue::Added(at, changes)),
+            Operation::Unstage { .. } | Operation::Reopen { .. } => {
+                mouse.map(|at| Cue::PutBack(at, changes))
+            }
+            Operation::Discard { .. }
+            | Operation::DropStash { .. }
+            | Operation::DeleteBranch { .. }
+            | Operation::DeleteTag { .. }
+            | Operation::DeleteRemoteBranch { .. } => mouse.map(Cue::Removed),
+            _ => None,
+        };
+        if let Some(cue) = cue {
+            effects::play(cue, cx);
+        }
     }
 
     fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,6 +486,9 @@ impl Project {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(at) = self.history.read(cx).head_place(cx) {
+            effects::play(Cue::Undone(at), cx);
+        }
         self.history
             .update(cx, |history, cx| history.expect_change(cx));
         self.repository
@@ -1463,7 +1545,7 @@ impl Render for Project {
                             controls::columns("columns", cx)
                                 .child(
                                     resizable_panel()
-                                        .size(theme::SIDEBAR_WIDTH)
+                                        .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
                                         .size_range(theme::SIDEBAR_RANGE)
                                         .visible(session::settings(cx).look.shows_sidebar)
                                         .child(self.sidebar.clone()),
@@ -1500,7 +1582,7 @@ impl Project {
         controls::columns("changes", cx)
             .child(
                 resizable_panel()
-                    .size(theme::FILES_WIDTH)
+                    .size(controls::size("changes", theme::FILES_WIDTH, cx))
                     .size_range(theme::FILES_RANGE)
                     .child(self.files.clone()),
             )
@@ -1526,7 +1608,7 @@ impl Project {
             return controls::columns("merging", cx)
                 .child(
                     resizable_panel()
-                        .size(theme::FILES_WIDTH)
+                        .size(controls::size("merging", theme::FILES_WIDTH, cx))
                         .size_range(theme::FILES_RANGE)
                         .child(self.files.clone()),
                 )
@@ -1535,27 +1617,29 @@ impl Project {
         }
         controls::rows("rows", cx)
             .child(
-                resizable_panel().size(theme::HISTORY_HEIGHT).child(
-                    controls::columns("above", cx)
-                        .child(resizable_panel().child(self.history.clone()))
-                        .child(
-                            resizable_panel()
-                                .size(theme::STAGE_WIDTH)
-                                .size_range(theme::STAGE_RANGE)
-                                .visible(
-                                    session::settings(cx).look.shows_layers
-                                        && window.viewport_size().width >= theme::LAYERS_FROM,
-                                )
-                                .child(self.stage.clone()),
-                        ),
-                ),
+                resizable_panel()
+                    .size(controls::size("rows", theme::HISTORY_HEIGHT, cx))
+                    .child(
+                        controls::columns("above", cx)
+                            .child(resizable_panel().child(self.history.clone()))
+                            .child(
+                                resizable_panel()
+                                    .size(controls::size("above", theme::STAGE_WIDTH, cx))
+                                    .size_range(theme::STAGE_RANGE)
+                                    .visible(
+                                        session::settings(cx).look.shows_layers
+                                            && window.viewport_size().width >= theme::LAYERS_FROM,
+                                    )
+                                    .child(self.stage.clone()),
+                            ),
+                    ),
             )
             .child(
                 resizable_panel().child(
                     controls::columns("below", cx)
                         .child(
                             resizable_panel()
-                                .size(theme::FILES_WIDTH)
+                                .size(controls::size("below", theme::FILES_WIDTH, cx))
                                 .size_range(theme::FILES_RANGE)
                                 .child(self.files.clone()),
                         )

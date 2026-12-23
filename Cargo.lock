@@ -7083,6 +7083,7 @@ version = "0.1.2"
 dependencies = [
  "gix",
  "rgit-graph",
+ "serde",
  "similar",
  "tempfile",
  "thiserror 2.0.21",

@@ -1,8 +1,8 @@
 use std::{
     fmt,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 use crate::{Error, Result};
@@ -70,36 +70,33 @@ impl GitCommand {
         Ok(said.trim().trim_start_matches("git version ").to_owned())
     }
 
+    /// Runs in `dir` and reads no more than `limit` bytes. Says whether that was all.
+    pub(crate) fn run_up_to(&self, dir: &Path, limit: usize) -> Result<(Vec<u8>, bool)> {
+        let mut child = self.start(dir, Stdio::null())?;
+        let mut output = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let most = u64::try_from(limit).unwrap_or(u64::MAX);
+            let read = stdout.take(most).read_to_end(&mut output);
+            read.map_err(crate::error::read)?;
+        }
+        let is_whole = output.len() < limit;
+        if !is_whole {
+            // It may have ended in this moment.
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(crate::error::read)?;
+        if is_whole && !status.success() {
+            return Err(Error::Command {
+                command: self.to_string(),
+                said: String::new(),
+            });
+        }
+        Ok((output, is_whole))
+    }
+
     /// Runs in `dir` and returns stdout. No shell is involved: arguments arrive as they are.
     pub fn run(&self, dir: &Path) -> Result<Vec<u8>> {
-        tracing::debug!(command = %self, "run");
-        let mut git = Command::new("git");
-        git.current_dir(dir)
-            .args(PRINT_PLAINLY.iter().flat_map(|setting| ["-c", setting]))
-            .args(&self.args)
-            .stdin(if self.input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Without a terminal git must fail instead of waiting for a password or an editor.
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            // Messages do not depend on the system language.
-            .env("LC_ALL", "C");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            git.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = git.spawn().map_err(Error::GitMissing)?;
-        if let (Some(input), Some(mut stdin)) = (&self.input, child.stdin.take()) {
-            // A git that exits early closes the pipe. Its exit code explains why.
-            let _ = stdin.write_all(input);
-        }
+        let child = self.start(dir, Stdio::piped())?;
         let output = child.wait_with_output().map_err(crate::error::read)?;
         if output.status.success() {
             return Ok(output.stdout);
@@ -118,6 +115,38 @@ impl GitCommand {
             command: self.to_string(),
             said,
         })
+    }
+
+    fn start(&self, dir: &Path, errors: Stdio) -> Result<Child> {
+        tracing::debug!(command = %self, "run");
+        let mut git = Command::new("git");
+        git.current_dir(dir)
+            .args(PRINT_PLAINLY.iter().flat_map(|setting| ["-c", setting]))
+            .args(&self.args)
+            .stdin(if self.input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(errors)
+            // Without a terminal git must fail instead of waiting for a password or an editor.
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true")
+            // Messages do not depend on the system language.
+            .env("LC_ALL", "C");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            git.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = git.spawn().map_err(Error::GitMissing)?;
+        if let (Some(input), Some(mut stdin)) = (&self.input, child.stdin.take()) {
+            // A git that exits early closes the pipe. Its exit code explains why.
+            let _ = stdin.write_all(input);
+        }
+        Ok(child)
     }
 }
 

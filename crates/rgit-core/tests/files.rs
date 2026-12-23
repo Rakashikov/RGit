@@ -9,8 +9,8 @@ mod common;
 
 use common::Fixture;
 use rgit_core::{
-    Choice, Comparison, Error, FileDiff, GitCommand, Journal, LineKind, Operation, Outcome, Part,
-    Planned, PlannedAction, Progress, Risk, Side, StageLines, Unfinished,
+    Choice, Comparison, Error, FileDiff, GitCommand, Journal, LineKind, ObjectId, Operation,
+    Outcome, Part, Planned, PlannedAction, Progress, Risk, Side, StageLines, Unfinished,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -724,4 +724,117 @@ fn lines_of_a_renamed_file_can_be_staged() {
     let paths = vec!["old".to_owned(), "new".to_owned()];
     let risks = f.repo().risks(&Operation::Discard { paths }).unwrap();
     assert_eq!(risks, [Risk::DiscardsChanges { files: 1 }]);
+}
+
+/// Reading many commits at once must give exactly what reading each of them gives.
+#[test]
+fn commits_read_together_are_the_same_as_alone() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.path().join("a b")).unwrap();
+    f.write("plain", "1\n");
+    let long: String = (0..40).map(|line| format!("line {line}\n")).collect();
+    f.write("файл один.txt", &long);
+    f.write("a b/one", &long);
+    std::fs::write(f.path().join("picture"), [0, 1, 2, 0]).unwrap();
+    f.commit("base");
+    f.write(
+        "файл один.txt",
+        &long
+            .replace("line 3\n", "changed\n")
+            .replace("line 30\n", ""),
+    );
+    f.git(["mv", "a b/one", "a b/two"]);
+    f.write("a b/two", &long.replace("line 9\n", "diff --git a/x b/x\n"));
+    std::fs::write(f.path().join("picture"), [0, 9, 2, 0]).unwrap();
+    f.commit("many kinds");
+    f.git(["commit", "--allow-empty", "-m", "nothing"]);
+    f.git(["checkout", "-b", "side", "HEAD~1"]);
+    f.commit("on the side");
+    f.git(["checkout", "main"]);
+    f.git(["merge", "--no-ff", "-m", "merge", "side"]);
+    f.git(["rm", "plain"]);
+    f.git(["commit", "-m", "deleted"]);
+    f.write("new", "text\n");
+    f.git(["stash", "push", "--include-untracked"]);
+    let repo = f.repo();
+    let ids: Vec<ObjectId> = f
+        .git(["log", "--all", "--format=%H"])
+        .lines()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    let contents = repo.contents(&ids, 3).unwrap();
+    assert_eq!(
+        contents.apart,
+        [f.git(["rev-parse", "stash"]).parse::<ObjectId>().unwrap()]
+    );
+    assert_eq!(contents.read.len() + 1, ids.len());
+    for content in contents.read {
+        let id = content.details.id;
+        let comparison = Comparison::Commit(id);
+        assert_eq!(content.details, repo.details(id).unwrap());
+        assert_eq!(content.changes, repo.changes(comparison).unwrap());
+        for change in &content.changes {
+            let alone = repo.diff(comparison, &change.path, change.from.as_deref(), 3);
+            assert_eq!(
+                content.diff(&change.path),
+                Some(alone.unwrap()),
+                "{change:?}"
+            );
+        }
+        let lines = |files: Vec<(String, FileDiff)>| -> Vec<_> {
+            let files = files.into_iter();
+            files
+                .map(|(path, diff)| {
+                    (
+                        path,
+                        diff.hunks
+                            .into_iter()
+                            .flat_map(|hunk| hunk.lines)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            lines(content.sketch()),
+            lines(repo.sketch(comparison, 99).unwrap())
+        );
+    }
+}
+
+#[test]
+fn uncommitted_files_read_together_are_the_same_as_alone() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.path().join("a b")).unwrap();
+    let long: String = (0..40).map(|line| format!("line {line}\n")).collect();
+    for name in ["a b/b", "half", "staged", "gone", "moved", "файл"] {
+        f.write(name, &long);
+    }
+    f.write("gone", "something else\n");
+    f.commit("base");
+    for name in ["a b/b", "half", "staged", "файл"] {
+        f.write(name, &long.replace("line 5\n", "five\n"));
+    }
+    f.git(["add", "half", "staged"]);
+    f.write(
+        "half",
+        &long.replace("line 5\n", "five\n").replace("line 20\n", ""),
+    );
+    f.git(["mv", "moved", "elsewhere"]);
+    f.write("new", "text\n");
+    std::fs::remove_file(f.path().join("gone")).unwrap();
+    let repo = f.repo();
+    let together = repo.working_diffs(3).unwrap();
+    let mut names: Vec<_> = together.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["a b/b", "gone", "half", "staged", "файл"]);
+    for (name, diff) in together {
+        assert_eq!(
+            diff,
+            repo.diff(Comparison::Working, &name, None, 3).unwrap(),
+            "{name}"
+        );
+    }
+    let new = repo.diff(Comparison::Working, "new", None, 3).unwrap();
+    assert_eq!(lines(&new), ["+text"]);
 }

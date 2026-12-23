@@ -39,8 +39,10 @@ use crate::{
     controls,
     diff::{FileView, Target},
     motion,
-    repository::{Repository, RepositoryEvent},
-    session, theme, time,
+    repository::{CONTEXT_LINES, Repository, RepositoryEvent},
+    session,
+    state::ProjectState,
+    theme, time,
 };
 
 /// The text of a commit comes in this many rows after its title.
@@ -60,6 +62,8 @@ pub struct FilePanel {
     marked: HashSet<String>,
     /// Where a selection with Shift begins.
     anchor: Option<String>,
+    /// The file that was open when RGit was closed, and the list it was in.
+    restored: Option<(Showing, String)>,
     subject: Entity<InputState>,
     body: Entity<TextareaState>,
     amend: bool,
@@ -67,6 +71,8 @@ pub struct FilePanel {
     amended: Option<String>,
     /// The commit that runs now is followed by a push.
     push_after: bool,
+    /// The restored message was meant to amend this commit.
+    amending: Option<ObjectId>,
     is_merging: bool,
     /// The message Git suggested. It leaves with the merge, unless it was changed.
     prepared: Option<String>,
@@ -242,6 +248,7 @@ impl FilePanel {
         let subscriptions = [
             cx.observe_in(&repository, window, |this, _, window, cx| {
                 this.repository_changed(cx);
+                this.restore_amend(cx);
                 this.prepare_message(window, cx);
             }),
             cx.subscribe_in(&repository, window, |this, _, event, window, cx| {
@@ -258,6 +265,8 @@ impl FilePanel {
             selected: None,
             marked: HashSet::new(),
             anchor: None,
+            restored: None,
+            amending: None,
             subject,
             body,
             amend: false,
@@ -335,6 +344,7 @@ impl FilePanel {
         if self.wanted == showing {
             return;
         }
+        self.restored.take_if(|(list, _)| *list != showing);
         self.wanted = showing.clone();
         self.reading = None;
         if showing == Showing::Working {
@@ -350,13 +360,49 @@ impl FilePanel {
             return;
         }
         let comparison = showing.comparison();
+        // Usually it was read before anybody came here.
+        if let Comparison::Commit(id) = comparison
+            && let Some(content) = self.repository.read(cx).content(id).cloned()
+        {
+            let details = Some(content.details.clone());
+            return self.fill(showing, details, content.changes.clone(), cx);
+        }
+        // It comes with the commits around it, see `content_read`.
+        if !matches!(comparison, Comparison::Commit(id) if self.repository.read(cx).is_content_coming(id))
+        {
+            self.read_alone(showing, cx);
+        }
+    }
+
+    /// Commits have arrived, and maybe the one that is waited for.
+    fn content_read(&mut self, cx: &mut Context<Self>) {
+        let Showing::Commit(id) = self.wanted else {
+            return;
+        };
+        if self.showing == self.wanted || self.reading.is_some() {
+            return;
+        }
+        let repository = self.repository.read(cx);
+        if let Some(content) = repository.content(id).cloned() {
+            let details = Some(content.details.clone());
+            self.fill(self.wanted.clone(), details, content.changes.clone(), cx);
+        } else if !repository.is_content_coming(id) {
+            self.read_alone(self.wanted.clone(), cx);
+        }
+    }
+
+    fn read_alone(&mut self, showing: Showing, cx: &mut Context<Self>) {
+        let comparison = showing.comparison();
         let read = self.repository.read(cx).read(
             move |repo| {
-                let details = match comparison {
-                    Comparison::Commit(id) => Some(repo.details(id)?),
-                    _ => None,
+                let Comparison::Commit(id) = comparison else {
+                    return Ok((None, None, repo.changes(comparison)?));
                 };
-                Ok((details, repo.changes(comparison)?))
+                if let Some(content) = repo.contents(&[id], CONTEXT_LINES)?.read.pop() {
+                    let (details, changes) = (content.details.clone(), content.changes.clone());
+                    return Ok((Some(content), Some(details), changes));
+                }
+                Ok((None, Some(repo.details(id)?), repo.changes(comparison)?))
             },
             cx,
         );
@@ -364,16 +410,30 @@ impl FilePanel {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.reading = None;
-                let (details, changes) = result.unwrap_or_else(|error| {
+                let (content, details, changes) = result.unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not read the commit");
-                    (None, Vec::new())
+                    (None, None, Vec::new())
                 });
-                this.showing = showing;
-                this.details = details;
-                this.rows = Rc::new(changes.into_iter().map(Row::committed).collect());
-                this.select_first(cx);
+                if let Some(content) = content {
+                    this.repository
+                        .update(cx, |repository, _| repository.keep_content(content));
+                }
+                this.fill(showing, details, changes, cx);
             });
         }));
+    }
+
+    fn fill(
+        &mut self,
+        showing: Showing,
+        details: Option<Details>,
+        changes: Vec<FileChange>,
+        cx: &mut Context<Self>,
+    ) {
+        self.showing = showing;
+        self.details = details;
+        self.rows = Rc::new(changes.into_iter().map(Row::committed).collect());
+        self.select_first(cx);
     }
 
     /// A merge arrives with a message of its own.
@@ -490,7 +550,7 @@ impl FilePanel {
                 return self.select_in(part, *next, cx);
             }
         }
-        if self.selected_ix().is_none() {
+        if self.selected_ix().is_none() && !self.restore_file(cx) {
             // The file was committed or discarded: go on with the one that took its place.
             let next = was_at.map(|ix| ix.min(self.rows.len().saturating_sub(1)));
             self.select(next.unwrap_or(0), cx);
@@ -500,6 +560,9 @@ impl FilePanel {
     }
 
     fn performed(&mut self, event: &RepositoryEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if *event == RepositoryEvent::ContentRead {
+            return self.content_read(cx);
+        }
         let RepositoryEvent::Performed { operation, .. } = event else {
             if matches!(
                 event,
@@ -535,6 +598,9 @@ impl FilePanel {
     }
 
     fn select_first(&mut self, cx: &mut Context<Self>) {
+        if self.restore_file(cx) {
+            return;
+        }
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         if self.is_parted(cx)
             && let Some(ix) = self.listed(Part::Unstaged).first()
@@ -753,10 +819,69 @@ impl FilePanel {
         }
     }
 
-    /// The user has begun a message that is not in any commit yet.
-    pub fn has_draft(&self, cx: &App) -> bool {
-        let message = self.message(cx);
-        !message.is_empty() && !self.amend && self.prepared.as_ref() != Some(&message)
+    /// Notes the open file, and a message that is not in any commit yet.
+    pub fn keep_in(&self, state: &mut ProjectState, cx: &App) {
+        let restored = self.restored.as_ref().map(|(_, path)| path);
+        state.file = restored.or(self.selected.as_ref()).cloned();
+        let message = Some(self.message(cx)).filter(|message| !message.is_empty());
+        // What Git has written comes from Git again.
+        if message.is_none() || message == self.prepared || message == self.amended {
+            return;
+        }
+        state.subject = self.subject.read(cx).value().to_string();
+        state.body = self.body.read(cx).value().to_string();
+        let refs = self.repository.read(cx).refs();
+        let head = refs.and_then(|refs| refs.head.id());
+        let amends = self.amending.or(head.filter(|_| self.amend));
+        state.amends = amends.map(|id| id.to_string());
+    }
+
+    pub fn restore(
+        &mut self,
+        state: &ProjectState,
+        showing: Showing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restored = state.file.clone().map(|path| (showing, path));
+        self.amending = state.amends.as_ref().and_then(|id| id.parse().ok());
+        let (subject, body) = (state.subject.clone(), state.body.clone());
+        self.subject
+            .update(cx, |input, cx| input.set_value(subject, window, cx));
+        self.body
+            .update(cx, |input, cx| input.set_value(body, window, cx));
+    }
+
+    /// Goes back to the file from the last time, once its list is there.
+    fn restore_file(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_here = |(list, _): &mut (Showing, String)| *list == self.showing;
+        if self.rows.is_empty() {
+            return false;
+        }
+        let Some((_, path)) = self.restored.take_if(is_here) else {
+            return false;
+        };
+        let Some(ix) = self.rows.iter().position(|row| row.path == path) else {
+            return false;
+        };
+        let part = self.rows.get(ix).and_then(|row| {
+            let mut parts = [Part::Unstaged, Part::Staged].into_iter();
+            parts.find(|part| part.has(row))
+        });
+        match part.filter(|_| self.is_parted(cx)) {
+            Some(part) => self.select_in(part, ix, cx),
+            None => self.select_path(&path, cx),
+        }
+        true
+    }
+
+    /// Only the same commit can be amended with the message from the last time.
+    fn restore_amend(&mut self, cx: &App) {
+        if self.amending.is_some()
+            && let Some(refs) = self.repository.read(cx).refs()
+        {
+            self.amend |= self.amending.take() == refs.head.id();
+        }
     }
 
     fn message(&self, cx: &App) -> String {
@@ -1846,7 +1971,7 @@ impl Render for FilePanel {
                                 )))
                                 .child(
                                     resizable_panel()
-                                        .size(theme::STAGED_HEIGHT)
+                                        .size(controls::size("parts", theme::STAGED_HEIGHT, cx))
                                         .size_range(theme::STAGED_RANGE)
                                         .child(self.render_part(Part::Staged, window, cx)),
                                 ),

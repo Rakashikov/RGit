@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash as _, Hasher as _},
     path::Path,
 };
@@ -12,6 +12,9 @@ use crate::{Change, GitCommand, Repo, Result, status::Counts};
 const MAX_LINE: usize = 2_000;
 /// Bigger untracked files are not read. Nobody reviews them line by line.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
+
+/// More uncommitted changes than this are read file by file.
+const MAX_TOGETHER: usize = 8 * 1024 * 1024;
 
 /// Two states of the files to compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,8 +120,8 @@ impl Repo {
             let command = from.into_iter().fold(command, GitCommand::arg);
             command.arg(path).run(&root)
         };
-        let output = patch(self.compare(comparison, &["-p", &context])?.arg("--"))?;
         if comparison != Comparison::Working {
+            let output = patch(self.compare(comparison, &["-p", &context])?.arg("--"))?;
             if let (true, Some(new_files)) = (output.is_empty(), self.stashed_files(comparison)) {
                 return Ok(Patch::parse(&patch(
                     self.compare(new_files, &["-p", &context])?.arg("--"),
@@ -127,16 +130,89 @@ impl Repo {
             }
             return Ok(Patch::parse(&output).into_diff());
         }
+        if from.is_none() && self.is_new(path) {
+            return Ok(untracked(&root.join(path)));
+        }
+        let commands = self.working_commands(&["-p", &context])?;
+        let patches = together(commands.map(|command| || patch(command.arg("--"))));
+        let [output, not_added, removed, exact] = patches;
+        let (output, exact) = (output?, exact?);
         if output.is_empty() && !self.is_tracked(path)? {
             return Ok(untracked(&root.join(path)));
         }
-        let marks = StagedMarks::read(|options| patch(working(options).arg("--")))?;
-        let mut diff = Patch::parse(&output).into_diff();
-        for line in diff.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
-            line.is_staged = marks.contains(line.kind, line.old, line.new);
+        Ok(working_diff(&output, &not_added?, &removed?, &exact))
+    }
+
+    /// The uncommitted changes of all files that Git knows, each as [`Repo::diff`] would read it.
+    /// Empty when there is too much. Renamed files are left out: alone they are read differently.
+    pub fn working_diffs(&self, context: u32) -> Result<Vec<(String, FileDiff)>> {
+        let root = self.root();
+        let commands = self.working_commands(&["-p", &format!("-U{context}")])?;
+        let read = together(commands.map(|command| {
+            let root = &root;
+            move || command.run_up_to(root, MAX_TOGETHER)
+        }));
+        let mut patches = Vec::new();
+        for patch in read {
+            let (patch, is_whole) = patch?;
+            if !is_whole {
+                return Ok(Vec::new());
+            }
+            patches.push(patch);
         }
-        diff.seen = fingerprint(&patch(working(&[&self.head_tree()?, "-U0"]).arg("--"))?);
-        Ok(diff)
+        let [output, not_added, removed, exact] = &patches[..] else {
+            return Ok(Vec::new());
+        };
+        let others = [not_added, removed, exact].map(|patch| by_name(patch));
+        let of = |ix: usize, name: &str| -> &[u8] {
+            let parts: Option<&&[u8]> = others.get(ix).and_then(|parts| parts.get(name));
+            parts.copied().unwrap_or_default()
+        };
+        let is_moved = |part: &[u8]| {
+            let mut lines = part.split(|&byte| byte == b'\n').take(8);
+            lines.any(|line| line.starts_with(b"similarity index "))
+        };
+        let files = by_name(output).into_iter();
+        Ok(files
+            .filter(|(name, part)| !is_moved(part) && (0..3).all(|ix| !is_moved(of(ix, name))))
+            .map(|(name, part)| {
+                let diff = working_diff(part, of(0, &name), of(1, &name), of(2, &name));
+                (name, diff)
+            })
+            .collect())
+    }
+
+    /// What to show; what the index does not have; what it no longer has; and the exact changes.
+    fn working_commands(&self, options: &[&str]) -> Result<[GitCommand; 4]> {
+        let head = self.head_tree()?;
+        Ok([
+            working(&[&head]).args(options.iter().copied()),
+            working(&["-U0"]),
+            working(&["--cached", "-U0"]),
+            working(&[&head, "-U0"]),
+        ])
+    }
+
+    /// Neither in the index nor in the last commit. Found without starting Git; when in doubt, no.
+    fn is_new(&self, path: &str) -> bool {
+        let repo = self.gix();
+        let Ok(index) = repo.open_index() else {
+            return false;
+        };
+        let is_indexed = index
+            .entries()
+            .iter()
+            .any(|entry| entry.path(&index) == path);
+        if is_indexed {
+            return false;
+        }
+        match repo.head_id() {
+            Ok(_) => repo
+                .head_tree()
+                .and_then(|tree| Ok(tree.lookup_entry_by_path(path)?.is_none()))
+                .unwrap_or(false),
+            Err(_) => false,
+        }
     }
 
     /// The differences of the first `limit` files at once: enough to draw what a commit looks like.
@@ -184,7 +260,7 @@ impl Repo {
 }
 
 /// Settings of the user must not change the format.
-const PLAIN: [&str; 6] = [
+pub(crate) const PLAIN: [&str; 6] = [
     "-M",
     "--no-color",
     "--no-ext-diff",
@@ -213,8 +289,52 @@ pub(crate) struct StagedMarks {
     removed: HashSet<u32>,
 }
 
+/// Starting Git is the slow part: everything starts at once.
+fn together<T: Send, const N: usize>(
+    jobs: [impl FnOnce() -> Result<T> + Send; N],
+) -> [Result<T>; N] {
+    std::thread::scope(|scope| {
+        let running = jobs.map(|job| scope.spawn(job));
+        running.map(|job| {
+            let lost = || Err(crate::error::read("reading was interrupted"));
+            job.join().unwrap_or_else(|_| lost())
+        })
+    })
+}
+
+/// The patch of each file in a patch of many.
+fn by_name(patch: &[u8]) -> HashMap<String, &[u8]> {
+    let mut at = 0;
+    let mut files: HashMap<String, std::ops::Range<usize>> = HashMap::new();
+    for (name, part) in split_files(patch) {
+        let range = at..at + part.len();
+        at = range.end;
+        // A file that has become a link stands there twice, one after the other.
+        let whole = files.entry(name).or_insert_with(|| range.clone());
+        whole.end = range.end;
+    }
+    files
+        .into_iter()
+        .filter_map(|(name, range)| Some((name, patch.get(range)?)))
+        .collect()
+}
+
+fn working_diff(output: &[u8], not_added: &[u8], removed: &[u8], exact: &[u8]) -> FileDiff {
+    let marks = StagedMarks::parse(not_added, removed);
+    let mut diff = Patch::parse(output).into_diff();
+    for line in diff.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
+        line.is_staged = marks.contains(line.kind, line.old, line.new);
+    }
+    diff.seen = fingerprint(exact);
+    diff
+}
+
 impl StagedMarks {
     fn read(mut diff: impl FnMut(&[&str]) -> Result<Vec<u8>>) -> Result<Self> {
+        Ok(Self::parse(&diff(&["-U0"])?, &diff(&["--cached", "-U0"])?))
+    }
+
+    fn parse(not_added: &[u8], removed: &[u8]) -> Self {
         let numbers = |patch: &[u8], kind, number: fn(&RawLine<'_>) -> Option<u32>| {
             let lines = Patch::parse(patch).hunks.into_iter().flat_map(|h| h.lines);
             lines
@@ -222,12 +342,10 @@ impl StagedMarks {
                 .filter_map(|line| number(&line))
                 .collect()
         };
-        Ok(Self {
-            not_added: numbers(&diff(&["-U0"])?, LineKind::Added, |line| line.new),
-            removed: numbers(&diff(&["--cached", "-U0"])?, LineKind::Removed, |line| {
-                line.old
-            }),
-        })
+        Self {
+            not_added: numbers(not_added, LineKind::Added, |line| line.new),
+            removed: numbers(removed, LineKind::Removed, |line| line.old),
+        }
     }
 
     fn contains(&self, kind: LineKind, old: Option<u32>, new: Option<u32>) -> bool {
@@ -324,6 +442,11 @@ fn push_line(content: &mut Vec<u8>, line: &[u8]) {
         content.push(b'\n');
     }
     content.extend_from_slice(line);
+}
+
+/// The patch of one file.
+pub(crate) fn parse_diff(patch: &[u8]) -> FileDiff {
+    Patch::parse(patch).into_diff()
 }
 
 struct Patch<'a> {
@@ -566,7 +689,7 @@ pub(crate) fn parse_changes(output: &[u8]) -> Vec<FileChange> {
 }
 
 /// Cuts a patch of many files at its headers.
-fn split_files(patch: &[u8]) -> Vec<(String, &[u8])> {
+pub(crate) fn split_files(patch: &[u8]) -> Vec<(String, &[u8])> {
     let mut starts = Vec::new();
     let mut at = 0;
     for line in patch.split_inclusive(|&byte| byte == b'\n') {
@@ -583,11 +706,31 @@ fn split_files(patch: &[u8]) -> Vec<(String, &[u8])> {
         .map(|(&start, end)| {
             let part = &patch[start..end];
             let line = part.split(|&byte| byte == b'\n').next().unwrap_or(part);
-            let name = String::from_utf8_lossy(line);
-            let name = name.rsplit_once(" b/").map_or("", |(_, name)| name);
-            (name.trim_end_matches('"').to_owned(), part)
+            (new_name(line, part), part)
         })
         .collect()
+}
+
+/// `diff --git a/x b/x` says the name twice, unless the file has moved.
+fn new_name(header: &[u8], part: &[u8]) -> String {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let names = header.strip_prefix(b"diff --git a/").unwrap_or_default();
+    let (first, second) = names.split_at(names.len().saturating_sub(3) / 2);
+    if second.strip_prefix(b" b/") == Some(first) {
+        return text(first);
+    }
+    let mut about = part
+        .split(|&byte| byte == b'\n')
+        .take_while(|line| !line.starts_with(b"@@"));
+    let moved = about.find_map(|line| {
+        [&b"rename to "[..], b"copy to "]
+            .into_iter()
+            .find_map(|word| line.strip_prefix(word))
+    });
+    // With special characters it stands in quotation marks.
+    let quoted = String::from_utf8_lossy(header);
+    let quoted = quoted.rsplit_once(" \"b/").map_or("", |(_, name)| name);
+    moved.map_or_else(|| quoted.trim_end_matches('"').to_owned(), text)
 }
 
 #[cfg(test)]

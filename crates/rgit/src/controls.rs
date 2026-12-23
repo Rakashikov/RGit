@@ -1,10 +1,10 @@
 //! The few controls everything is built from, in the sizes of the design.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ElementId, Entity, Global, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, Styled as _, Window,
+    Pixels, RenderOnce, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, StyledExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -15,20 +15,46 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use crate::{motion::Slider, theme};
+use crate::{motion::Slider, session, theme};
 
 /// How the room is divided between panels, by the name of the group.
 struct Divisions(HashMap<&'static str, Entity<ResizableState>>);
 
 impl Global for Divisions {}
 
+/// The groups, and which of their two panels has a size. The other one takes what is left.
+const GROUPS: [(&str, usize); 7] = [
+    ("columns", 0),
+    ("changes", 0),
+    ("merging", 0),
+    ("rows", 0),
+    ("above", 1),
+    ("below", 0),
+    ("parts", 1),
+];
+
 /// All repositories share the sizes: another tab finds every panel where the last one had it.
 pub fn init(cx: &mut App) {
-    let names = [
-        "columns", "changes", "merging", "rows", "above", "below", "parts",
-    ];
-    let divisions = names.map(|name| (name, cx.new(|_| ResizableState::default())));
+    let divisions = GROUPS.map(|(name, _)| (name, cx.new(|_| ResizableState::default())));
     cx.set_global(Divisions(divisions.into()));
+}
+
+/// The sizes to remember. A panel that is not on the screen has none.
+pub fn sizes(cx: &App) -> BTreeMap<String, f32> {
+    let Some(divisions) = cx.try_global::<Divisions>() else {
+        return BTreeMap::new();
+    };
+    let sizes = GROUPS.iter().filter_map(|(name, ix)| {
+        let size = divisions.0.get(name)?.read(cx).sizes().get(*ix)?.as_f32();
+        (size > 0.).then(|| ((*name).to_owned(), size))
+    });
+    sizes.collect()
+}
+
+/// How big the panel of a group begins: as it was the last time.
+pub fn size(name: &str, usual: Pixels, cx: &App) -> Pixels {
+    let known = session::session(cx).panels.get(name);
+    known.map_or(usual, |size| Pixels::from(*size))
 }
 
 fn divided(group: ResizablePanelGroup, name: &str, cx: &App) -> ResizablePanelGroup {

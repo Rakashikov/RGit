@@ -1,6 +1,12 @@
 //! One file: its changes, its conflicts, who wrote it, and how it got here.
 
-use std::{cell::Cell as Shared, ops::Range, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::Cell as Shared,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
@@ -35,16 +41,16 @@ use crate::{
     },
     controls::{self, OnPick},
     files::{header, render_counts, selected},
-    graph, motion,
-    repository::Repository,
+    graph,
+    motion::{self, Motion},
+    repository::{CONTEXT_LINES, Repository},
     session,
     syntax::{self, Language},
     theme, time,
 };
 
-/// Unchanged lines around a change.
-const CONTEXT_LINES: u32 = 3;
-
+/// How long the light needs to run over a line.
+const FLASH: Duration = Duration::from_millis(620);
 /// Lines that come in one after another when a file is opened. The rest is just there.
 const ENTERING: usize = 34;
 
@@ -74,6 +80,8 @@ pub struct DiffView {
     appeared: Option<Instant>,
     /// The next content belongs to another file.
     is_new: bool,
+    /// The content comes with that of all uncommitted files.
+    is_waiting: bool,
     _subscription: Subscription,
 }
 
@@ -361,7 +369,7 @@ impl Prepared {
 impl DiffView {
     pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe_global::<session::Session>(|this, cx| {
-            if !session::settings(cx).motion {
+            if !motion::is_on(cx) {
                 this.appeared = None;
             }
             let is_split = session::settings(cx).split_diff;
@@ -396,6 +404,7 @@ impl DiffView {
             reading: None,
             appeared: None,
             is_new: false,
+            is_waiting: false,
             _subscription: subscription,
         }
     }
@@ -471,6 +480,7 @@ impl DiffView {
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {
+        self.is_waiting = false;
         let Some(target) = self.target.clone() else {
             self.content = Content::Empty;
             self.drawn = None;
@@ -485,6 +495,32 @@ impl DiffView {
             Comparison::Commit(id) | Comparison::Between(_, id) => Some(id),
         };
         let path = target.path.clone();
+        if let (FileView::Diff, Comparison::Commit(id)) = (view, target.comparison)
+            && let Some(content) = self.repository.read(cx).content(id)
+            && let Some(diff) = content.diff(&path)
+        {
+            self.reading = None;
+            return self.arrived(Ok(Read::Diff(diff)), &path, view, cx);
+        }
+        let is_working = target.comparison == Comparison::Working;
+        // The file may have changed since: this one is shown until it has been read again.
+        if is_working
+            && view == FileView::Diff
+            && self.drawn.as_ref() != Some(&path)
+            && let Some(diff) = self.repository.read(cx).uncommitted(&path).cloned()
+        {
+            self.arrived(Ok(Read::Diff(diff)), &path, view, cx);
+        } else if is_working
+            && view == FileView::Diff
+            && !target.is_new
+            && self.drawn.as_ref() != Some(&path)
+            && self.repository.read(cx).is_uncommitted_coming()
+        {
+            // It comes with all the others.
+            self.reading = None;
+            self.is_waiting = true;
+            return;
+        }
         let read = self.repository.read(cx).read(
             move |repo| {
                 Ok(match view {
@@ -505,48 +541,79 @@ impl DiffView {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.reading = None;
-                this.failure = None;
-                let is_nothing = match &result {
-                    Ok(Read::History(versions)) => versions.is_empty(),
-                    Ok(_) => false,
-                    Err(_) => true,
-                };
-                // A deleted file has no authors, for example. Its changes are always there.
-                if is_nothing && this.is_carried && view != FileView::Diff {
-                    this.view = FileView::Diff;
-                    return this.read(cx);
+                if let (true, Ok(Read::Diff(diff))) = (is_working, &result) {
+                    this.repository.update(cx, |repository, _| {
+                        repository.keep_uncommitted(path.clone(), diff.clone());
+                    });
                 }
-                this.shown.clone_from(&this.target);
-                if std::mem::take(&mut this.starts_over) {
-                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    this.to_line_start();
-                }
-                if std::mem::take(&mut this.is_new) && session::settings(cx).motion {
-                    this.appeared = Some(Instant::now());
-                }
-                this.content = match result {
-                    // The same lines: what is marked in them stays marked.
-                    Ok(Read::Diff(diff))
-                        if this.drawn.as_ref() == Some(&path) && this.diff() == Some(&diff) =>
-                    {
-                        return cx.notify();
-                    }
-                    Ok(Read::Diff(diff)) => {
-                        this.marked = None;
-                        this.drawn = Some(path.clone());
-                        let is_split = session::settings(cx).split_diff;
-                        Content::Diff(Rc::new(Prepared::new(diff, &path, is_split)))
-                    }
-                    Ok(Read::Blame(lines)) => Content::Blame(Rc::new(lines)),
-                    Ok(Read::History(versions)) => Content::History(Rc::new(versions)),
-                    Err(error) => {
-                        this.failure = Some(error.to_string().into());
-                        Content::Empty
-                    }
-                };
-                cx.notify();
+                this.arrived(result, &path, view, cx);
             });
         }));
+    }
+
+    /// The repository has read ahead, and maybe what is waited for.
+    pub fn content_read(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.is_waiting) {
+            return;
+        }
+        let path = self.target.as_ref().map(|target| target.path.clone());
+        let known = path.and_then(|path| {
+            let diff = self.repository.read(cx).uncommitted(&path)?.clone();
+            Some((path, diff))
+        });
+        match known {
+            Some((path, diff)) => self.arrived(Ok(Read::Diff(diff)), &path, FileView::Diff, cx),
+            None => self.read(cx),
+        }
+    }
+
+    fn arrived(
+        &mut self,
+        result: rgit_core::Result<Read>,
+        path: &str,
+        view: FileView,
+        cx: &mut Context<Self>,
+    ) {
+        self.failure = None;
+        let is_nothing = match &result {
+            Ok(Read::History(versions)) => versions.is_empty(),
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        // A deleted file has no authors, for example. Its changes are always there.
+        if is_nothing && self.is_carried && view != FileView::Diff {
+            self.view = FileView::Diff;
+            return self.read(cx);
+        }
+        self.shown.clone_from(&self.target);
+        if std::mem::take(&mut self.starts_over) {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.to_line_start();
+        }
+        if std::mem::take(&mut self.is_new) && motion::is_on(cx) {
+            self.appeared = Some(Instant::now());
+        }
+        self.content = match result {
+            // The same lines: what is marked in them stays marked.
+            Ok(Read::Diff(diff))
+                if self.drawn.as_deref() == Some(path) && self.diff() == Some(&diff) =>
+            {
+                return cx.notify();
+            }
+            Ok(Read::Diff(diff)) => {
+                self.marked = None;
+                self.drawn = Some(path.to_owned());
+                let is_split = session::settings(cx).split_diff;
+                Content::Diff(Rc::new(Prepared::new(diff, path, is_split)))
+            }
+            Ok(Read::Blame(lines)) => Content::Blame(Rc::new(lines)),
+            Ok(Read::History(versions)) => Content::History(Rc::new(versions)),
+            Err(error) => {
+                self.failure = Some(error.to_string().into());
+                Content::Empty
+            }
+        };
+        cx.notify();
     }
 
     fn is_working(&self) -> bool {
@@ -800,6 +867,10 @@ impl DiffView {
                     .id(ix)
                     .min_w_full()
                     .h(theme::code_row_height())
+                    .children(
+                        self.flash(ix, cx)
+                            .map(|light| div().absolute().top_0().left_0().size_full().bg(light)),
+                    )
                     .when(is_marked, |row| row.bg(cx.theme().list_active))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -840,6 +911,23 @@ impl DiffView {
         let passed = appeared.elapsed().saturating_sub(late);
         let part = motion::settle(motion::part(passed, motion::LINE_ENTRY));
         (part, theme::ENTRY * (1. - part))
+    }
+
+    /// The light that runs over line `ix` once it has come in.
+    fn flash(&self, ix: usize, cx: &App) -> Option<Hsla> {
+        let appeared = self.appeared.filter(|_| ix < ENTERING)?;
+        if motion::level(cx) != Motion::Wild {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "below ENTERING")]
+        let line = ix as u32;
+        let passed = appeared.elapsed().checked_sub(motion::LINE_DELAY * line)?;
+        let part = motion::part(passed, FLASH);
+        #[expect(clippy::cast_precision_loss, reason = "below ENTERING")]
+        let color = theme::light(ix as f32 / 34. + part * 0.2);
+        // It gets up quickly and goes slowly.
+        let light = (part * 6.).min(1.) * (1. - part);
+        (part < 1.).then(|| color.opacity(0.16 * light))
     }
 
     fn render_hunk(
@@ -1311,7 +1399,7 @@ impl Render for DiffView {
         let target = self.shown.clone().or_else(|| self.target.clone());
         if let Some(appeared) = self.appeared {
             #[expect(clippy::cast_possible_truncation, reason = "a small constant")]
-            let length = motion::LINE_ENTRY + motion::LINE_DELAY * ENTERING as u32;
+            let length = motion::LINE_ENTRY.max(FLASH) + motion::LINE_DELAY * ENTERING as u32;
             if appeared.elapsed() < length {
                 window.request_animation_frame();
             } else {

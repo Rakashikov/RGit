@@ -23,7 +23,7 @@ use rgit_hosting::Listed;
 
 use crate::{
     actions::{
-        CloneFrom, CloneRepository, ConnectAccount, NewRepository, OpenPath, OpenRepository,
+        CloneFrom, CloneRepository, ConnectAccount, NewRepository, OpenPath, OpenRepository, Scope,
     },
     controls,
     files::files,
@@ -40,6 +40,8 @@ pub struct Start {
     summaries: HashMap<PathBuf, Result<Summary, SharedString>>,
     /// The account whose repositories are listed. `None` is this computer.
     source: Option<Account>,
+    /// The source from the last time is back. That asks a server, so it waits for the page.
+    is_restored: bool,
     listed: Result<Vec<Listed>, SharedString>,
     listing: Option<Task<()>>,
     /// The list by its account, and the picture by its repository.
@@ -66,6 +68,7 @@ impl Start {
             filter,
             summaries: HashMap::new(),
             source: None,
+            is_restored: false,
             listed: Ok(Vec::new()),
             listing: None,
             entrances: Default::default(),
@@ -79,6 +82,23 @@ impl Start {
     }
 
     /// Looks again at every repository: this page may have been open for long.
+    /// The page is on the screen.
+    pub fn opened(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.is_restored, true) {
+            let session = session::session(cx);
+            let source = session.source.clone();
+            let source = source.filter(|source| session.accounts.contains(source));
+            if source.is_some() {
+                self.show_source(source, cx);
+            }
+        }
+    }
+
+    /// `None` while that is not known yet.
+    pub fn source_to_keep(&self) -> Option<Option<Account>> {
+        self.is_restored.then(|| self.source.clone())
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let recent = &session::session(cx).recent;
         let paths: Vec<_> = recent.iter().map(|recent| recent.path.clone()).collect();
@@ -224,7 +244,7 @@ impl Start {
             .as_ref()
             .is_some_and(|preview| preview.read(cx).path() == path);
         if !is_chosen {
-            let preview = cx.new(|cx| Repository::new(path, cx));
+            let preview = cx.new(|cx| Repository::new(path, Scope::All, cx));
             self._preview = Some(cx.observe(&preview, |_, _, cx| cx.notify()));
             self.preview = Some(preview);
             cx.notify();

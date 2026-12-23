@@ -23,8 +23,9 @@ use rgit_graph::Layout;
 use crate::{
     actions::ConnectAccount,
     controls::{self, OnPick},
+    effects::{self, Cue},
     graph::{self, Drift, Uncommitted},
-    motion,
+    motion::{self, Motion},
     session::{self, Settings},
     syntax::Token,
     theme::{self, Accent, Look, TextSize, Tone},
@@ -241,13 +242,6 @@ impl SettingsView {
                 |settings, value| settings.updates = value,
                 cx,
             ),
-            toggle(
-                "Animations",
-                "Branches glide, and commits that wait for a push run along their line",
-                settings.motion,
-                |settings, value| settings.motion = value,
-                cx,
-            ),
         ]
     }
 
@@ -268,6 +262,14 @@ impl SettingsView {
                 .child(div().flex_none().size_4().rounded_full().bg(accent.color()))
                 .tooltip(format!("{accent:?}"))
                 .on_click(move |_, _, cx| change(cx, |settings| settings.look.accent = accent))
+        });
+        let motions = Motion::ALL.map(|level| {
+            let pick: OnPick = Box::new(move |_, window, cx| {
+                change(cx, |settings| settings.animations = level);
+                effects::play(Cue::Sample(window.mouse_position()), cx);
+            });
+            let label = SharedString::from(format!("{level:?}"));
+            (label, settings.animations == level, pick)
         });
         let tones = Tone::ALL.map(|tone| {
             choice(format!("{tone:?}"), look.tone == tone, move |settings| {
@@ -300,6 +302,12 @@ impl SettingsView {
                 "Accent",
                 "The current branch, the main button and links",
                 h_flex().gap_1().children(accents),
+                cx,
+            ),
+            setting(
+                "Animations",
+                settings.animations.about(),
+                controls::segments(motions, cx),
                 cx,
             ),
             setting("Background", "", controls::segments(tones, cx), cx),
@@ -358,6 +366,7 @@ impl SettingsView {
                 is_selected: ix == 0,
                 is_alone: false,
                 phase: None,
+                flow: None,
                 highlighted: None,
                 files: 3,
                 drift: Drift::default(),

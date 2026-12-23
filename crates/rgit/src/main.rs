@@ -36,8 +36,14 @@ fn main() {
                     paths
                 }
             };
+            let (bounds, display_id) = theme::window_bounds(session::session(cx).window, cx);
+            if display_id.is_none() {
+                // Another window than the last one: its panels would not fit.
+                session::note(cx, |session| session.panels.clear());
+            }
             let options = WindowOptions {
-                window_bounds: Some(theme::window_bounds(cx)),
+                window_bounds: Some(bounds),
+                display_id,
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

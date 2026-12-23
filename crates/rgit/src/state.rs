@@ -1,0 +1,85 @@
+//! How RGit looked when it was closed: the window, and every repository. The settings are what
+//! the user has decided, this is where the user was.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use gpui_kit::WindowBounds;
+use rgit_core::{Choice, Seen};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+
+use crate::actions::Scope;
+
+/// Where the window is when it is not maximized, in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub is_maximized: bool,
+}
+
+impl From<WindowBounds> for WindowPlace {
+    fn from(bounds: WindowBounds) -> Self {
+        let is_maximized = matches!(bounds, WindowBounds::Maximized(_));
+        let bounds = bounds.get_bounds();
+        Self {
+            x: bounds.origin.x.as_f32(),
+            y: bounds.origin.y.as_f32(),
+            width: bounds.size.width.as_f32(),
+            height: bounds.size.height.as_f32(),
+            is_maximized,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectState {
+    pub path: PathBuf,
+    pub scope: Scope,
+    /// Sections and folders in the list of branches.
+    pub collapsed: BTreeSet<String>,
+    /// The commit that was selected last.
+    pub commit: Option<String>,
+    /// The uncommitted changes were on the screen, and not that commit.
+    pub is_on_changes: bool,
+    pub file: Option<String>,
+    /// The message that was begun.
+    pub subject: String,
+    pub body: String,
+    /// The commit this message was meant to amend. Another one must not get it.
+    pub amends: Option<String>,
+    /// Conflicts leave the history its place.
+    pub has_narrow_conflicts: bool,
+    pub decisions: Vec<Decisions>,
+}
+
+/// What was decided in a file with conflicts, and is not in the file yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Decisions {
+    pub file: String,
+    /// They are only good for the content they were made for.
+    pub seen: Seen,
+    pub choices: Vec<Option<Choice>>,
+}
+
+/// A value that cannot be read is as good as none. It must not cost the rest of the session.
+pub fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    from: D,
+) -> Result<T, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// The same for every single entry of a list.
+pub fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    from: D,
+) -> Result<Vec<T>, D::Error> {
+    let values: Vec<serde_json::Value> = lenient(from)?;
+    let values = values.into_iter();
+    Ok(values
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect())
+}

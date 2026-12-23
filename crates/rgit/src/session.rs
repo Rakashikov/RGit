@@ -1,7 +1,9 @@
-//! What RGit remembers between two starts: repositories, open tabs and settings.
+//! What RGit remembers between two starts: repositories, open tabs, settings, and how
+//! everything looked.
 //!
 //! The only file of the interface that touches the disk, and only in the background.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex, PoisonError,
@@ -14,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     diff::FileView,
+    motion::{self, Motion},
+    state::{self, ProjectState, WindowPlace},
     theme::{self, Look},
 };
 
@@ -30,6 +34,20 @@ pub struct Session {
     pub version: Option<String>,
     /// Connected accounts. Their tokens stay with Git's credential helper.
     pub accounts: Vec<Account>,
+    #[serde(deserialize_with = "state::lenient")]
+    pub window: Option<WindowPlace>,
+    /// How big the panels are that can be dragged, by the name of their group.
+    #[serde(deserialize_with = "state::lenient")]
+    pub panels: BTreeMap<String, f32>,
+    /// Tabs that can be opened again. The last one was closed last.
+    #[serde(deserialize_with = "state::lenient")]
+    pub closed: Vec<PathBuf>,
+    /// The account whose repositories the start page lists.
+    #[serde(deserialize_with = "state::lenient")]
+    pub source: Option<Account>,
+    /// How each repository was left. The last one has changed last.
+    #[serde(deserialize_with = "state::lenient_list")]
+    pub projects: Vec<ProjectState>,
     /// Where to save. `None` in tests: they must not touch the real file.
     #[serde(skip)]
     file: Option<PathBuf>,
@@ -57,8 +75,9 @@ pub struct Recent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Lines run and things move. Off for people who prefer a calm screen.
-    pub motion: bool,
+    /// How much moves. Older versions knew only on and off.
+    #[serde(alias = "motion", deserialize_with = "motion::read")]
+    pub animations: Motion,
     pub split_diff: bool,
     /// Uncommitted changes have a page of their own instead of a place below the graph.
     pub separate_changes: bool,
@@ -78,7 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            motion: true,
+            animations: Motion::default(),
             split_diff: false,
             separate_changes: false,
             file_view: FileView::Diff,
@@ -91,6 +110,9 @@ impl Default for Settings {
         }
     }
 }
+
+/// So many repositories are remembered with all that was open in them.
+const PROJECTS: usize = 50;
 
 impl Global for Session {}
 
@@ -107,6 +129,11 @@ pub fn init(file: Option<PathBuf>, cx: &mut App) {
     session.file = file;
     show(&session.settings, cx);
     cx.set_global(session);
+    cx.on_app_quit(|cx| {
+        flush(cx);
+        async {}
+    })
+    .detach();
 }
 
 /// `%APPDATA%\RGit\session.json` and its counterparts on other systems. `RGIT_SESSION` names
@@ -134,7 +161,7 @@ pub fn settings(cx: &App) -> &Settings {
 
 /// The components of the framework look and move by themselves. They have to know, too.
 fn show(settings: &Settings, cx: &mut App) {
-    cx.set_reduce_motion(!settings.motion);
+    cx.set_reduce_motion(settings.animations == Motion::Off);
     theme::apply(&settings.look, cx);
 }
 
@@ -152,20 +179,29 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Session)) {
     if let Some(session) = session {
         show(&session.settings, cx);
         cx.refresh_windows();
-        let number = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
-        cx.background_spawn(async move {
-            // One after another, and an older state never replaces a newer one.
-            let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
-            if *saved > number {
-                return;
-            }
-            *saved = number;
-            if let Err(error) = session.save() {
-                tracing::warn!(%error, "could not save the session");
-            }
-        })
-        .detach();
+        save(session, cx);
     }
+}
+
+/// Saves what is already on the screen: nothing has to be drawn again.
+pub fn note(cx: &mut App, change: impl FnOnce(&mut Session)) {
+    let mut noted = session(cx).clone();
+    change(&mut noted);
+    if noted != *session(cx) {
+        cx.set_global(noted.clone());
+        save(noted, cx);
+    }
+}
+
+fn save(session: Session, cx: &App) {
+    let number = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    cx.background_spawn(async move { session.save_as(number) })
+        .detach();
+}
+
+/// Waits until everything is on the disk. Only for the end: nothing runs after that.
+pub fn flush(cx: &App) {
+    session(cx).save_as(CHANGES.load(Ordering::Relaxed));
 }
 
 impl Session {
@@ -187,6 +223,33 @@ impl Session {
 
     pub fn forget(&mut self, path: &Path) {
         self.recent.retain(|recent| recent.path != path);
+    }
+
+    /// How a repository was left.
+    pub fn project(&self, path: &Path) -> Option<&ProjectState> {
+        self.projects.iter().find(|project| project.path == path)
+    }
+
+    pub fn keep(&mut self, project: ProjectState) {
+        if self.projects.contains(&project) {
+            return;
+        }
+        self.projects.retain(|other| other.path != project.path);
+        self.projects.push(project);
+        let too_many = self.projects.len().saturating_sub(PROJECTS);
+        self.projects.drain(..too_many);
+    }
+
+    /// One after another, and an older state never replaces a newer one.
+    fn save_as(&self, number: u64) {
+        let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        if *saved >= number {
+            return;
+        }
+        *saved = number;
+        if let Err(error) = self.save() {
+            tracing::warn!(%error, "could not save the session");
+        }
     }
 
     fn save(&self) -> std::io::Result<()> {

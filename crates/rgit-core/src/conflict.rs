@@ -1,9 +1,11 @@
 use std::hash::{DefaultHasher, Hasher as _};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Aligned, Error, GitCommand, Repo, Result, aligned::align, diff::display, error::read};
 
 /// One of the two versions that meet in a conflict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {
     /// What the current branch has.
     Ours,
@@ -12,7 +14,7 @@ pub enum Side {
 }
 
 /// How one conflict in a file is settled.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Choice {
     Take(Side),
     /// Ours, then theirs.
@@ -40,7 +42,7 @@ pub struct Conflicts {
 }
 
 /// Tells one content of a file from another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Seen(u64);
 
 impl Seen {

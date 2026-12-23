@@ -5,7 +5,7 @@
     reason = "a failed setup must fail the test"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, Entity, Modifiers, ScrollDelta, TestAppContext,
@@ -19,6 +19,7 @@ use rgit::{
     diff::FileView,
     files::{Part, Showing},
     history::Selection,
+    motion::Motion,
     project::Project,
     repository::{LabelKind, Repository},
     session, theme,
@@ -55,13 +56,21 @@ fn repository() -> tempfile::TempDir {
 
 impl Fixture {
     async fn open(dir: tempfile::TempDir, cx: &mut TestAppContext) -> Self {
+        Self::open_saving(dir, None, cx).await
+    }
+
+    async fn open_saving(
+        dir: tempfile::TempDir,
+        file: Option<PathBuf>,
+        cx: &mut TestAppContext,
+    ) -> Self {
         // Reading happens on real threads: the test waits for them instead of failing.
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
             actions::init(cx);
-            session::init(None, cx);
+            session::init(file, cx);
         });
         let path = dir.path().to_owned();
         let (window, view) = cx
@@ -74,6 +83,42 @@ impl Fixture {
             .unwrap();
         cx.run_until_parked();
         Self { dir, window, view }
+    }
+
+    /// Closes the window and starts again, with nothing but the file of the session.
+    async fn restart(self, file: &Path, cx: &mut TestAppContext) -> Self {
+        let Self { dir, window, view } = self;
+        drop(view);
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| session::flush(cx));
+        cx.update(|cx| session::init(Some(file.to_owned()), cx));
+        let (window, view) = cx
+            .update(|cx| {
+                let paths = session::session(cx).open.clone();
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Workspace::new(paths, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        Self { dir, window, view }
+    }
+
+    fn message(&self, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| {
+            let files = self.project(cx).files().read(cx);
+            files.subject().read(cx).value().to_string()
+        })
+    }
+
+    fn type_message(&self, text: &str, cx: &mut TestAppContext) {
+        self.in_window(cx, |window, cx| {
+            let subject = self.project(cx).files().read(cx).subject().clone();
+            subject.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        });
     }
 
     /// Acts on a freshly drawn window and waits for everything that follows.
@@ -309,7 +354,7 @@ fn long_disagreement() -> tempfile::TempDir {
 async fn a_conflict_is_shown_in_its_place_in_all_three_texts(cx: &mut TestAppContext) {
     let f = Fixture::open(long_disagreement(), cx).await;
     // A click has to find what it is for where it is, not on its way.
-    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
     let choices =
         |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).merge().read(cx).choices().to_vec());
     // The branches stay beside it.
@@ -396,7 +441,7 @@ async fn there_is_a_way_out_of_a_conflict(cx: &mut TestAppContext) {
     let popped = GitCommand::new(["stash", "pop"]).run(dir.path());
     assert!(popped.is_err());
     let f = Fixture::open(dir, cx).await;
-    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
     let is_wide = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).is_wide(cx));
     assert!(is_wide(cx));
     f.in_window(cx, |window, cx| window.press("escape", cx));
@@ -515,7 +560,7 @@ async fn both_halves_of_a_split_diff_keep_their_place(cx: &mut TestAppContext) {
         session::update(cx, |session| {
             session.settings.split_diff = true;
             // Lines come in from the side, one after the other.
-            session.settings.motion = false;
+            session.settings.animations = Motion::Off;
         });
     });
     f.in_window(cx, |window, cx| {
@@ -539,7 +584,7 @@ async fn both_halves_of_a_split_diff_scroll_together(cx: &mut TestAppContext) {
     cx.update(|cx| {
         session::update(cx, |session| {
             session.settings.split_diff = true;
-            session.settings.motion = false;
+            session.settings.animations = Motion::Off;
         });
     });
     let places = |window: &Window| {
@@ -796,10 +841,54 @@ async fn the_look_changes_at_once_and_can_be_reset(cx: &mut TestAppContext) {
         assert!(theme::row_height() < usual.1);
         // Settings of an older version know nothing of a look: they are read all the same.
         let old = serde_json::from_str::<session::Settings>(r#"{"motion":false}"#).unwrap();
-        assert!(!old.motion && old.look == theme::Look::default());
+        assert!(old.animations == Motion::Off && old.look == theme::Look::default());
+        for (stored, level) in [
+            (r#"{"motion":true}"#, Motion::default()),
+            (r#"{"animations":"Wild"}"#, Motion::Wild),
+            // A newer version may know more of them.
+            (r#"{"animations":"Cosmic"}"#, Motion::default()),
+        ] {
+            let read = serde_json::from_str::<session::Settings>(stored).unwrap();
+            assert_eq!(read.animations, level);
+        }
         session::update(cx, |session| session.settings.look = theme::Look::default());
         assert_eq!((cx.theme().primary, theme::row_height()), usual);
     });
+}
+
+#[gpui_kit::test]
+async fn the_wildest_animations_are_never_in_the_way(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(actions::ShowSettings, cx);
+    f.in_window(cx, |window, cx| window.click("Appearance", cx));
+    f.in_window(cx, |window, cx| window.click("Wild", cx));
+    cx.update(|cx| assert_eq!(session::settings(cx).animations, Motion::Wild));
+    // The light of the choice is over the dialog now, and the next click goes through it.
+    f.in_window(cx, |window, cx| window.click("Subtle", cx));
+    cx.update(|cx| assert_eq!(session::settings(cx).animations, Motion::Subtle));
+    f.in_window(cx, |window, cx| window.click("Wild", cx));
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+
+    let place = |cx: &mut TestAppContext| {
+        let mut place = None;
+        f.in_window(cx, |window, _| {
+            place = Some(window.find("branches").bounds())
+        });
+        place.unwrap()
+    };
+    let before = place(cx);
+    std::fs::write(f.dir.path().join("new"), "").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    let paths = vec!["new".into()];
+    f.dispatch(Perform(Operation::Stage { paths }), cx);
+    let commit = Operation::Commit {
+        message: "new".into(),
+        amend: false,
+        all: false,
+    };
+    f.dispatch(Perform(commit), cx);
+    assert_eq!(f.git(["log", "-1", "--format=%s"]), "new");
+    assert_eq!(place(cx), before);
 }
 
 /// A release 9.0.0 on a small server, for a program in `dir`.
@@ -861,15 +950,15 @@ async fn a_new_version_waits_until_the_user_has_time(cx: &mut TestAppContext) {
     });
     f.in_window(cx, |window, cx| window.close_dialog(cx));
 
-    // A message that was begun is not thrown away without a question.
+    // A message that was begun waits for the new version.
     let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
     f.in_window(cx, |window, cx| {
         subject.update(cx, |subject, cx| subject.set_value("half a", window, cx));
     });
     f.in_window(cx, |window, cx| window.click("restart to update", cx));
-    f.in_window(cx, |window, cx| assert!(window.has_active_dialog(cx)));
     let exe = folder.path().join("rgit.exe");
-    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    assert_ne!(std::fs::read_to_string(&exe).unwrap(), "old");
+    cx.update(|cx| assert_eq!(session::session(cx).projects[0].subject, "half a"));
 }
 
 #[gpui_kit::test]
@@ -901,24 +990,133 @@ async fn another_tab_is_there_at_once_and_has_the_same_panels(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-async fn a_tab_with_a_message_is_not_closed_without_a_question(cx: &mut TestAppContext) {
+async fn a_closed_tab_comes_back_as_it_was(cx: &mut TestAppContext) {
     let f = Fixture::open(repository(), cx).await;
-    std::fs::write(f.dir.path().join("new"), "").unwrap();
-    f.dispatch(actions::Refresh, cx);
-    let subject = cx.update(|cx| f.project(cx).files().read(cx).subject().clone());
-    f.in_window(cx, |window, cx| {
-        subject.update(cx, |subject, cx| subject.set_value("half a", window, cx));
-    });
+    f.type_message("half a", cx);
     f.dispatch(actions::CloseTab, cx);
-    cx.update(|cx| assert_eq!(f.view.read(cx).len(), 1));
-    f.in_window(cx, |window, cx| window.click("ok", cx));
     cx.update(|cx| assert!(f.view.read(cx).is_empty()));
+    f.dispatch(actions::ReopenTab, cx);
+    assert_eq!(f.message(cx), "half a");
+}
+
+#[gpui_kit::test]
+async fn everything_is_there_again_after_a_restart(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    let commit = f.git(["rev-parse", "HEAD~1"]).parse().unwrap();
+    f.type_message("half a", cx);
+    f.dispatch(actions::ShowOnly(actions::Scope::Current), cx);
+    f.in_window(cx, |window, cx| {
+        let history = f.project(cx).history().clone();
+        history.update(cx, |history, cx| history.reveal(commit, window, cx));
+    });
+    let width = |window: &Window| window.find("branches").bounds().size.width;
+    let mut wide = px(0.);
+    f.in_window(cx, |window, cx| {
+        let edge = window.find("branches").bounds();
+        let from = point(edge.right(), edge.center().y);
+        window.drag(from, point(from.x + px(60.), from.y), cx);
+        window.render_frame(cx);
+        wide = width(window);
+    });
+    // Without waiting for the end: it is on the disk while RGit runs.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("half a"));
+
+    let f = f.restart(&file, cx).await;
+    f.in_window(cx, |window, _| assert_eq!(width(window), wide));
+    cx.update(|cx| {
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(matches!(selected, Some(Selection::Commit { id, .. }) if id == commit));
+        let files = f.project(cx).files().read(cx);
+        assert_eq!(*files.showing(), Showing::Commit(commit));
+        assert_eq!(*f.repository(cx).scope(), actions::Scope::Current);
+    });
+    assert_eq!(f.message(cx), "half a");
+}
+
+#[gpui_kit::test]
+async fn the_open_file_is_there_again_after_a_restart(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let dir = repository();
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    cx.update(|cx| {
+        let files = f.project(cx).files().clone();
+        files.update(cx, |files, cx| files.select_path("b", cx));
+    });
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| {
+        let files = f.project(cx).files().read(cx);
+        assert_eq!(files.selected(), Some("b"));
+    });
+}
+
+#[gpui_kit::test]
+async fn decisions_in_a_conflict_survive_a_restart(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let f = Fixture::open_saving(disagreement(), Some(file.clone()), cx).await;
+    f.in_window(cx, |window, cx| window.press("2", cx));
+    let f = f.restart(&file, cx).await;
+    let choices =
+        |f: &Fixture, cx: &App| -> Vec<_> { f.project(cx).merge().read(cx).choices().to_vec() };
+    cx.update(|cx| assert_eq!(choices(&f, cx), [Some(Choice::Take(Side::Theirs))]));
+    // They were made for this content. With another one they are void.
+    let path = f.dir.path().join("first");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}more\n")).unwrap();
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| assert_eq!(choices(&f, cx), [None]));
+}
+
+#[gpui_kit::test]
+async fn an_amend_is_only_restored_for_its_own_commit(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let dir = repository();
+    std::fs::write(dir.path().join("new"), "").unwrap();
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    let amends = |cx: &mut TestAppContext, f: &Fixture| {
+        cx.update(|cx| f.project(cx).state(cx).amends.is_some())
+    };
+    f.in_window(cx, |window, cx| window.click("amend", cx));
+    f.type_message("better", cx);
+    let f = f.restart(&file, cx).await;
+    assert_eq!(f.message(cx), "better");
+    assert!(amends(cx, &f));
+    f.git(["commit", "--allow-empty", "-m", "from a terminal"]);
+    let f = f.restart(&file, cx).await;
+    assert_eq!(f.message(cx), "better");
+    assert!(!amends(cx, &f));
+}
+
+#[test]
+fn a_damaged_value_does_not_cost_the_session() {
+    let text = r#"{
+        "open": ["one"],
+        "window": "left",
+        "panels": {"columns": "wide"},
+        "projects": [{"path": 5}, {"path": "two", "subject": "half a", "future": 1}]
+    }"#;
+    let session = serde_json::from_str::<session::Session>(text).unwrap();
+    assert_eq!(session.open, [PathBuf::from("one")]);
+    assert_eq!(session.window, None);
+    assert!(session.panels.is_empty());
+    assert_eq!(session.projects.len(), 1);
+    assert_eq!(session.projects[0].subject, "half a");
 }
 
 #[gpui_kit::test]
 async fn text_written_for_a_conflict_goes_along_to_the_next_one(cx: &mut TestAppContext) {
     let f = Fixture::open(long_disagreement(), cx).await;
-    cx.update(|cx| session::update(cx, |session| session.settings.motion = false));
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
     let choices =
         |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).merge().read(cx).choices().to_vec());
     // Only looking into the editor decides nothing.
@@ -997,4 +1195,37 @@ async fn a_fetch_nobody_asked_for_reports_a_trouble_once(cx: &mut TestAppContext
         assert_eq!(window.notifications(cx).len(), 2);
     })
     .unwrap();
+}
+
+/// Every commit on the way shows its files, however long the key is held.
+#[gpui_kit::test]
+async fn leafing_through_commits_never_outruns_their_files(cx: &mut TestAppContext) {
+    let dir = repository();
+    let tree = git(dir.path(), ["rev-parse", "HEAD^{tree}"]);
+    let mut parent = git(dir.path(), ["rev-parse", "HEAD"]);
+    for number in 0..60 {
+        let message = format!("number {number}");
+        parent = git(
+            dir.path(),
+            ["commit-tree", &tree, "-p", &parent, "-m", &message],
+        );
+    }
+    git(dir.path(), ["update-ref", "refs/heads/main", &parent]);
+    let f = Fixture::open(dir, cx).await;
+    f.in_window(cx, |window, cx| {
+        for _ in 0..30 {
+            window.press("down", cx);
+        }
+    });
+    for _ in 0..30 {
+        f.in_window(cx, |window, cx| window.press("down", cx));
+        cx.update(|cx| {
+            let project = f.project(cx);
+            let Some(Selection::Commit { id, .. }) = project.history().read(cx).selected() else {
+                panic!("no commit is selected");
+            };
+            assert_eq!(*project.files().read(cx).showing(), Showing::Commit(id));
+            assert!(f.repository(cx).content(id).is_some());
+        });
+    }
 }

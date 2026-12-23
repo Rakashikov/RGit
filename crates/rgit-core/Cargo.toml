@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Decisions about conflicts are kept between two starts.
+serde.workspace = true
 gix.workspace = true
 rgit-graph.workspace = true
 similar.workspace = true

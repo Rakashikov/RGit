@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
@@ -37,7 +38,7 @@ use crate::{
     files::{files, header},
     graph::{self, Drift, Look, Uncommitted},
     hosting,
-    motion::{self, Charge, Wave},
+    motion::{self, Charge, Motion, Wave},
     panorama::{self, ListPlace},
     repository::{Label, LabelKind, Repository, RepositoryEvent},
     session, sidebar, theme, time,
@@ -51,7 +52,7 @@ const SETTLE: Duration = Duration::from_millis(450);
 const SLIDE: Duration = Duration::from_millis(110);
 /// How long a wave runs, and how long commits need to reach the server.
 const WAVE: Duration = Duration::from_millis(660);
-const CHARGE: Duration = Duration::from_millis(420);
+pub const CHARGE: Duration = Duration::from_millis(420);
 /// Rows that have to travel further than the screen is high just appear.
 const MAX_TRAVEL: usize = 30;
 /// Rows whose lanes are compared with those before a change.
@@ -59,11 +60,20 @@ const MAX_DRIFT: usize = 400;
 /// Time between two pictures of the running line. It is slow on purpose, and costs little.
 const PULSE: Duration = Duration::from_millis(33);
 
+/// A commit from the last time is looked for in so many rows.
+const MAX_WAIT: usize = 20_000;
+/// So many commits above and below are read before they are needed.
+const AROUND: usize = 24;
+
 pub struct HistoryList {
     repository: Entity<Repository>,
     selected: Option<Selection>,
     /// The commit that was selected last, to come back to from the page with the changes.
     last: Option<ObjectId>,
+    /// What was selected when RGit was closed, until it has been read.
+    wanted: Option<Selection>,
+    /// The list item around which commits were read last.
+    leafed: Option<usize>,
     /// The row of `HEAD`, once it was read.
     head: Option<usize>,
     filter: Entity<InputState>,
@@ -77,6 +87,10 @@ pub struct HistoryList {
     settling: Option<Settling>,
     /// Where the line of commits that wait for a push is on its way, from 0 to 1.
     phase: f32,
+    /// There are such commits.
+    runs: bool,
+    /// Where the lights on all branches are, from 0 to 1.
+    flow: f32,
     pulse: Option<Task<()>>,
     /// The branch under the mouse. Everything else steps back.
     highlighted: Option<usize>,
@@ -94,7 +108,7 @@ pub struct HistoryList {
     scroll: UniformListScrollHandle,
     /// Where the rows were painted last.
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,12 +173,8 @@ impl HistoryList {
                 if this.matches.is_some() && this.found_in != repository.read(cx).history().len() {
                     this.find(false, cx);
                 }
-                if this.selected.is_none()
-                    && repository.read(cx).refs().is_some()
-                    && let Some(home) = this.home(cx)
-                {
-                    this.select(home, cx);
-                    this.scroll.scroll_to_item(home, ScrollStrategy::Nearest);
+                if this.selected.is_none() && repository.read(cx).refs().is_some() {
+                    this.begin(cx);
                 }
                 this.keep_pulse(cx);
                 cx.notify();
@@ -172,8 +182,13 @@ impl HistoryList {
             cx.subscribe(&repository, |this, repository, event, cx| {
                 if *event == RepositoryEvent::HistoryReplaced {
                     this.replaced(&repository, cx);
+                    // The first selection may be older than the first commit.
+                    let ix = this.selected_ix(cx).unwrap_or(0);
+                    this.read_ahead(ix, cx);
                 }
             }),
+            // The animations may have been changed.
+            cx.observe_global::<session::Session>(Self::keep_pulse),
             cx.subscribe(&filter, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.touching.clear();
@@ -185,6 +200,8 @@ impl HistoryList {
             repository,
             selected: None,
             last: None,
+            wanted: None,
+            leafed: None,
             head: None,
             filter,
             matches: None,
@@ -193,6 +210,8 @@ impl HistoryList {
             finding: None,
             settling: None,
             phase: 0.,
+            runs: false,
+            flow: 0.,
             pulse: None,
             highlighted: None,
             dimmed: (0, 0.),
@@ -206,6 +225,51 @@ impl HistoryList {
             scroll: UniformListScrollHandle::new(),
             bounds: Rc::default(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Goes back to where the user was, as soon as that has been read.
+    pub fn restore(&mut self, commit: Option<ObjectId>, is_on_changes: bool) {
+        self.last = commit;
+        self.wanted = if is_on_changes {
+            Some(Selection::Uncommitted)
+        } else {
+            commit.map(|id| Selection::Commit { id, row: 0 })
+        };
+    }
+
+    /// The commit to come back to, and whether the changes are selected instead.
+    pub fn place_to_keep(&self) -> (Option<ObjectId>, bool) {
+        let selected = self.selected.or(self.wanted);
+        (self.last, selected == Some(Selection::Uncommitted))
+    }
+
+    /// The first selection.
+    fn begin(&mut self, cx: &mut Context<Self>) {
+        match self.wanted {
+            Some(Selection::Uncommitted) => {
+                self.wanted = None;
+                return self.go_to_changes(cx);
+            }
+            Some(Selection::Commit { id, .. }) => {
+                let history = self.repository.read(cx).history();
+                if let Some(row) = history.row_of(id) {
+                    self.wanted = None;
+                    self.selected = Some(Selection::Commit { id, row });
+                    self.scroll_to_selected(ScrollStrategy::Center, cx);
+                    return self.announce(cx);
+                }
+                // Somebody who already reads must not be taken somewhere else.
+                if !history.is_complete() && history.len() < MAX_WAIT {
+                    return;
+                }
+                self.wanted = None;
+            }
+            None => {}
+        }
+        if let Some(home) = self.home(cx) {
+            self.select(home, cx);
+            self.scroll.scroll_to_item(home, ScrollStrategy::Nearest);
         }
     }
 
@@ -253,7 +317,7 @@ impl HistoryList {
 
     /// Call before an operation: remembers where the rows are, so they can move from there.
     pub fn expect_change(&mut self, cx: &App) {
-        if !session::settings(cx).motion {
+        if !motion::is_on(cx) {
             return;
         }
         let top = graph::first_visible(&self.scroll, theme::row_height());
@@ -284,7 +348,8 @@ impl HistoryList {
         }
     }
 
-    pub fn change_arrived(&mut self, cx: &mut Context<Self>) {
+    /// Returns where the new commit is, if there is one on the screen.
+    pub fn change_arrived(&mut self, cx: &mut Context<Self>) -> Option<Point<Pixels>> {
         if let Some(settling) = &mut self.settling {
             settling.since = Instant::now();
             let history = self.repository.read(cx).history();
@@ -304,17 +369,34 @@ impl HistoryList {
             settling.drift = Rc::new(drift);
             cx.notify();
         }
-        if std::mem::take(&mut self.expects_wave) {
-            let refs = self.repository.read(cx).refs();
-            if let Some(head) = refs.and_then(|refs| refs.head.id()) {
-                self.waves.push((head, Instant::now()));
-            }
+        if !std::mem::take(&mut self.expects_wave) {
+            return None;
         }
+        let head = self.repository.read(cx).refs()?.head.id()?;
+        self.waves.push((head, Instant::now()));
+        self.head_place(cx)
+    }
+
+    /// Where the changes that are not committed are in the graph. `None` when they are not there.
+    pub fn changes_place(&self, cx: &App) -> Option<Point<Pixels>> {
+        let place = self.place(cx);
+        let at = point(
+            place.bounds.left() + theme::LANE_WIDTH * 0.75,
+            place.bounds.top() + theme::row_height() * 0.5 - place.offset,
+        );
+        (place.first > 0 && place.bounds.contains(&at)).then_some(at)
+    }
+
+    /// Where the current commit is on the screen. `None` when it is not there.
+    pub fn head_place(&self, cx: &App) -> Option<Point<Pixels>> {
+        let head = self.repository.read(cx).refs()?.head.id()?;
+        self.node_at(head, cx)
+            .filter(|at| self.bounds.get().contains(at))
     }
 
     /// The graph answers to what was done.
     pub fn performed(&mut self, operation: &Operation, cx: &mut Context<Self>) {
-        if !session::settings(cx).motion {
+        if !motion::is_smooth(cx) {
             return;
         }
         match operation {
@@ -461,19 +543,20 @@ impl HistoryList {
     /// Commits that wait for a push run along their line, as long as somebody can see it.
     fn keep_pulse(&mut self, cx: &mut Context<Self>) {
         let ahead = self.repository.read(cx).divergence();
-        let is_needed =
-            ahead.is_some_and(|divergence| divergence.ahead > 0) && session::settings(cx).motion;
-        if !is_needed {
+        self.runs = ahead.is_some_and(|divergence| divergence.ahead > 0) && motion::is_smooth(cx);
+        if !self.runs && motion::level(cx) != Motion::Wild {
             self.pulse = None;
         } else if self.pulse.is_none() {
             self.pulse = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(PULSE).await;
                     let updated = this.update(cx, |this, cx| {
-                        let is_visible = motion::is_awake(cx)
-                            && graph::first_visible(&this.scroll, theme::row_height()) < MAX_TRAVEL;
-                        if is_visible {
+                        let is_near_top =
+                            graph::first_visible(&this.scroll, theme::row_height()) < MAX_TRAVEL;
+                        let is_wild = motion::level(cx) == Motion::Wild;
+                        if motion::is_awake(cx) && (is_near_top || is_wild) {
                             this.phase = (this.phase + 0.06) % 1.;
+                            this.flow = (this.flow + 0.012) % 1.;
                             cx.notify();
                         }
                     });
@@ -483,6 +566,11 @@ impl HistoryList {
                 }
             }));
         }
+    }
+
+    /// The lights that run along all branches, if they do.
+    fn flow(&self, cx: &App) -> Option<f32> {
+        (motion::level(cx) == Motion::Wild).then_some(self.flow)
     }
 
     /// Selects the commit and scrolls to it. Does nothing while it was not read yet.
@@ -583,7 +671,7 @@ impl HistoryList {
             })
         };
         if let Some(selected) = selected {
-            let from = self.mark(cx).filter(|_| session::settings(cx).motion);
+            let from = self.mark(cx).filter(|_| motion::is_on(cx));
             self.slide = from.map(|from| (from, Instant::now()));
             self.selected = Some(selected);
             self.announce(cx);
@@ -596,11 +684,41 @@ impl HistoryList {
                 self.last = Some(id);
             }
             cx.emit(HistoryEvent::Selected(selected));
+            if let Some(ix) = self.selected_ix(cx) {
+                self.read_ahead(ix, cx);
+            }
         }
         cx.notify();
     }
 
     /// The history row of list item `ix`.
+    /// The commits around list item `ix`, the nearest first. Whoever goes in one direction will
+    /// go on with that.
+    fn around(&self, ix: usize, cx: &App) -> Vec<ObjectId> {
+        let history = self.repository.read(cx).history();
+        let (above, below) = match self.leafed.map(|before| ix.cmp(&before)) {
+            Some(Ordering::Greater) => (AROUND / 4, AROUND * 3),
+            Some(Ordering::Less) => (AROUND * 3, AROUND / 4),
+            _ => (AROUND, AROUND),
+        };
+        let mut near: Vec<_> = (ix.saturating_sub(above)..=ix + below).collect();
+        near.sort_by_key(|other| other.abs_diff(ix));
+        near.into_iter()
+            .filter_map(|ix| Some(history.commit(self.row_at(ix, cx)?)?.id))
+            .collect()
+    }
+
+    /// Whoever is here will soon want to see what is next to it.
+    fn read_ahead(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let near = self.around(ix, cx);
+        self.leafed = Some(ix);
+        let is_open = matches!(self.selected, Some(Selection::Commit { .. }))
+            && self.selected_ix(cx) == Some(ix);
+        self.repository.update(cx, |repository, cx| {
+            repository.read_ahead(near, is_open, cx)
+        });
+    }
+
     fn row_at(&self, ix: usize, cx: &App) -> Option<usize> {
         match &self.matches {
             Some(matches) => matches.get(ix).copied(),
@@ -706,7 +824,8 @@ impl HistoryList {
                     uncommitted,
                     is_selected,
                     is_alone: is_filtered,
-                    phase: self.pulse.as_ref().map(|_| self.phase),
+                    phase: self.runs.then_some(self.phase),
+                    flow: self.flow(cx),
                     highlighted: (self.dimmed.1 > 0.).then_some(self.dimmed),
                     files: repository.size_of(commit.id),
                     drift: drift.clone(),
@@ -1215,8 +1334,9 @@ impl Render for HistoryList {
                             .child(motion::field(
                                 field,
                                 place.offset,
-                                self.mouse.filter(|_| session::settings(cx).motion),
+                                self.mouse.filter(|_| motion::is_smooth(cx)),
                                 waves.clone(),
+                                self.flow(cx),
                             ))
                             .children(mark.map(|row| {
                                 canvas(
@@ -1246,6 +1366,10 @@ impl Render for HistoryList {
                                 .track_scroll(&self.scroll)
                                 .size_full(),
                             )
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                let top = graph::first_visible(&this.scroll, theme::row_height());
+                                this.read_ahead(top + AROUND / 2, cx);
+                            }))
                             .child(motion::lights(waves, charge))
                             .when(is_empty, |list| {
                                 list.child(

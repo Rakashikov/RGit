@@ -5,15 +5,15 @@
 use std::{borrow::Cow, cell::RefCell, ops::Range, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, Background, FontFeatures, Hsla, Pixels, SharedString, TextRun, Window,
-    WindowBounds,
+    Anchor, App, Background, Bounds, DisplayId, FontFeatures, Hsla, Pixels, SharedString, TextRun,
+    Window, WindowBounds,
     component::{ActiveTheme as _, Theme, ThemeMode},
-    font, pattern_slash, px, rgb, rgba, size,
+    font, hsla, pattern_slash, point, px, rgb, rgba, size,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::syntax::Token;
+use crate::{state::WindowPlace, syntax::Token};
 
 pub const FONT: &str = "Geist";
 pub const REGULAR_FACE: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
@@ -80,6 +80,14 @@ pub const ENTRY: Pixels = px(12.);
 pub const FIELD_FADE: Pixels = px(90.);
 /// How far the ring around a new commit goes.
 pub const WAVE_RADIUS: Pixels = px(70.);
+/// The lights of the lively animations.
+pub const SPARK_RADIUS: Pixels = px(2.1);
+pub const SWEEP_WIDTH: Pixels = px(420.);
+pub const EDGE_DEPTH: Pixels = px(90.);
+pub const AURORA_RADIUS: Pixels = px(210.);
+/// How far one light on a branch is behind the other, and how long it is.
+pub const COMET_GAP: Pixels = px(230.);
+pub const COMET_LENGTH: Pixels = px(54.);
 /// The head of commits on their way to the server.
 pub const CHARGE_RADIUS: Pixels = px(2.5);
 /// From these distances between commits the overview has names, days and, below, bars.
@@ -369,6 +377,20 @@ pub fn branch(line: usize) -> Hsla {
     rgb(color).into()
 }
 
+/// The accent and the shades beside it, up to nearly white: for the light of the animations. It goes
+/// in a circle, 0 and 1 are the same.
+pub fn light(part: f32) -> Hsla {
+    let accent = look(|look| look.accent).color();
+    let (sin, cos) = (part * std::f32::consts::TAU).sin_cos();
+    let hue = (accent.h + 0.045 * sin).rem_euclid(1.);
+    hsla(
+        hue,
+        accent.s,
+        accent.l + 0.14 * cos.max(0.) - 0.08 * (-cos).max(0.),
+        1.,
+    )
+}
+
 /// The grid on the background.
 pub fn dot() -> Hsla {
     rgba(LINE).into()
@@ -402,8 +424,26 @@ pub fn code_width(text: &str, window: &Window, cx: &App) -> Pixels {
     line.width
 }
 
-pub fn window_bounds(cx: &App) -> WindowBounds {
-    WindowBounds::centered(None, size(px(1280.), px(800.)), cx)
+/// Where the window opens: where it was, if that screen is still there.
+pub fn window_bounds(place: Option<WindowPlace>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let known = place.and_then(|place| {
+        let bounds = Bounds {
+            origin: point(px(place.x), px(place.y)),
+            size: size(px(place.width.max(480.)), px(place.height.max(320.))),
+        };
+        let mut displays = cx.displays().into_iter();
+        let display = displays.find(|display| display.bounds().contains(&bounds.center()))?;
+        let bounds = if place.is_maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        Some((bounds, Some(display.id())))
+    });
+    known.unwrap_or_else(|| {
+        let size = size(px(1280.), px(800.));
+        (WindowBounds::centered(None, size, cx), None)
+    })
 }
 
 /// Loads the fonts and turns the component theme into RGit's.

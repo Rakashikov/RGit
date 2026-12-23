@@ -1,7 +1,7 @@
 //! The state of one open repository, shared by all views that show it.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,8 +10,8 @@ use std::{
 use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
-    Commit, Divergence, Error, Head, Journal, ObjectId, Operation, Outcome, PAGE_ROWS, Page,
-    Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
+    Commit, Content, Divergence, Error, FileDiff, Head, Journal, ObjectId, Operation, Outcome,
+    PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Unfinished,
 };
 
 use crate::actions::Scope;
@@ -20,6 +20,15 @@ use crate::actions::Scope;
 const READ_AHEAD: usize = 8;
 /// Reading how many files a commit has changed takes time, so only the newest are asked.
 const SIZED_COMMITS: usize = 5000;
+/// Unchanged lines around each change.
+pub const CONTEXT_LINES: u32 = 3;
+/// Commits are read before somebody comes to them, when one of the nearest is missing.
+const NEAREST: usize = 48;
+/// So many are read at once, and so many when somebody waits for the first.
+const TOGETHER: usize = 48;
+const URGENT: usize = 6;
+/// How much of them stays in memory: so many commits, and so many bytes.
+const KEPT: (usize, usize) = (600, 64 * 1024 * 1024);
 /// Work that is done sooner is not shown as running.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Entries of the command log. Older ones are forgotten.
@@ -74,6 +83,67 @@ pub struct Repository {
     /// Dropping it closes the channel, and the reader behind it stops within one page.
     reading: Option<Task<()>>,
     working: Option<Task<()>>,
+    ahead: Ahead,
+    uncommitted: Uncommitted,
+}
+
+/// The text of uncommitted files, read before somebody opens them. The files may have changed
+/// since: it is shown at once, and then checked.
+#[derive(Default)]
+struct Uncommitted {
+    known: HashMap<String, FileDiff>,
+    /// The state it was read for.
+    status: Status,
+    reading: Option<Task<()>>,
+}
+
+/// Commits that were read before they are needed.
+#[derive(Default)]
+struct Ahead {
+    known: HashMap<ObjectId, Arc<Content>>,
+    /// The oldest first.
+    order: VecDeque<ObjectId>,
+    size: usize,
+    /// These are read alone.
+    apart: HashSet<ObjectId>,
+    /// Where the user is now, the nearest first.
+    near: Vec<ObjectId>,
+    /// The first of them is on the screen.
+    is_open: bool,
+    /// These are being read now.
+    asked: HashSet<ObjectId>,
+    urgent: Option<Task<()>>,
+    reading: Option<Task<()>>,
+}
+
+impl Ahead {
+    fn keep(&mut self, content: Arc<Content>) {
+        let (id, size) = (content.details.id, content.size());
+        if self.known.insert(id, content).is_some() {
+            return;
+        }
+        self.order.push_back(id);
+        self.size += size;
+        while self.order.len() > KEPT.0 || (self.size > KEPT.1 && self.order.len() > 1) {
+            let oldest = self.order.pop_front();
+            if let Some(gone) = oldest.and_then(|id| self.known.remove(&id)) {
+                self.size -= gone.size();
+            }
+        }
+    }
+
+    /// What is missing among the nearest `within`, but no more than `most`.
+    fn wanted(&self, within: usize, most: usize) -> Vec<ObjectId> {
+        let near = self.near.iter().take(within);
+        near.filter(|id| self.is_missing(id) && !self.asked.contains(*id))
+            .take(most)
+            .copied()
+            .collect()
+    }
+
+    fn is_missing(&self, id: &ObjectId) -> bool {
+        !self.known.contains_key(id) && !self.apart.contains(id)
+    }
 }
 
 /// What stands beside the history: small lists that are always read together.
@@ -102,6 +172,8 @@ pub enum RepositoryEvent {
     HistoryReplaced,
     /// The working tree was looked at. Files can differ even when the list of them does not.
     StatusRead,
+    /// More commits or uncommitted files are in memory.
+    ContentRead,
     /// The change was made. `undoable` is false for what only the server knows, like a push.
     Performed {
         operation: Box<Operation>,
@@ -216,11 +288,11 @@ enum Update {
 }
 
 impl Repository {
-    pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, scope: Scope, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             path,
             refs: None,
-            scope: Scope::All,
+            scope,
             shown: None,
             labels: HashMap::new(),
             divergence: None,
@@ -248,6 +320,8 @@ impl Repository {
             is_troubled: false,
             reading: None,
             working: None,
+            ahead: Ahead::default(),
+            uncommitted: Uncommitted::default(),
         };
         this.refresh(cx);
         this
@@ -387,6 +461,117 @@ impl Repository {
         cx.background_spawn(async move { job(&Repo::discover(path)?) })
     }
 
+    /// A commit that has been read already.
+    pub fn content(&self, id: ObjectId) -> Option<&Arc<Content>> {
+        self.ahead.known.get(&id)
+    }
+
+    pub fn keep_content(&mut self, content: Content) {
+        self.ahead.keep(Arc::new(content));
+    }
+
+    /// Whether the commit is being read, or is next.
+    pub fn is_content_coming(&self, id: ObjectId) -> bool {
+        let ahead = &self.ahead;
+        let is_busy = ahead.urgent.is_some() || ahead.reading.is_some();
+        ahead.asked.contains(&id) || (is_busy && ahead.is_missing(&id) && ahead.near.contains(&id))
+    }
+
+    /// Reads the commits around the user, the nearest first. Starting Git takes longer than
+    /// reading, so it starts once for many of them.
+    /// `is_open` says that the first one is on the screen.
+    pub fn read_ahead(&mut self, near: Vec<ObjectId>, is_open: bool, cx: &mut Context<Self>) {
+        self.ahead.near = near;
+        self.ahead.is_open = is_open;
+        if is_open && self.ahead.urgent.is_none() {
+            // Somebody looks at this one already: it does not wait for all the others.
+            let first = self.ahead.wanted(1, 1);
+            if !first.is_empty() {
+                let few = self.ahead.wanted(NEAREST, URGENT);
+                self.ahead.urgent = Some(self.read_contents(few, true, cx));
+            }
+        }
+        if self.ahead.reading.is_none() && !self.ahead.wanted(NEAREST, 1).is_empty() {
+            let many = self.ahead.wanted(usize::MAX, TOGETHER);
+            self.ahead.reading = Some(self.read_contents(many, false, cx));
+        }
+    }
+
+    fn read_contents(
+        &mut self,
+        ids: Vec<ObjectId>,
+        is_urgent: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        self.ahead.asked.extend(&ids);
+        let asked = ids.clone();
+        let read = self.read(move |repo| repo.contents(&ids, CONTEXT_LINES), cx);
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                for id in &asked {
+                    this.ahead.asked.remove(id);
+                }
+                if is_urgent {
+                    this.ahead.urgent = None;
+                } else {
+                    this.ahead.reading = None;
+                }
+                match read {
+                    Ok(contents) => {
+                        this.ahead.apart.extend(contents.apart);
+                        for content in contents.read {
+                            this.keep_content(content);
+                        }
+                    }
+                    // One of them cannot be read. Alone it says why.
+                    Err(_) => this.ahead.apart.extend(asked),
+                }
+                // The user has gone on meanwhile.
+                let near = std::mem::take(&mut this.ahead.near);
+                this.read_ahead(near, this.ahead.is_open, cx);
+                cx.emit(RepositoryEvent::ContentRead);
+            });
+        })
+    }
+
+    /// How the uncommitted file looked the last time.
+    pub fn uncommitted(&self, path: &str) -> Option<&FileDiff> {
+        self.uncommitted.known.get(path)
+    }
+
+    /// The text of all uncommitted files is on its way.
+    pub fn is_uncommitted_coming(&self) -> bool {
+        self.uncommitted.reading.is_some()
+    }
+
+    pub fn keep_uncommitted(&mut self, path: String, diff: FileDiff) {
+        self.uncommitted.known.insert(path, diff);
+    }
+
+    fn read_uncommitted(&mut self, cx: &mut Context<Self>) {
+        if self.uncommitted.reading.is_some() || self.uncommitted.status == self.status {
+            return;
+        }
+        self.uncommitted.status = self.status.clone();
+        if self.status.is_clean() {
+            self.uncommitted.known.clear();
+            return;
+        }
+        let read = self.read(|repo| repo.working_diffs(CONTEXT_LINES), cx);
+        self.uncommitted.reading = Some(cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.uncommitted.reading = None;
+                // Whoever opens a file sees what is wrong.
+                this.uncommitted.known = read.unwrap_or_default().into_iter().collect();
+                // Something may have changed meanwhile.
+                this.read_uncommitted(cx);
+                cx.emit(RepositoryEvent::ContentRead);
+            });
+        }));
+    }
+
     /// Why the repository could not be opened.
     pub fn failure(&self) -> Option<&SharedString> {
         self.failure.as_ref()
@@ -483,6 +668,7 @@ impl Repository {
                         self.pending.clear();
                     }
                     self.distrusted = None;
+                    self.read_uncommitted(cx);
                     cx.emit(RepositoryEvent::StatusRead);
                 }
                 Update::Side(side) => {

@@ -74,7 +74,7 @@ pub struct ShowFile {
 #[action(namespace = rgit, no_json)]
 pub struct ShowOnly(pub Scope);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Scope {
     #[default]
     All,

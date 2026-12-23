@@ -43,6 +43,19 @@ therefore gets undo for free, and a test runs a chain of them back and forth.
 What undo cannot do is stated by `Risk` before the operation: discarded changes are gone, and what
 was pushed stays on the server.
 
+**RGit opens as it was left.** `session.rs` keeps the settings and, from `state.rs`, where the user was:
+the window, the panel sizes and for every repository the scope, the selection, the message that was begun
+and the decisions in conflicts. `Workspace::remember` gathers all that every two seconds and at the end, and
+writes in the background only what has changed. New state goes into `ProjectState`, with a view that can
+note and restore it; no view saves anything by itself. A value that cannot be read costs only itself.
+
+**What will be looked at next is already there.** Starting Git takes about 80 ms on Windows, far longer than
+the reading itself. So `Repository::read_ahead` reads the commits around the selected one with a single start
+(`Repo::contents`), further in the direction the user goes, and `FilePanel`, `DiffView` and the layers take them
+from memory in the same frame. Commits never change, so that is always right. Uncommitted files can change:
+their text is shown from memory and read again at once. Never start Git once per step of the user: holding a key
+would outrun it, and nothing would be shown at all.
+
 **One change at a time, but no lost clicks.** While files are being staged, whatever is asked for next
 waits in a queue. The boxes show the wish at once (`Repository::pending`) and Git confirms it with
 the next status. Everything else is ignored while a change runs.
@@ -97,6 +110,7 @@ Decisions of a file wait while another one is on the screen, for as long as the 
 | A panel | A module in `rgit` that observes `Repository`. It keeps only view state: selection, scroll, collapsed sections |
 | A service such as GitHub | `rgit-hosting`. It must not be needed to open a repository |
 | Motion | The curves and clocks in `rgit/src/motion.rs`. A view stops asking for frames when nothing moves |
+| A light for something that was done | A `Cue` in `rgit/src/effects.rs`, played where the event arrives |
 | A button, a field, a tab | `rgit/src/controls.rs`, so that sizes agree everywhere |
 
 Split a crate off when a part has its own state and lifecycle, not because a file is long.

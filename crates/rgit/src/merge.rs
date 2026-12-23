@@ -28,7 +28,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     relative, size, uniform_list,
 };
-use rgit_core::{Choice, Conflicts, Operation, Part, Progress, Side};
+use rgit_core::{Choice, Conflicts, Operation, Part, Progress, Seen, Side};
 
 use crate::{
     actions::{
@@ -44,7 +44,7 @@ use crate::{
     files::header,
     motion,
     repository::Repository,
-    session,
+    state::{Decisions, ProjectState},
     syntax::Language,
     theme,
 };
@@ -67,7 +67,7 @@ pub struct MergeView {
     found: Rc<Conflicts>,
     choices: Vec<Option<Choice>>,
     /// What was decided in other files, for as long as those stay as they are.
-    drafts: HashMap<String, (Rc<Conflicts>, Vec<Option<Choice>>)>,
+    drafts: HashMap<String, (Seen, Vec<Option<Choice>>)>,
     /// The conflict in the upper half.
     current: usize,
     versions: Versions,
@@ -159,19 +159,48 @@ impl MergeView {
         self.is_alone = is_alone;
     }
 
-    /// Whether there are answers that are not in any file yet, here or in a file seen before.
-    pub fn has_decisions(&self, cx: &App) -> bool {
-        let is_written = self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| *editor.read(cx).value() != *self.unedited);
-        let still_in_conflict = |path: &String| {
-            let mut files = self.repository.read(cx).status().files.iter();
-            files.any(|file| file.is_conflicted() && file.name() == *path)
+    /// Notes the answers that are not in any file yet, here or in a file seen before.
+    pub fn keep_in(&self, state: &mut ProjectState, cx: &App) {
+        state.has_narrow_conflicts = !self.is_wide;
+        let mut choices = self.choices.clone();
+        if let Some(editor) = &self.editor
+            && let text = editor.read(cx).value()
+            && *text != *self.unedited
+            && let Some(slot) = choices.get_mut(self.current)
+        {
+            *slot = Some(Choice::Text(text.to_string()));
+        }
+        let repository = self.repository.read(cx);
+        let is_open = |path: &String| {
+            let mut files = repository.status().files.iter();
+            repository.refs().is_none()
+                || files.any(|file| file.is_conflicted() && file.name() == *path)
         };
-        is_written
-            || self.choices.iter().any(Option::is_some)
-            || self.drafts.keys().any(still_in_conflict)
+        let here = self
+            .path
+            .iter()
+            .map(|path| (path, self.found.seen, choices.clone()));
+        let before = self.drafts.iter();
+        let before = before.map(|(path, (seen, choices))| (path, *seen, choices.clone()));
+        let decided = here
+            .chain(before)
+            .filter(|(path, _, choices)| choices.iter().any(Option::is_some) && is_open(path));
+        state.decisions = decided
+            .map(|(path, seen, choices)| Decisions {
+                file: path.clone(),
+                seen,
+                choices,
+            })
+            .collect();
+        state.decisions.sort_by(|a, b| a.file.cmp(&b.file));
+    }
+
+    pub fn restore(&mut self, state: ProjectState) {
+        self.is_wide = !state.has_narrow_conflicts;
+        let decisions = state.decisions.into_iter();
+        self.drafts = decisions
+            .map(|decided| (decided.file, (decided.seen, decided.choices)))
+            .collect();
     }
 
     pub fn choices(&self) -> &[Option<Choice>] {
@@ -191,7 +220,7 @@ impl MergeView {
         }
         if let Some(before) = self.path.take_if(|_| !is_same) {
             // Decisions wait here while another file is on the screen.
-            let decided = (self.found.clone(), std::mem::take(&mut self.choices));
+            let decided = (self.found.seen, std::mem::take(&mut self.choices));
             if decided.1.iter().any(Option::is_some) {
                 self.drafts.insert(before, decided);
             } else {
@@ -222,10 +251,15 @@ impl MergeView {
                     Ok(found) => {
                         let parts = found.parts.iter();
                         let conflicts = parts.filter(|part| matches!(part, Part::Conflict { .. }));
+                        let count = conflicts.count();
                         let draft = this.drafts.remove(&path);
                         this.choices = match draft {
-                            Some((before, choices)) if *before == found => choices,
-                            _ => vec![None; conflicts.count()],
+                            Some((seen, choices))
+                                if seen == found.seen && choices.len() == count =>
+                            {
+                                choices
+                            }
+                            _ => vec![None; count],
                         };
                         this.found = Rc::new(found);
                         this.failure = None;
@@ -241,7 +275,7 @@ impl MergeView {
                 this.is_new = !is_same;
                 this.arrived = None;
                 if this.is_new {
-                    let has_motion = session::settings(cx).motion;
+                    let has_motion = motion::is_on(cx);
                     this.opened = has_motion.then(Instant::now);
                     let at = this.aside.offset();
                     this.aside.set_offset(point(Pixels::ZERO, at.y));
@@ -346,7 +380,7 @@ impl MergeView {
     }
 
     pub fn choose(&mut self, choice: Option<Choice>, cx: &mut Context<Self>) {
-        if session::settings(cx).motion && choice.is_some() {
+        if motion::is_on(cx) && choice.is_some() {
             self.arrived = Some((self.current, Instant::now()));
         }
         if let Some(slot) = self.choices.get_mut(self.current) {

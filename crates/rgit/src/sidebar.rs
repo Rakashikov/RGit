@@ -36,7 +36,9 @@ use crate::{
     hosting::Requests,
     motion,
     repository::Repository,
-    session, theme,
+    session,
+    state::ProjectState,
+    theme,
 };
 
 const TURN: Duration = Duration::from_millis(200);
@@ -206,6 +208,16 @@ impl Sidebar {
         };
         this.rebuild(cx);
         this
+    }
+
+    pub fn collapsed(&self) -> impl Iterator<Item = String> {
+        self.collapsed.iter().map(ToString::to_string)
+    }
+
+    pub fn restore(&mut self, state: &ProjectState, cx: &mut Context<Self>) {
+        let collapsed = state.collapsed.iter();
+        self.collapsed = collapsed.map(SharedString::from).collect();
+        self.rebuild(cx);
     }
 
     pub fn set_on_changes(&mut self, is_on_changes: bool) {
@@ -379,7 +391,7 @@ impl Sidebar {
         let before = self.items.len();
         self.rebuild(cx);
         let now = self.items.len();
-        self.turning = session::settings(cx).motion.then(|| Turning {
+        self.turning = motion::is_on(cx).then(|| Turning {
             key: key.clone(),
             since: Instant::now(),
             added: now.saturating_sub(before),

@@ -44,6 +44,7 @@ use crate::{
     controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
+    effects::{self, Effects},
     hosting,
     logo::logo,
     motion, palette,
@@ -51,8 +52,12 @@ use crate::{
     repository::{self, folder_name},
     session, settings,
     start::{Start, commits},
+    state::WindowPlace,
     theme, time, update,
 };
+
+/// How often is noted how everything looks.
+const REMEMBER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// So many closed tabs can be opened again.
 const CLOSED_TABS: usize = 20;
@@ -67,8 +72,12 @@ pub struct Workspace {
     menu_bar: Entity<AppMenuBar>,
     /// The mark of the open tab, and the page that comes in under it.
     slider: motion::Slider,
+    effects: Entity<Effects>,
     focus: FocusHandle,
+    /// Where the window is, when it is not maximized.
+    place: WindowPlace,
     _fetching: Task<()>,
+    _remembering: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,6 +121,16 @@ impl Workspace {
                     this.look_around(cx);
                 }
             }),
+            cx.observe_window_bounds(window, |this, window, _| {
+                this.place = window.window_bounds().into();
+            }),
+            // The window can go alone, or with the whole program.
+            cx.on_release(|this, cx| this.remember(cx)),
+            cx.on_app_quit(|this, cx| {
+                this.remember(cx);
+                session::flush(cx);
+                async {}
+            }),
             cx.observe_keystrokes(|_, _, _, cx| motion::touch(cx)),
             // The panel with the focus has gone, with a page or a dialog: shortcuts would go nowhere.
             cx.on_focus_lost(window, |this, window, cx| {
@@ -129,22 +148,36 @@ impl Workspace {
                 }
             }
         });
+        let remembering = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REMEMBER).await;
+                if this.update(cx, |this, cx| this.remember(cx)).is_err() {
+                    return;
+                }
+            }
+        });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
             tabs: Vec::new(),
             active: None,
-            closed: Vec::new(),
+            closed: session::session(cx).closed.clone(),
             shows_panels: false,
             start: cx.new(|cx| Start::new(window, cx)),
             slider: motion::Slider::default(),
+            effects: Effects::install(cx),
             menu_bar: AppMenuBar::new(cx),
             focus,
+            place: window.window_bounds().into(),
             _fetching: fetching,
+            _remembering: remembering,
             _subscriptions: subscriptions,
         };
         for path in paths {
             this.open(path, window, cx);
+        }
+        if this.tabs.is_empty() {
+            this.start.update(cx, |start, cx| start.opened(cx));
         }
         if let Some((version, page)) = update::news(cx) {
             window.defer(cx, move |window, cx| {
@@ -220,6 +253,9 @@ impl Workspace {
 
     fn activate(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.filter(|ix| *ix < self.tabs.len());
+        let is_on_start = self.active.is_none();
+        self.effects
+            .update(cx, |effects, _| effects.set_on_start(is_on_start));
         for (ix, tab) in self.tabs.iter().enumerate() {
             let is_on_screen = self.active == Some(ix);
             tab.project
@@ -238,11 +274,34 @@ impl Workspace {
             None => {
                 self.focus.focus(window, cx);
                 window.set_window_title("RGit");
-                self.start.update(cx, |start, cx| start.refresh(cx));
+                self.start.update(cx, |start, cx| {
+                    start.opened(cx);
+                    start.refresh(cx);
+                });
             }
         }
         self.save(cx);
         cx.notify();
+    }
+
+    /// Notes how everything looks. Looking around now and then costs less than telling about
+    /// every single change, and a crash takes no more than the last moment along.
+    fn remember(&self, cx: &mut App) {
+        let projects = self.tabs.iter();
+        let projects: Vec<_> = projects.map(|tab| tab.project.read(cx).state(cx)).collect();
+        let source = self.start.read(cx).source_to_keep();
+        let sizes = controls::sizes(cx);
+        session::note(cx, |session| {
+            session.window = Some(self.place);
+            session.panels.extend(sizes);
+            session.closed.clone_from(&self.closed);
+            if let Some(source) = source {
+                session.source = source;
+            }
+            for project in projects {
+                session.keep(project);
+            }
+        });
     }
 
     /// Remembers the tabs for the next start.
@@ -256,29 +315,14 @@ impl Workspace {
     }
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(ix) {
-            self.close_tabs(vec![tab.path.clone()], window, cx);
+        if let Some(path) = self.tabs.get(ix).map(|tab| tab.path.clone()) {
+            self.remove_tabs(&[path], window, cx);
         }
     }
 
-    /// Asks first when something would go that is only on the screen.
-    fn close_tabs(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let closing = self.tabs.iter().filter(|tab| paths.contains(&tab.path));
-        let Some(lost) = lost(closing, cx) else {
-            return self.remove_tabs(&paths, window, cx);
-        };
-        let title = match &*paths {
-            [path] => format!("Close {}", folder_name(path)),
-            paths => format!("Close {} tabs", paths.len()),
-        };
-        let view = cx.entity();
-        let close = move |window: &mut Window, cx: &mut App| {
-            view.update(cx, |this, cx| this.remove_tabs(&paths, window, cx));
-        };
-        dialogs::confirm_text(title, lost.into(), true, close, window, cx);
-    }
-
+    /// Nothing is lost: a repository opens again as it was left, with the message begun in it.
     fn remove_tabs(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
         let shown = self.active.and_then(|ix| self.tabs.get(ix));
         let shown = shown.map(|tab| tab.path.clone());
         self.tabs.retain(|tab| !paths.contains(&tab.path));
@@ -671,11 +715,10 @@ impl Workspace {
             let note = Notification::warning(format!("Wait until this is done: {title}"));
             return window.push_notification(note, cx);
         }
-        let Some(lost) = lost(&self.tabs, cx) else {
-            return restart(window, cx);
-        };
-        let title = "Restart RGit".to_owned();
-        dialogs::confirm_text(title, lost.into(), true, restart, window, cx);
+        // The next one may start before this one has quite ended.
+        self.remember(cx);
+        session::flush(cx);
+        restart(window, cx);
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -773,8 +816,8 @@ impl Workspace {
                         PopupMenuItem::new("Close Others").on_click(move |_, window, cx| {
                             others.update(cx, |this, cx| {
                                 let paths = this.tabs.iter().map(|tab| tab.path.clone());
-                                let paths = paths.filter(|path| *path != kept).collect();
-                                this.close_tabs(paths, window, cx);
+                                let paths: Vec<_> = paths.filter(|path| *path != kept).collect();
+                                this.remove_tabs(&paths, window, cx);
                             });
                         }),
                     )
@@ -973,22 +1016,6 @@ impl Workspace {
     }
 }
 
-/// What is only on the screen and goes with these tabs.
-fn lost<'a>(tabs: impl IntoIterator<Item = &'a Tab>, cx: &App) -> Option<&'static str> {
-    let (mut messages, mut choices) = (false, false);
-    for tab in tabs {
-        let project = tab.project.read(cx);
-        messages |= project.files().read(cx).has_draft(cx);
-        choices |= project.merge().read(cx).has_decisions(cx);
-    }
-    match (messages, choices) {
-        (false, false) => None,
-        (true, false) => Some("The commit message you have begun will be lost."),
-        (false, true) => Some("The decisions in the open conflict will be lost."),
-        (true, true) => Some("The commit message and the decisions in the conflict will be lost."),
-    }
-}
-
 /// Registers actions that only the active repository can answer.
 macro_rules! forward {
     ($root:expr, $cx:expr, { $($action:ty => $act:expr),+ $(,)? }) => {
@@ -1030,6 +1057,8 @@ impl Render for Workspace {
             .font_features(theme::plain_letters())
             .key_context(CONTEXT)
             .on_mouse_move(|_, _, cx| motion::touch(cx))
+            .capture_any_mouse_down(|event, _, cx| effects::click(event.position, cx))
+            .children(self.effects.read(cx).aurora(cx))
             .on_action(cx.listener(|_, _: &OpenRepository, window, cx| {
                 Self::choose_folder("Open", window, cx, |this, path, window, cx| {
                     this.open(path, window, cx);
@@ -1226,6 +1255,7 @@ impl Render for Workspace {
             div().flex_1().min_h_0().child(self.render_page(cx)),
         )
         .child(self.render_status(cx))
+        .child(self.effects.clone())
     }
 }
 

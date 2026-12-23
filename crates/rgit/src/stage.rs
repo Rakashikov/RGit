@@ -21,9 +21,10 @@ use rgit_core::{Comparison, FileDiff, LineKind};
 
 use crate::{
     files::{FilePanel, Row, Staged, header, render_counts, total},
-    graph, motion,
+    graph,
+    motion::{self, Motion},
     repository::Repository,
-    session, theme,
+    theme,
 };
 
 /// New files whose lines are looked up. Any more than that nobody scrolls through.
@@ -122,7 +123,7 @@ impl Stage {
                 cx.background_executor().timer(BREATH).await;
                 let updated = this.update(cx, |this: &mut Self, cx| {
                     let is_seen = motion::is_awake(cx) && !this.rows.is_empty();
-                    if is_seen && session::settings(cx).motion {
+                    if is_seen && motion::is_smooth(cx) {
                         this.breathed += BREATH;
                         cx.notify();
                     }
@@ -198,8 +199,15 @@ impl Stage {
             .take(MAX_READ)
             .map(|row| row.path.clone())
             .collect();
+        let content = match comparison {
+            Comparison::Commit(id) => self.repository.read(cx).content(id).cloned(),
+            _ => None,
+        };
         let read = self.repository.read(cx).read(
             move |repo| {
+                if let Some(content) = content {
+                    return Ok(content.sketch());
+                }
                 let mut files = repo.sketch(comparison, usize::MAX)?;
                 files.extend(untracked.into_iter().map(|path| {
                     let diff = repo.sketch_untracked(&path);
@@ -324,6 +332,7 @@ impl Stage {
             let rows = self.rows.get(visible.clone()).unwrap_or_default();
             visible.clone().zip(rows)
         };
+        let level = motion::level(cx);
         let layers = rows().map(|(ix, row)| {
             let marks = self
                 .layers
@@ -331,6 +340,14 @@ impl Stage {
                 .find(|layer| layer.path == row.path)
                 .map(|layer| layer.marks.clone())
                 .unwrap_or_default();
+            #[expect(clippy::cast_precision_loss, reason = "a number of layers")]
+            let place = ix as f32 * 0.6 - self.breathed.as_secs_f32() * 1.6;
+            // A light goes through the stack, from the first layer to the last.
+            let shine = if level == Motion::Wild {
+                place.sin().max(0.).powi(8)
+            } else {
+                0.
+            };
             let color = if row.is_conflicted() {
                 colors.danger
             } else {
@@ -344,6 +361,7 @@ impl Stage {
                 forward: self.forward.get(&row.path).copied().unwrap_or_default(),
                 written: self.written,
                 is_dashed: row.staged == Staged::No,
+                shine: shine * unfolded,
             }
         });
         // From the lowest to the highest, so that the upper ones cover the lower ones.
@@ -351,7 +369,7 @@ impl Stage {
         sheets.reverse();
         let (added, removed) = (colors.success, colors.danger);
         let (line, background) = (colors.input, colors.background);
-        let tilt = if session::settings(cx).motion {
+        let tilt = if motion::is_smooth(cx) {
             (self.breathed.as_secs_f32() * 0.5).sin() * 0.04 + self.lean * 0.12
         } else {
             0.
@@ -445,6 +463,8 @@ struct Sheet {
     forward: f32,
     written: f32,
     is_dashed: bool,
+    /// How much of the wandering light is on it.
+    shine: f32,
 }
 
 /// A square seen from above at an angle, so it becomes a rhombus.
@@ -478,6 +498,12 @@ impl Sheet {
         face.add_polygon(&corners, true);
         let light = 0.07 + 0.15 * self.forward;
         graph::paint(window, face, self.color.opacity(light));
+        if self.shine > 0.01 {
+            let mut face = PathBuilder::fill();
+            face.add_polygon(&corners, true);
+            let light = theme::light(0.5 + self.shine * 0.4);
+            graph::paint(window, face, light.opacity(0.22 * self.shine));
+        }
 
         let count = self.marks.len();
         for (ix, mark) in self.marks.iter().enumerate() {

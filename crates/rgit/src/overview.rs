@@ -22,9 +22,10 @@ use crate::{
     actions::{Dismiss, OpenSelected, SelectNext, SelectPrevious},
     controls::{self, OnPick},
     files::files,
+    motion,
     panorama::{self, ListPlace, Look, Mode, View},
     repository::Repository,
-    session, theme, time,
+    theme, time,
 };
 
 /// How long the list needs to become the picture, and back.
@@ -166,7 +167,7 @@ impl Overview {
 
     fn go(&mut self, view: View, cx: &mut Context<Self>) {
         self.target = view.clamped(self.count(cx), self.picture.get());
-        if !session::settings(cx).motion {
+        if !motion::is_on(cx) {
             self.view = self.target;
         }
         cx.notify();
@@ -324,7 +325,7 @@ impl Overview {
         let passed = self.drawn.elapsed().min(Duration::from_millis(50));
         let passed = passed.as_secs_f32();
         self.drawn = Instant::now();
-        let has_motion = session::settings(cx).motion;
+        let has_motion = motion::is_on(cx);
         self.opened = match (has_motion, self.is_open) {
             (true, true) => (self.opened + passed / OPEN).min(1.),
             (true, false) => (self.opened - passed / CLOSE).max(0.),
