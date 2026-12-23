@@ -36,8 +36,8 @@ use rgit_core::{
 
 use crate::{
     actions::{
-        Copy, Dismiss, FoldItem, NewerCommit, OlderCommit, OpenSelected, Perform, SelectNext,
-        SelectPrevious, UnfoldItem,
+        Copy, Dismiss, FoldItem, GoBack, GoForward, NewerCommit, OlderCommit, OpenSelected,
+        Perform, SelectNext, SelectPrevious, UnfoldItem,
     },
     controls,
     diff::{DiffEvent, DiffView, FileView, Target},
@@ -86,6 +86,8 @@ pub struct Explorer {
     problem: Option<SharedString>,
     /// Behind another page it does not read.
     is_open: bool,
+    /// Whether there is a place to go back to, and one to go forward.
+    ways: (bool, bool),
     focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     list_scroll: UniformListScrollHandle,
@@ -111,6 +113,13 @@ pub enum ExplorerEvent {
     /// To the commit above or below in the graph.
     Step {
         is_newer: bool,
+    },
+    /// To a line of a file in a commit, from this line.
+    Go {
+        commit: ObjectId,
+        path: String,
+        line: u32,
+        from: u32,
     },
     Close,
 }
@@ -144,6 +153,17 @@ impl Explorer {
                 }
                 DiffEvent::OpenFolder(path) => this.open(path, cx),
                 DiffEvent::Save => this.save(this.path.clone(), window, cx),
+                DiffEvent::Go {
+                    commit,
+                    path,
+                    line,
+                    from,
+                } => cx.emit(ExplorerEvent::Go {
+                    commit: *commit,
+                    path: path.clone(),
+                    line: *line,
+                    from: *from,
+                }),
                 DiffEvent::MakeRoom => {}
             }),
         ];
@@ -167,6 +187,7 @@ impl Explorer {
             entrance: motion::Entrance::default(),
             problem: None,
             is_open: false,
+            ways: (false, false),
             focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
@@ -230,6 +251,8 @@ impl Explorer {
         if self.commit != commit {
             self.commit = commit;
             self.reading = None;
+            self.problem = None;
+            cx.notify();
             self.read(cx);
         }
     }
@@ -264,6 +287,10 @@ impl Explorer {
 
     fn arrived(&mut self, details: Details, tree: Option<Tree>, cx: &mut Context<Self>) {
         let is_first = self.details.is_none();
+        if is_first {
+            // Later ones are read when a name is asked for: only their new files are new then.
+            self.repository.read(cx).prepare_names(details.id, cx);
+        }
         self.problem = None;
         self.details = Some(details);
         self.changes_of = None;
@@ -274,7 +301,7 @@ impl Explorer {
             // Positions in the old tree mean nothing in this one.
             self.rows = Rc::default();
             self.listing.rows.clear();
-            if self.is_filtered {
+            if self.is_filtered || self.searching.is_some() {
                 self.search(false, cx);
             }
         }
@@ -322,6 +349,13 @@ impl Explorer {
     fn unfold_to(&mut self, path: &str) {
         for (at, _) in path.match_indices('/') {
             self.unfolded.insert(path[..at].to_owned());
+        }
+    }
+
+    pub fn set_ways(&mut self, ways: (bool, bool), cx: &mut Context<Self>) {
+        if self.ways != ways {
+            self.ways = ways;
+            cx.notify();
         }
     }
 
@@ -427,6 +461,7 @@ impl Explorer {
         self.searching = Some(cx.spawn(async move |this, cx| {
             let found = found.await;
             let _ = this.update(cx, |this, cx| {
+                this.searching = None;
                 this.is_filtered = true;
                 this.rows = Rc::new(found);
                 if starts_over {
@@ -526,6 +561,20 @@ impl Explorer {
         }
         let is_unfolded = self.unfolded.contains(&self.path);
         self.set_unfolded(&self.path.clone(), !is_unfolded, cx);
+    }
+
+    /// Goes to a file that somebody has jumped to. The tree shows where it is.
+    pub fn jump(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let is_filtered = self.is_filtered && self.searching.is_none();
+        let is_found = is_filtered && self.rows().contains(&path);
+        if !is_found && !self.filter.read(cx).value().is_empty() {
+            self.filter
+                .update(cx, |filter, cx| filter.set_value("", window, cx));
+            self.is_filtered = false;
+            // One that is still looking would bring the filter back.
+            self.searching = None;
+        }
+        self.open(path, cx);
     }
 
     fn leave_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,6 +747,26 @@ impl Explorer {
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ExplorerEvent::Step { is_newer })))
         };
         header(cx)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .child(
+                        controls::icon("go back")
+                            .icon(IconName::ArrowLeft)
+                            .disabled(!self.ways.0)
+                            .tooltip_with_action("Back", &GoBack, Some(KEYS))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
+                    )
+                    .child(
+                        controls::icon("go forward")
+                            .icon(IconName::ArrowRight)
+                            .disabled(!self.ways.1)
+                            .tooltip_with_action("Forward", &GoForward, Some(KEYS))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(GoForward), cx);
+                            }),
+                    ),
+            )
             .child(self.render_places(cx))
             .children(about)
             .when(self.details.is_none(), |header| {
@@ -848,7 +917,7 @@ impl Explorer {
                             }),
                     )
                     .child(self.render_change(node, cx));
-                Some(self.with_menu(row, node, cx))
+                Some(self.with_menu(row, node, true, cx))
             })
             .collect()
     }
@@ -878,6 +947,7 @@ impl Explorer {
         &self,
         row: impl ParentElement + Styled + StatefulInteractiveElement + IntoElement + 'static,
         node: &Node,
+        selects: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let Some(commit) = self.commit() else {
@@ -890,11 +960,14 @@ impl Explorer {
             MouseButton::Right,
             cx.listener({
                 let path = path.clone();
-                // The menu is about what is selected, so the row under it is.
+                // The menu is about what is selected, so the row under it is. In the list of a
+                // folder that would lead into the row, away from under the menu.
                 move |this, _, window, cx| {
                     this.focus.focus(window, cx);
-                    this.path.clone_from(&path);
-                    this.show_path(cx);
+                    if selects {
+                        this.path.clone_from(&path);
+                        this.show_path(cx);
+                    }
                 }
             }),
         )
@@ -1044,7 +1117,7 @@ impl Explorer {
                             .children(last.map(|last| time::age(last.time, now))),
                     )
                     .child(dim().w(theme::SIZE_WIDTH).text_right().children(size));
-                Some(self.with_menu(row, node, cx))
+                Some(self.with_menu(row, node, false, cx))
             })
             .collect()
     }

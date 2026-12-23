@@ -10,12 +10,13 @@ rgit         windows, views, actions, theme        what the user sees
 rgit-core    Repo, Operation, Risk, Step, Journal  what can be done to a repository
   |
 rgit-graph   Layout, Rows                          where commits and lines are
+rgit-symbols Symbols, Outline                      what a name in the code stands for
 
 rgit-hosting Service, Client                       GitHub, GitLab and others; only rgit uses it
 rgit-update  Updater, Note, Ready                  new versions of RGit itself; only rgit uses it
 ```
 
-Dependencies point down only. `rgit-core` runs without a window, `rgit-graph` without Git.
+Dependencies point down only. `rgit-core` runs without a window, `rgit-graph` and `rgit-symbols` without Git.
 `crates/rgit/tests/architecture.rs` checks these borders, so they do not depend on discipline.
 
 ## A change, from click to undo
@@ -114,6 +115,20 @@ gix walk -> Layout -> Page (512 rows) -> channel -> History -> visible rows -> c
   stops within one page. There are no flags or generation counters to forget.
 - **The old answer stays** until the first page of the new one is there: no flicker, no spinner.
 - **Equal `Refs` mean an equal graph**, so coming back to the window rereads only names and files.
+
+## A name, from the code to its definition
+
+`rgit-symbols` reads code without compiling it: a lexer for each family of languages, and an `Outline` of what a file
+defines, extends and imports. `Symbols` joins the outlines of a commit and answers what a name at a place stands for: a
+local variable, the type an import names, or a member of the class its object has, also an inherited one. What it cannot
+know it does not guess: several candidates are all offered, the most likely first.
+
+`Repo::index` reads the files of a commit on several threads. Outlines are kept by the id of the content, so another
+commit only costs the files that differ. `Repo::meaning` takes the line from the version on the screen, also a removed or an
+uncommitted one, and `Repo::usages` lets `git grep` find the word and asks for the meaning of every match.
+
+In the window `diff/links.rs` turns the word under the mouse into a link while Ctrl is held. One question is on its way at a time.
+A jump is `DiffEvent::Go`; `Project` opens the file in the explorer and remembers the way in a `Trail`.
 
 ## A conflict, from Git to the result
 

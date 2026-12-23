@@ -12,6 +12,83 @@ const PRINTED: usize = 2 << 20;
 /// The end of what was said, for the command history.
 const TAIL: usize = 4096;
 
+/// The commands of Git that people type, and all that are told apart here.
+const BUILT_IN: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "commit-tree",
+    "config",
+    "describe",
+    "diff",
+    "difftool",
+    "fetch",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "help",
+    "init",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "mergetool",
+    "mv",
+    "notes",
+    "prune",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "update-ref",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
 /// A line of commands: one, or several with `&&` between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Typed {
@@ -160,7 +237,8 @@ fn command(words: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
-/// Whether one of the options is there, before `--`. Short ones may be joined, like `-fd`.
+/// Whether one of the options is there, before `--`. Short ones may be joined, like `-fd`. After
+/// `-b`, `-c`, `-o` and `-s` follows the name of something.
 fn has(args: &[String], options: &[&str]) -> bool {
     let args = args.iter().take_while(|arg| *arg != "--");
     let mut args = args.filter(|arg| arg.starts_with('-'));
@@ -176,7 +254,8 @@ fn has(args: &[String], options: &[&str]) -> bool {
                 }
                 None => {
                     let letter = option.trim_start_matches('-');
-                    !arg.starts_with("--") && arg.contains(letter)
+                    let letters = arg.split(['b', 'B', 'c', 'C', 'o', 's']).next();
+                    !arg.starts_with("--") && letters.is_some_and(|all| all.contains(letter))
                 }
             })
     })
@@ -200,7 +279,16 @@ fn asks(words: &[String]) -> Option<&'static str> {
         {
             Some(patch)
         }
-        "rebase" if has(args, &["-i", "--interactive", "--edit-todo"]) => {
+        // In `-Xtheirs` the `i` belongs to the name of a strategy.
+        "rebase"
+            if has(args, &["--interactive", "--edit-todo"])
+                || args.iter().any(|arg| {
+                    let letters = arg.split(['X', 'x', 's', 'C', 'S']).next();
+                    !arg.starts_with("--")
+                        && arg.starts_with('-')
+                        && letters.is_some_and(|all| all.contains('i'))
+                }) =>
+        {
             Some("Use “Rearrange commits” in the menu of a commit.")
         }
         "clean" if has(args, &["-i", "--interactive"]) => {
@@ -240,7 +328,10 @@ fn loss(words: &[String]) -> Option<&'static str> {
         "stash" if first == "drop" || first == "clear" => {
             Some("Stashed changes will be gone. Undo brings them back.")
         }
-        "push" if has(args, &["-d", "--delete", "--mirror", "--prune"]) => {
+        "push"
+            if has(args, &["-d", "--delete", "--mirror", "--prune"])
+                || args.iter().any(|arg| arg.len() > 1 && arg.starts_with(':')) =>
+        {
             Some("Branches or tags will disappear for everybody who uses this server.")
         }
         "push"
@@ -248,6 +339,9 @@ fn loss(words: &[String]) -> Option<&'static str> {
                 || args.iter().any(|arg| arg.starts_with('+')) =>
         {
             Some("Commits on the server will be replaced.")
+        }
+        "worktree" if first == "remove" && has(args, &["-f", "--force"]) => {
+            Some("Uncommitted changes in that worktree will be deleted for good.")
         }
         "reflog" if first == "expire" || first == "delete" => {
             Some("Commits without a branch will not be found any more.")
@@ -414,6 +508,10 @@ impl Repo {
     /// What an alias stands for. `None` when it is none.
     fn without_alias(&self, words: &[String]) -> Option<Vec<String>> {
         let (name, args) = command(words)?;
+        // Git does not let an alias replace one of its own commands.
+        if BUILT_IN.contains(&name) {
+            return None;
+        }
         let value = GitCommand::new(["config", "--get", &format!("alias.{name}")]);
         let value = value.run(&self.root()).ok()?;
         let value = String::from_utf8_lossy(&value);
@@ -487,6 +585,9 @@ mod tests {
             assert_eq!(Typed::parse(line), Err(Refusal::Empty), "{line}");
         }
         assert_eq!(Typed::parse("commit -m \"x"), Err(Refusal::Unclosed));
+        for line in ["rebase -Xtheirs main", "rebase --autostash main"] {
+            assert!(Typed::parse(line).is_ok(), "{line}");
+        }
     }
 
     #[test]
@@ -501,6 +602,8 @@ mod tests {
             "push --force-with-lease=main",
             "push origin +main",
             "push origin --delete x",
+            "push origin :x",
+            "worktree remove --force ../x",
             "stash drop",
             "-C . reset --hard",
             "status && stash clear",
@@ -515,6 +618,8 @@ mod tests {
             "restore --staged a",
             "push",
             "push --follow-tags",
+            "push origin :",
+            "worktree remove ../x",
             "stash",
             "commit -m '--hard'",
             "log --format=%h",

@@ -128,6 +128,7 @@ fn there_and_back(f: &Fixture, operations: &[Operation]) {
                 }
                 Outcome::Done(None) => false,
                 Outcome::Paused { said, .. } => panic!("{said}"),
+                Outcome::Failed { error, .. } => panic!("{error}"),
             }),
             Ok(true)
         ) {

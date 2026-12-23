@@ -32,6 +32,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Rewrite history.** Reorder, squash, reword and drop commits.
 - **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
 - **Browse any commit.** All its files in a tree: search by name, read, compare, blame, and go through time commit by commit.
+- **Follow the code.** Ctrl and a click on a class, method or variable lead to its definition in the same commit, and from a
+  definition to everything that uses it. PHP, JavaScript, TypeScript, Vue, Java, Kotlin, C#, Go, Rust, Python, Ruby, C and others.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
@@ -78,6 +80,9 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |
 | `A` | Highlight the author of the selected commit |
 | `Alt+Down` / `Alt+Up` | Next / previous commit of that author |
+| `Ctrl` + click, `F12` | To the definition of the name under the mouse |
+| `Alt+F7` | Everything that uses it |
+| `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Back and forward |
 | `Ctrl+Shift+G` / `Ctrl+Shift+E` / `Ctrl+Shift+M` | The screens: Git / Files / Summary |
 | `G` | Overview |
 | `E` | All files of the commit, and back |
@@ -110,6 +115,7 @@ just test    # only the tests
 | `crates/rgit` | The window |
 | `crates/rgit-core` | Reads repositories, changes them and takes changes back |
 | `crates/rgit-graph` | Turns commits into lanes and lines |
+| `crates/rgit-symbols` | Finds what a name in the code stands for |
 | `crates/rgit-hosting` | GitHub, GitLab and other services |
 | `crates/rgit-update` | Finds, checks and installs new versions |
 

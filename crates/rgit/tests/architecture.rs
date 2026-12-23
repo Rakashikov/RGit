@@ -53,8 +53,9 @@ fn the_engine_does_not_know_the_interface() {
 }
 
 #[test]
-fn the_graph_depends_on_nothing() {
+fn what_only_computes_depends_on_nothing() {
     assert_eq!(dependencies("rgit-graph").trim(), "");
+    assert_eq!(dependencies("rgit-symbols").trim(), "");
 }
 
 #[test]

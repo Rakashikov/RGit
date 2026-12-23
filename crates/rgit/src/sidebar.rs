@@ -758,7 +758,6 @@ struct MenuContext {
 
 type Menu = gpui_kit::component::menu::PopupMenu;
 
-/// What can be done with a stash, here and in the history.
 /// In every menu of a commit, or of something that stands for one.
 pub fn browse_menu(menu: Menu, id: ObjectId) -> Menu {
     let browse = Browse {
@@ -768,6 +767,7 @@ pub fn browse_menu(menu: Menu, id: ObjectId) -> Menu {
     menu.menu("Browse Files", Box::new(browse))
 }
 
+/// What can be done with a stash, here and in the history.
 pub fn stash_menu(menu: Menu, id: ObjectId, index: usize) -> Menu {
     let apply = |drop| Box::new(Perform(Operation::ApplyStash { index, id, drop }));
     let menu = menu

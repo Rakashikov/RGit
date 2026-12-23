@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     actions::{
-        CopySelection, LIST, NextChange, Perform, PreviousChange, SelectNext, SelectPrevious,
-        ToggleFile,
+        CopySelection, FindUsages, GoToDefinition, LIST, NextChange, Perform, PreviousChange,
+        SelectNext, SelectPrevious, ToggleFile,
     },
     controls::{self, OnPick},
     explorer,
@@ -56,6 +56,10 @@ use crate::{
 const FLASH: Duration = Duration::from_millis(620);
 /// Lines that come in one after another when a file is opened. The rest is just there.
 const ENTERING: usize = 34;
+
+mod links;
+
+use links::{Code, Links};
 
 pub struct DiffView {
     repository: Entity<Repository>,
@@ -89,6 +93,7 @@ pub struct DiffView {
     is_browsing: bool,
     /// Lines of the whole file that its commit has written.
     added: Rc<HashSet<u32>>,
+    links: Links,
     _subscription: Subscription,
 }
 
@@ -119,6 +124,13 @@ pub enum DiffEvent {
     OpenFolder(String),
     /// The file on the screen should be saved somewhere.
     Save,
+    /// To a line of a file in a commit, from this line.
+    Go {
+        commit: ObjectId,
+        path: String,
+        line: u32,
+        from: u32,
+    },
     /// The history should come back beside the file.
     MakeRoom,
 }
@@ -434,6 +446,7 @@ impl DiffView {
             is_waiting: false,
             is_browsing: false,
             added: Rc::default(),
+            links: Links::default(),
             _subscription: subscription,
         }
     }
@@ -678,6 +691,7 @@ impl DiffView {
             self.view = self.usual();
             return self.read(cx);
         }
+        let is_same = self.shown == self.target;
         self.shown.clone_from(&self.target);
         if std::mem::take(&mut self.starts_over) {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -686,13 +700,18 @@ impl DiffView {
         if std::mem::take(&mut self.is_new) && motion::is_on(cx) {
             self.appeared = Some(Instant::now());
         }
-        self.content = match result {
-            // The same lines: what is marked in them stays marked.
-            Ok(Read::Diff(diff))
-                if self.drawn.as_deref() == Some(path) && self.diff() == Some(&diff) =>
-            {
-                return cx.notify();
+        // The same lines: what is marked in them stays marked, and an open list stays open.
+        if let Ok(Read::Diff(diff)) = &result
+            && self.drawn.as_deref() == Some(path)
+            && self.diff() == Some(diff)
+        {
+            if !is_same {
+                self.forget_links();
             }
+            return cx.notify();
+        }
+        self.forget_links();
+        self.content = match result {
             Ok(Read::Diff(diff)) => {
                 self.marked = None;
                 self.drawn = Some(path.to_owned());
@@ -714,6 +733,7 @@ impl DiffView {
         if self.is_browsing {
             self.find_added(cx);
         }
+        self.arrive(cx);
         cx.notify();
     }
 
@@ -990,7 +1010,7 @@ impl DiffView {
                     }
                     Row::One(cell) => h_flex()
                         .child(self.render_gutter(prepared, ix, [Some(cell), Some(cell)], cx))
-                        .child(render_code(prepared, Some(cell), None, cx)),
+                        .child(self.render_code(prepared, ix, Some(cell), None, cx)),
                     Row::Two(old, new) => {
                         let aside_at = self.aside.at();
                         // Half each, whatever is written in them.
@@ -1005,8 +1025,9 @@ impl DiffView {
                                         [old.as_ref(), None],
                                         cx,
                                     ))
-                                    .child(render_code(
+                                    .child(self.render_code(
                                         prepared,
+                                        ix,
                                         old.as_ref(),
                                         Some((format!("code old {ix}"), aside_at)),
                                         cx,
@@ -1022,8 +1043,9 @@ impl DiffView {
                                         [None, new.as_ref()],
                                         cx,
                                     ))
-                                    .child(render_code(
+                                    .child(self.render_code(
                                         prepared,
+                                        ix,
                                         new.as_ref(),
                                         Some((format!("code new {ix}"), aside_at)),
                                         cx,
@@ -1031,7 +1053,7 @@ impl DiffView {
                             )
                     }
                 };
-                let is_working = self.is_working();
+                let (is_working, view) = (self.is_working(), cx.entity());
                 let (light, aside) = self.entry(ix);
                 let element = element
                     .relative()
@@ -1045,6 +1067,7 @@ impl DiffView {
                             .map(|light| div().absolute().top_0().left_0().size_full().bg(light)),
                     )
                     .when(is_marked, |row| row.bg(cx.theme().list_active))
+                    .children(self.landing_light(ix, cx))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1062,12 +1085,13 @@ impl DiffView {
                     .on_mouse_move(cx.listener(move |this, event, _, cx| {
                         this.drag(ix, event, cx);
                     }))
-                    .context_menu(move |menu, _, _| {
-                        menu.when(is_working, |menu| {
-                            menu.menu("Include or Exclude Lines", Box::new(ToggleFile))
-                                .separator()
-                        })
-                        .menu("Copy Lines", Box::new(CopySelection))
+                    .context_menu(move |menu, _, cx| {
+                        Self::with_links(&view, menu, cx)
+                            .when(is_working, |menu| {
+                                menu.menu("Include or Exclude Lines", Box::new(ToggleFile))
+                                    .separator()
+                            })
+                            .menu("Copy Lines", Box::new(CopySelection))
                     });
                 Some(element.into_any_element())
             })
@@ -1251,6 +1275,7 @@ impl DiffView {
                 let before = ix.checked_sub(1).and_then(|ix| lines.get(ix));
                 let begins = before.is_none_or(|before| before.id != line.id);
                 let id = line.id;
+                let code = whole_line(ix);
                 let about = h_flex()
                     .id(ix)
                     .flex_none()
@@ -1312,7 +1337,7 @@ impl DiffView {
                             .font_family(colors.mono_font_family.clone())
                             .text_size(colors.mono_font_size)
                             .whitespace_nowrap()
-                            .child(colored(&line.text, language, None)),
+                            .child(self.linked(code, &line.text, language, None, cx)),
                     );
                 Some(row.into_any_element())
             })
@@ -1331,8 +1356,10 @@ impl DiffView {
                 let line = text.lines.get(ix)?;
                 let is_added = u32::try_from(ix + 1).is_ok_and(|line| self.added.contains(&line));
                 let is_marked = self.marked.is_some_and(|marked| marked.contains(ix));
+                let view = cx.entity();
                 let row = h_flex()
                     .id(ix)
+                    .relative()
                     .min_w_full()
                     .h(theme::code_row_height())
                     .font_family(colors.mono_font_family.clone())
@@ -1375,9 +1402,13 @@ impl DiffView {
                             .pr(theme::CODE_END)
                             .text_size(colors.mono_font_size)
                             .whitespace_nowrap()
-                            .child(colored(line, text.language, None)),
+                            .child(self.linked(whole_line(ix), line, text.language, None, cx)),
                     )
-                    .context_menu(|menu, _, _| menu.menu("Copy Lines", Box::new(CopySelection)));
+                    .children(self.landing_light(ix, cx))
+                    .context_menu(move |menu, _, cx| {
+                        Self::with_links(&view, menu, cx)
+                            .menu("Copy Lines", Box::new(CopySelection))
+                    });
                 Some(row.into_any_element())
             })
             .collect()
@@ -1438,6 +1469,79 @@ impl DiffView {
                 Some(row.into_any_element())
             })
             .collect()
+    }
+
+    fn render_code(
+        &self,
+        prepared: &Prepared,
+        ix: usize,
+        cell: Option<&Cell>,
+        // In two columns: a name for the text, and how far it is moved to the side.
+        column: Option<(String, Pixels)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = cx.theme();
+        let line = cell.and_then(|cell| prepared.line(cell));
+        let kind = line.map_or(LineKind::Context, |line| line.kind);
+        let (sign, color) = match kind {
+            LineKind::Context => ("", colors.muted_foreground),
+            LineKind::Added => ("+", colors.success),
+            LineKind::Removed => ("−", colors.danger),
+        };
+        let marked = cell.and_then(|cell| cell.changed.clone());
+        h_flex()
+            .flex_1()
+            .h_full()
+            .when(column.is_none(), |code| code.pr(theme::CODE_END))
+            .when(column.is_some(), |code| code.min_w_0())
+            .font_family(colors.mono_font_family.clone())
+            .text_size(colors.mono_font_size)
+            .whitespace_nowrap()
+            .when(kind != LineKind::Context, |code| {
+                code.bg(theme::changed(kind == LineKind::Added, false))
+            })
+            .when(line.is_none(), |code| code.bg(colors.muted))
+            .child(
+                div()
+                    .flex_none()
+                    .w(theme::SIGN_WIDTH)
+                    .pl_1()
+                    .text_color(color)
+                    .child(sign),
+            )
+            .children(line.map(|line| {
+                let code = Code {
+                    row: ix,
+                    is_left: column
+                        .as_ref()
+                        .is_some_and(|(id, _)| id.starts_with("code old")),
+                    line: line.new.or(line.old).unwrap_or_default(),
+                    is_removed: kind == LineKind::Removed,
+                };
+                let text = self.linked(
+                    code,
+                    &line.text,
+                    prepared.language,
+                    marked.map(|range| (range, theme::changed(kind == LineKind::Added, true))),
+                    cx,
+                );
+                match column {
+                    None => text.into_any_element(),
+                    Some((id, at)) => div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(SharedString::from(id))
+                                .test_support()
+                                .relative()
+                                .left(at)
+                                .child(text),
+                        )
+                        .into_any_element(),
+                }
+            }))
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1609,65 +1713,14 @@ fn picture_format(path: &str) -> Option<ImageFormat> {
     })
 }
 
-fn render_code(
-    prepared: &Prepared,
-    cell: Option<&Cell>,
-    // In two columns: a name for the text, and how far it is moved to the side.
-    column: Option<(String, Pixels)>,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let colors = cx.theme();
-    let line = cell.and_then(|cell| prepared.line(cell));
-    let kind = line.map_or(LineKind::Context, |line| line.kind);
-    let (sign, color) = match kind {
-        LineKind::Context => ("", colors.muted_foreground),
-        LineKind::Added => ("+", colors.success),
-        LineKind::Removed => ("−", colors.danger),
-    };
-    let marked = cell.and_then(|cell| cell.changed.clone());
-    h_flex()
-        .flex_1()
-        .h_full()
-        .when(column.is_none(), |code| code.pr(theme::CODE_END))
-        .when(column.is_some(), |code| code.min_w_0())
-        .font_family(colors.mono_font_family.clone())
-        .text_size(colors.mono_font_size)
-        .whitespace_nowrap()
-        .when(kind != LineKind::Context, |code| {
-            code.bg(theme::changed(kind == LineKind::Added, false))
-        })
-        .when(line.is_none(), |code| code.bg(colors.muted))
-        .child(
-            div()
-                .flex_none()
-                .w(theme::SIGN_WIDTH)
-                .pl_1()
-                .text_color(color)
-                .child(sign),
-        )
-        .children(line.map(|line| {
-            let text = colored(
-                &line.text,
-                prepared.language,
-                marked.map(|range| (range, theme::changed(kind == LineKind::Added, true))),
-            );
-            match column {
-                None => text.into_any_element(),
-                Some((id, at)) => div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id(SharedString::from(id))
-                            .test_support()
-                            .relative()
-                            .left(at)
-                            .child(text),
-                    )
-                    .into_any_element(),
-            }
-        }))
+/// Line `ix` of a file that is shown from its beginning.
+fn whole_line(ix: usize) -> Code {
+    Code {
+        row: ix,
+        is_left: false,
+        line: u32::try_from(ix + 1).unwrap_or(u32::MAX),
+        is_removed: false,
+    }
 }
 
 /// The bar that moves code to the side. It has a place of its own and never covers a line.
@@ -1685,6 +1738,16 @@ pub fn colored(
     text: &str,
     language: Option<Language>,
     marked: Option<(Range<usize>, Hsla)>,
+) -> StyledText {
+    colored_with(text, language, marked, None)
+}
+
+/// The same with a word that looks different.
+fn colored_with(
+    text: &str,
+    language: Option<Language>,
+    marked: Option<(Range<usize>, Hsla)>,
+    link: Option<(Range<usize>, HighlightStyle)>,
 ) -> StyledText {
     let tokens = language.map(|language| language.tokens(text));
     let tokens = tokens
@@ -1714,7 +1777,8 @@ pub fn colored(
             )
         });
     let text = SharedString::from(Arc::<str>::from(text));
-    StyledText::new(text).with_highlights(combine_highlights(tokens, marked))
+    StyledText::new(text)
+        .with_highlights(combine_highlights(combine_highlights(tokens, marked), link))
 }
 
 impl Focusable for DiffView {
@@ -1736,6 +1800,7 @@ impl Render for DiffView {
                 self.appeared = None;
             }
         }
+        self.move_links(window, cx);
         let is_split = match &self.content {
             Content::Diff(prepared) if prepared.is_split => {
                 self.aside.set_text(prepared.length(window, cx));
@@ -1766,6 +1831,12 @@ impl Render for DiffView {
                 this.toggle_marked(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
+                this.follow_pointed(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindUsages, window, cx| {
+                this.follow_pointed(true, window, cx);
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.release(window, cx)),
@@ -1793,9 +1864,14 @@ impl Render for DiffView {
                             }
                         }))
                     })
+                    .on_mouse_move(cx.listener(|this, event, _, cx| this.moved(event, cx)))
+                    .on_scroll(cx.listener(|this, _, _, cx| this.scrolled(cx)))
+                    // Before the text hears of it, which tells the name under the mouse.
+                    .capture_any_mouse_down(cx.listener(|this, _, _, _| this.forget_asked()))
                     .child(self.render_content(cx))
                     .vertical_scrollbar(&self.scroll),
             )
+            .children(self.render_links(cx))
             .when(has_code, |view| {
                 view.child(if is_split {
                     side_bar(&self.aside)

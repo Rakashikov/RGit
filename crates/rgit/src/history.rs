@@ -783,7 +783,6 @@ impl HistoryList {
         cx.notify();
     }
 
-    /// The history row of list item `ix`.
     /// The commits around list item `ix`, the nearest first. Whoever goes in one direction will
     /// go on with that.
     fn around(&self, ix: usize, cx: &App) -> Vec<ObjectId> {
@@ -811,6 +810,7 @@ impl HistoryList {
         });
     }
 
+    /// The history row of list item `ix`.
     fn row_at(&self, ix: usize, cx: &App) -> Option<usize> {
         match &self.matches {
             Some(matches) => matches.get(ix).copied(),

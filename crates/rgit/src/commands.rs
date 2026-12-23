@@ -375,6 +375,43 @@ fn without_secrets(text: &str) -> String {
         rest = following;
     }
     clean.push_str(rest);
+    without_headers(&clean)
+}
+
+/// What comes after `http.extraHeader` or `Authorization:` lets anybody in, too.
+fn without_headers(text: &str) -> String {
+    const SETTING: &str = "extraheader";
+    const HEADER: &str = "authorization:";
+    let lower = text.to_ascii_lowercase();
+    let mut clean = String::with_capacity(text.len());
+    let mut from = 0;
+    loop {
+        let rest = &lower[from..];
+        let (setting, header) = (rest.find(SETTING), rest.find(HEADER));
+        let is_setting = setting.is_some_and(|at| header.is_none_or(|header| at < header));
+        let end = match (setting.filter(|_| is_setting), header) {
+            (Some(at), _) => at + SETTING.len(),
+            (None, Some(at)) => at + HEADER.len(),
+            (None, None) => break,
+        };
+        let value = &rest[end..];
+        let gap = value.len() - value.trim_start_matches(['=', ' ']).len();
+        let value = &value[gap..];
+        let line = value.find('\n').unwrap_or(value.len());
+        let quote = value.starts_with(['\'', '"']).then(|| &value[..1]);
+        let length = match quote {
+            Some(quote) => value[1..line].find(quote).map_or(line, |at| at + 2),
+            None => value[..line].find(['\'', '"']).unwrap_or(line),
+        };
+        clean.push_str(&text[from..from + end + gap]);
+        if length > 0 && (gap > 0 || !is_setting) {
+            clean.push_str("***");
+        } else {
+            clean.push_str(&text[from + end + gap..from + end + gap + length]);
+        }
+        from += end + gap + length;
+    }
+    clean.push_str(&text[from..]);
     clean
 }
 
@@ -411,6 +448,18 @@ mod tests {
             ("ssh://git@host/a", "ssh://git@host/a"),
             ("ssh://me:pw@host/a", "ssh://***@host/a"),
             ("git@host.com:a/b.git", "git@host.com:a/b.git"),
+            (
+                "git -c 'http.extraHeader=Authorization: Basic abc=' fetch",
+                "git -c 'http.extraHeader=***' fetch",
+            ),
+            (
+                "git config http.https://a.com/.extraheader 'AUTHORIZATION: bearer x y'",
+                "git config http.https://a.com/.extraheader ***",
+            ),
+            (
+                "Authorization: bearer abc\nnext",
+                "Authorization: ***\nnext",
+            ),
         ] {
             assert_eq!(without_secrets(text), clean);
         }

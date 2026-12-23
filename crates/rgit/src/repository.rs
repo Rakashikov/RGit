@@ -4,14 +4,18 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
-    Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Journal, ObjectId, Operation,
-    Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step, Stop, Typed,
+    Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Index, Journal, Look, Meaning,
+    ObjectId, Operation, Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Stash, Status, Step,
+    Stop, Target, Typed,
 };
 
 use crate::{
@@ -90,6 +94,28 @@ pub struct Repository {
     working: Option<Task<()>>,
     ahead: Ahead,
     uncommitted: Uncommitted,
+    names: Names,
+}
+
+/// What the files of a commit define, for whoever looks for a name.
+#[derive(Clone, Default)]
+struct Names {
+    /// The one that was used last. The next commit has mostly the same files.
+    index: Arc<Mutex<Option<Arc<Index>>>>,
+    /// Nobody waits for it any more.
+    stop: Arc<AtomicBool>,
+}
+
+impl Names {
+    /// Blocks, as long as another thread reads them, too.
+    fn read(&self, repo: &Repo, commit: ObjectId) -> rgit_core::Result<Option<Arc<Index>>> {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = repo.index(commit, index.as_ref(), &self.stop)?;
+        if found.is_some() {
+            index.clone_from(&found);
+        }
+        Ok(found)
+    }
 }
 
 /// The text of uncommitted files, read before somebody opens them. The files may have changed
@@ -354,8 +380,10 @@ impl Repository {
             working: None,
             ahead: Ahead::default(),
             uncommitted: Uncommitted::default(),
+            names: Names::default(),
         };
         cx.on_release(|this, cx| {
+            this.names.stop.store(true, Ordering::Relaxed);
             if let Some(logged) = this.logged {
                 commands::abandon(logged, cx);
             }
@@ -493,6 +521,47 @@ impl Repository {
     ) -> Task<rgit_core::Result<T>> {
         let path = self.path.clone();
         cx.background_spawn(async move { job(&Repo::discover(path)?) })
+    }
+
+    /// What a name in the code stands for.
+    pub fn meaning(&self, look: Look, cx: &App) -> Task<rgit_core::Result<Option<Meaning>>> {
+        let names = self.names.clone();
+        self.read(
+            move |repo| {
+                let Some(commit) = repo.destination(&look) else {
+                    return Ok(None);
+                };
+                match names.read(repo, commit)? {
+                    Some(index) => repo.meaning(&look, &index),
+                    None => Ok(None),
+                }
+            },
+            cx,
+        )
+    }
+
+    /// All places that use what a name stands for.
+    pub fn usages(&self, meaning: Meaning, cx: &App) -> Task<rgit_core::Result<Vec<Target>>> {
+        let names = self.names.clone();
+        self.read(
+            move |repo| match names.read(repo, meaning.commit)? {
+                Some(index) => repo.usages(&meaning, &index),
+                None => Ok(Vec::new()),
+            },
+            cx,
+        )
+    }
+
+    /// Reads the names of a commit before somebody asks for one.
+    pub fn prepare_names(&self, commit: ObjectId, cx: &App) {
+        let names = self.names.clone();
+        let read = self.read(move |repo| names.read(repo, commit), cx);
+        cx.background_spawn(async move {
+            if let Err(error) = read.await {
+                tracing::warn!(%error, "could not read the names in the code");
+            }
+        })
+        .detach();
     }
 
     /// A commit that has been read already.
@@ -812,6 +881,19 @@ impl Repository {
                     cx.emit(RepositoryEvent::Performed {
                         operation: Box::new(operation),
                         undoable,
+                    });
+                }
+                Outcome::Failed { error, step } => {
+                    this.record([*step], cx);
+                    let said = error.to_string();
+                    if let Some(logged) = this.logged {
+                        commands::finish(logged, End::Failed, &said, cx);
+                    }
+                    this.queue.clear();
+                    this.pending.clear();
+                    cx.emit(RepositoryEvent::Failed {
+                        title: format!("{title} was only done in part").into(),
+                        said: said.into(),
                     });
                 }
                 Outcome::Paused { said, step } => {

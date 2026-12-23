@@ -31,13 +31,17 @@ impl Content {
     /// The same as [`Repo::diff`]. `None` when the commit has not changed the file.
     pub fn diff(&self, path: &str) -> Option<FileDiff> {
         let ix = self.changes.iter().position(|change| change.path == path)?;
+        self.nth(ix)
+    }
+
+    fn nth(&self, ix: usize) -> Option<FileDiff> {
         Some(parse_diff(self.patch.get(self.files.get(ix)?.clone())?))
     }
 
     /// The same lines as in [`Repo::sketch`]: one around each change.
     pub fn sketch(&self) -> Vec<(String, FileDiff)> {
-        let files = self.changes.iter().filter_map(|change| {
-            let mut diff = self.diff(&change.path)?;
+        let files = self.changes.iter().enumerate().filter_map(|(ix, change)| {
+            let mut diff = self.nth(ix)?;
             for hunk in &mut diff.hunks {
                 let changed: Vec<_> = hunk
                     .lines

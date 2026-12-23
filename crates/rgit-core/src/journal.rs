@@ -57,6 +57,9 @@ pub struct Step {
     tags: Vec<Moved<Tag>>,
     /// Only for changes of the remotes themselves. Otherwise these names belong to the server.
     remotes: Vec<Moved<RemoteBranch>>,
+    /// Goes with `remotes`. Steps of older versions do not have it.
+    #[serde(default)]
+    pointers: Vec<Moved<Pointer>>,
     pub(crate) stashes: Option<Pair<Vec<Stash>>>,
     /// The settings file of the repository: remotes, and which branch follows which.
     pub(crate) config: Option<Pair<Vec<u8>>>,
@@ -123,6 +126,13 @@ pub(crate) struct ServerMove {
     pub at: Pair<Option<ObjectId>>,
 }
 
+/// A name that leads to another name, like `refs/remotes/origin/HEAD`. Both are complete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pointer {
+    pub name: String,
+    pub target: String,
+}
+
 /// The place of all local branches: where `HEAD` is, and a number that stands for the rest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Names {
@@ -158,11 +168,15 @@ struct Moved<T> {
 }
 
 trait Named: Clone {
+    type Place: PartialEq;
+
     fn name(&self) -> &str;
-    fn place(&self) -> ObjectId;
+    fn place(&self) -> Self::Place;
 }
 
 impl Named for Branch {
+    type Place = ObjectId;
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -173,6 +187,8 @@ impl Named for Branch {
 }
 
 impl Named for RemoteBranch {
+    type Place = ObjectId;
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -183,12 +199,26 @@ impl Named for RemoteBranch {
 }
 
 impl Named for Tag {
+    type Place = ObjectId;
+
     fn name(&self) -> &str {
         &self.name
     }
 
     fn place(&self) -> ObjectId {
         self.object
+    }
+}
+
+impl Named for Pointer {
+    type Place = String;
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn place(&self) -> String {
+        self.target.clone()
     }
 }
 
@@ -235,7 +265,9 @@ impl<T: Named> Moved<T> {
         };
         all.into_iter().map(turn).collect()
     }
+}
 
+impl<T: Named<Place = ObjectId>> Moved<T> {
     /// Moves the names back. Git checks the old values, so nothing newer is overwritten.
     fn commands(all: &[Self], folder: &str) -> Vec<GitCommand> {
         let commands = all.iter().map(|moved| {
@@ -247,6 +279,17 @@ impl<T: Named> Moved<T> {
             }
         });
         commands.collect()
+    }
+}
+
+impl Moved<Pointer> {
+    fn turns(all: &[Self]) -> impl Iterator<Item = GitCommand> {
+        all.iter().map(|moved| match &moved.before {
+            Some(Pointer { name, target }) => GitCommand::new(["symbolic-ref", "-m", "rgit: undo"])
+                .arg(name)
+                .arg(target),
+            None => GitCommand::new(["symbolic-ref", "--delete", "--quiet"]).arg(moved.name()),
+        })
     }
 }
 
@@ -267,6 +310,7 @@ fn delete(name: &str, was: Option<ObjectId>) -> GitCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct Moment {
     pub refs: Refs,
+    pub pointers: Vec<Pointer>,
     pub config: Vec<u8>,
     pub is_paused: bool,
     /// Only read when it may be needed: it costs more than the rest.
@@ -329,6 +373,11 @@ impl Step {
             } else {
                 Vec::new()
             },
+            pointers: if kind.has_remotes {
+                Moved::between(&before.pointers, &after.pointers)
+            } else {
+                Vec::new()
+            },
             stashes: Pair::changed(before.refs.stashes, after.refs.stashes),
             config: Pair::changed(before.config, after.config),
             rewind: kind.rewind,
@@ -354,6 +403,7 @@ impl Step {
             && self.names.before == self.names.after
             && self.tags.is_empty()
             && self.remotes.is_empty()
+            && self.pointers.is_empty()
             && self.stashes.is_none()
             && self.config.is_none()
             && self.server.is_empty()
@@ -386,6 +436,7 @@ impl Step {
             branches: Vec::new(),
             tags: Vec::new(),
             remotes: Vec::new(),
+            pointers: Vec::new(),
             stashes: None,
             config: None,
             rewind: Rewind::Files,
@@ -470,6 +521,7 @@ impl Step {
             branches: Moved::reversed(self.branches),
             tags: Moved::reversed(self.tags),
             remotes: Moved::reversed(self.remotes),
+            pointers: Moved::reversed(self.pointers),
             stashes: self.stashes.map(Pair::reversed),
             config: self.config.map(Pair::reversed),
             state: self.state.map(Pair::reversed),
@@ -507,6 +559,7 @@ impl Step {
             branches: Moved::and(self.branches, next.branches),
             tags: Moved::and(self.tags, next.tags),
             remotes: Moved::and(self.remotes, next.remotes),
+            pointers: Moved::and(self.pointers, next.pointers),
             stashes: Pair::and(self.stashes, next.stashes),
             config: Pair::and(self.config, next.config),
             rewind: Rewind::Files,
@@ -543,7 +596,9 @@ impl Step {
 
     /// Puts the remote branches back that went with their remote, or came with it.
     pub(crate) fn remote_commands(&self) -> Vec<GitCommand> {
-        Moved::commands(&self.remotes, "remotes")
+        let mut commands = Moved::commands(&self.remotes, "remotes");
+        commands.extend(Moved::turns(&self.pointers));
+        commands
     }
 
     /// Moves names only. The files and the index are restored separately.

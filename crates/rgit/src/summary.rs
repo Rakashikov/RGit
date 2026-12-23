@@ -157,6 +157,8 @@ pub struct Summary {
     drawn: Drawn,
     /// The name, not the number: the numbers change when the commits are read again.
     person: Option<Arc<str>>,
+    /// What the numbers are about. Another tab can choose another period.
+    counted: Option<Period>,
     shows_more: bool,
     /// Something was read, even if it was nothing.
     is_read: bool,
@@ -173,7 +175,7 @@ pub struct Summary {
     focus: FocusHandle,
     reading: Option<Task<()>>,
     counting: Option<Task<()>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 pub enum SummaryEvent {
@@ -194,6 +196,12 @@ impl Summary {
                 this.read(cx);
             }
         });
+        let settings = cx.observe_global::<session::Session>(|this, cx| {
+            let period = session::settings(cx).summary_period;
+            if this.is_open && this.counted.is_some_and(|counted| counted != period) {
+                this.count(cx);
+            }
+        });
         Self {
             repository,
             statistics: Arc::default(),
@@ -201,6 +209,7 @@ impl Summary {
             scales: Rc::default(),
             drawn: Drawn::default(),
             person: None,
+            counted: None,
             shows_more: false,
             is_read: false,
             is_counting: false,
@@ -215,7 +224,7 @@ impl Summary {
             focus: cx.focus_handle(),
             reading: None,
             counting: None,
-            _subscription: subscription,
+            _subscriptions: [subscription, settings],
         }
     }
 
@@ -312,10 +321,17 @@ impl Summary {
     /// Counts the chosen slice in the background. The old one stays until then.
     fn count(&mut self, cx: &mut Context<Self>) {
         let statistics = self.statistics.clone();
+        let period = session::settings(cx).summary_period;
+        self.counted = Some(period);
         let person = self.person.as_ref();
+        let person = person.and_then(|name| statistics.people.iter().position(|one| one == name));
+        if person.is_none() {
+            // Their commits may be gone. Then it is about everybody, and has to say so.
+            self.person = None;
+        }
         let slice = Slice {
-            days: session::settings(cx).summary_period.days(),
-            person: person.and_then(|name| statistics.people.iter().position(|one| one == name)),
+            days: period.days(),
+            person,
         };
         let now = time::now();
         let digest = cx.background_spawn(async move { statistics.digest(slice, now) });
@@ -739,7 +755,10 @@ impl Summary {
         let days = usize::try_from(self.digest.days.1 - self.digest.days.0 + 1).unwrap_or(1);
         let share = totals.active_days * 100 / days.max(1);
         let average = (totals.added + totals.removed)
-            / (totals.commits - totals.merges - self.digest.uncounted).max(1) as u64;
+            / totals
+                .commits
+                .saturating_sub(totals.merges + self.digest.uncounted)
+                .max(1) as u64;
         let colors = cx.theme();
         let plain = |value: String| div().child(value).into_any_element();
         let tiles = [

@@ -8,11 +8,12 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    Action, AnyWindowHandle, App, AppContext as _, Entity, Modifiers, ScrollDelta, TestAppContext,
-    Window, WindowOptions,
+    Action, AnyWindowHandle, App, AppContext as _, Capslock, Entity, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput, ScrollDelta,
+    SharedString, TestAppContext, Window, WindowOptions,
     component::WindowExt as _,
     point, px,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    test::{ClickOptions, TestQueryExt as _, TestWindowExt as _},
 };
 use rgit::{
     actions::{
@@ -1761,4 +1762,337 @@ async fn the_explorer_opens_on_a_file_and_is_there_after_a_restart(cx: &mut Test
         );
     });
     assert_eq!(shown_text(&f, cx).unwrap(), ["one", "two"]);
+}
+
+const USER_CLASS: &str = "<?php\nnamespace App;\n\nclass User\n{\n    public function rename() {}\n    public function save() { $this->rename(); }\n}\n";
+const USER_JOB: &str = "<?php\nnamespace App;\n\nclass Job\n{\n    public function run(User $user)\n    {\n        $user->rename();\n    }\n}\n";
+
+/// A project in PHP, with a change on top that calls a method.
+fn project_with_classes() -> tempfile::TempDir {
+    let dir = repository();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/User.php"), USER_CLASS).unwrap();
+    std::fs::write(dir.path().join("src/Job.php"), "<?php\n").unwrap();
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "user"]);
+    std::fs::write(dir.path().join("src/Job.php"), USER_JOB).unwrap();
+    git(dir.path(), ["commit", "-am", "job"]);
+    dir
+}
+
+/// Ctrl and a click on `name` in a line of the code on the screen.
+fn follow(f: &Fixture, row: usize, text: &str, name: &str, cx: &mut TestAppContext) {
+    let id = SharedString::from(format!("line {row}"));
+    f.in_window(cx, |window, cx| {
+        let bounds = window.find(id.clone()).bounds();
+        // Every letter is equally wide.
+        let letters = f32::from(u16::try_from(text.len()).unwrap());
+        let before = f32::from(u16::try_from(text.rfind(name).unwrap()).unwrap());
+        let x = bounds.size.width * ((before + 0.5) / letters);
+        let options = ClickOptions::new()
+            .with_offset(point(x, bounds.size.height / 2.))
+            .with_modifiers(Modifiers::secondary_key(cx));
+        window.click_with_options(id, options, cx);
+    });
+}
+
+/// The file in the explorer and the line somebody has come to.
+fn landed(f: &Fixture, cx: &mut TestAppContext) -> (Screen, String, u32) {
+    cx.update(|cx| {
+        let project = f.project(cx);
+        let explorer = project.explorer().read(cx);
+        let line = explorer.viewer().read(cx).line();
+        (project.screen(), explorer.path().to_owned(), line)
+    })
+}
+
+#[gpui_kit::test]
+async fn ctrl_and_a_click_lead_to_the_definition_and_back(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    // From the changes of a commit, where the first row is the heading of the lines.
+    let shown = cx.update(|cx| {
+        let diff = f.project(cx).viewer(cx).read(cx).diff().cloned().unwrap();
+        let lines = diff.hunks[0].lines.iter();
+        lines.map(|line| line.text.to_string()).collect::<Vec<_>>()
+    });
+    let call = "        $user->rename();";
+    let row = shown.iter().position(|line| line == call).unwrap() + 1;
+    follow(&f, row, call, "rename", cx);
+    let user = "src/User.php".to_owned();
+    assert_eq!(landed(&f, cx), (Screen::Files, user.clone(), 6));
+
+    // On in the same file, and all the way back to the graph.
+    follow(
+        &f,
+        6,
+        "    public function save() { $this->rename(); }",
+        "rename",
+        cx,
+    );
+    assert_eq!(landed(&f, cx).2, 6);
+    f.dispatch(actions::GoBack, cx);
+    assert_eq!(landed(&f, cx), (Screen::Files, user.clone(), 7));
+    f.dispatch(actions::GoBack, cx);
+    assert_eq!(landed(&f, cx).0, Screen::Git);
+    f.dispatch(actions::GoForward, cx);
+    assert_eq!(landed(&f, cx), (Screen::Files, user, 7));
+}
+
+#[gpui_kit::test]
+async fn a_definition_leads_to_its_usages(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let browse = Browse {
+        commit: None,
+        path: "src/User.php".into(),
+    };
+    f.dispatch(browse, cx);
+    // The only usage needs no list.
+    follow(&f, 3, "class User", "User", cx);
+    let job = "src/Job.php".to_owned();
+    assert_eq!(landed(&f, cx), (Screen::Files, job.clone(), 6));
+    f.dispatch(actions::GoBack, cx);
+    follow(&f, 5, "    public function rename() {}", "rename", cx);
+    let listed = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let viewer = f.project(cx).viewer(cx).read(cx);
+            let list = viewer.choices()?.read(cx);
+            let targets = list.targets().iter();
+            Some(targets.map(|one| one.line).collect::<Vec<_>>())
+        })
+    };
+    assert_eq!(listed(cx), Some(vec![8, 7]));
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+    assert_eq!(listed(cx), None);
+    assert_eq!(landed(&f, cx).0, Screen::Files);
+    follow(&f, 5, "    public function rename() {}", "rename", cx);
+    f.in_window(cx, |window, cx| window.press("down", cx));
+    f.in_window(cx, |window, cx| window.press("up", cx));
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    assert_eq!(landed(&f, cx), (Screen::Files, job, 8));
+}
+
+#[gpui_kit::test]
+async fn a_click_without_ctrl_only_marks_the_line(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let browse = Browse {
+        commit: None,
+        path: "src/Job.php".into(),
+    };
+    f.dispatch(browse, cx);
+    f.in_window(cx, |window, cx| window.click("line 7", cx));
+    assert_eq!(landed(&f, cx), (Screen::Files, "src/Job.php".into(), 8));
+    // A word that leads nowhere does nothing.
+    follow(&f, 0, "<?php", "php", cx);
+    assert_eq!(landed(&f, cx), (Screen::Files, "src/Job.php".into(), 8));
+}
+
+#[gpui_kit::test]
+async fn the_menu_leads_on_only_from_a_name(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let browse = Browse {
+        commit: None,
+        path: "src/Job.php".into(),
+    };
+    f.dispatch(browse, cx);
+    let row = theme::code_row_height();
+    // In rows, seen from the one with `$user->rename()`.
+    let menu = |away: f32, cx: &mut TestAppContext| {
+        f.in_window(cx, |window, cx| {
+            let bounds = window.find("line 7").bounds();
+            let position = point(
+                bounds.left() + bounds.size.width * 0.8,
+                bounds.center().y + row * away,
+            );
+            let event = MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                ..MouseDownEvent::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(event), cx);
+        });
+        cx.run_until_parked();
+        let mut entries = (false, false);
+        f.in_window(cx, |window, _| {
+            let has = |label| window.try_find_by_label(label).is_some();
+            entries = (has("Copy Lines"), has("Go to Definition"));
+        });
+        f.in_window(cx, |window, cx| window.press("escape", cx));
+        entries
+    };
+    assert_eq!(menu(0., cx), (true, true));
+    assert_eq!(menu(-5., cx), (true, false), "an empty line");
+}
+
+#[gpui_kit::test]
+async fn a_name_is_a_link_while_ctrl_is_held(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let browse = Browse {
+        commit: None,
+        path: "src/Job.php".into(),
+    };
+    f.dispatch(browse, cx);
+    let hold = |is_held: bool, cx: &mut TestAppContext| {
+        f.in_window(cx, |window, cx| {
+            let keys = Modifiers::secondary_key(cx);
+            let modifiers = if is_held { keys } else { Modifiers::default() };
+            let event = ModifiersChangedEvent {
+                modifiers,
+                capslock: Capslock::default(),
+            };
+            window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+        });
+    };
+    let link = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let link = f.project(cx).viewer(cx).read(cx).link()?;
+            Some((link.name.to_string(), link.targets[0].path.to_string()))
+        })
+    };
+    // Over `$user->rename()`, near its end.
+    f.in_window(cx, |window, cx| {
+        let bounds = window.find("line 7").bounds();
+        let position = point(bounds.left() + bounds.size.width * 0.8, bounds.center().y);
+        let event = MouseMoveEvent {
+            position,
+            ..MouseMoveEvent::default()
+        };
+        window.dispatch_event(PlatformInput::MouseMove(event), cx);
+    });
+    assert_eq!(link(cx), None);
+    // The mouse does not move, only the key goes down.
+    hold(true, cx);
+    let rename = ("rename".to_owned(), "src/User.php".to_owned());
+    assert_eq!(link(cx), Some(rename));
+    hold(false, cx);
+    assert_eq!(link(cx), None);
+}
+
+#[gpui_kit::test]
+async fn a_list_of_usages_survives_a_look_around(cx: &mut TestAppContext) {
+    let dir = project_with_classes();
+    std::fs::write(
+        dir.path().join("src/User.php"),
+        USER_CLASS.replace("class User\n", "final class User\n"),
+    )
+    .unwrap();
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::GoToChanges, cx);
+    let shown = cx.update(|cx| {
+        let diff = f.project(cx).viewer(cx).read(cx).diff().cloned().unwrap();
+        let lines = diff.hunks[0].lines.iter();
+        lines.map(|line| line.text.to_string()).collect::<Vec<_>>()
+    });
+    let text = "    public function rename() {}";
+    let row = shown.iter().position(|line| line == text).unwrap() + 1;
+    follow(&f, row, text, "rename", cx);
+    let is_open = |cx: &mut TestAppContext| {
+        cx.update(|cx| f.project(cx).viewer(cx).read(cx).choices().is_some())
+    };
+    assert!(is_open(cx));
+    f.dispatch(actions::Refresh, cx);
+    assert!(is_open(cx));
+}
+
+#[gpui_kit::test]
+async fn the_menu_of_a_listed_folder_does_not_lead_into_it(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_folders(), cx).await;
+    f.dispatch(ToggleExplorer, cx);
+    f.in_window(cx, |window, cx| {
+        let position = window.find("item src").bounds().center();
+        let event = MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            click_count: 1,
+            ..MouseDownEvent::default()
+        };
+        window.dispatch_event(PlatformInput::MouseDown(event), cx);
+    });
+    cx.run_until_parked();
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find_by_label("Copy Path").is_some());
+    });
+    cx.update(|cx| assert_eq!(f.project(cx).explorer().read(cx).path(), ""));
+}
+
+#[gpui_kit::test]
+async fn the_period_of_the_summary_is_the_same_in_every_tab(cx: &mut TestAppContext) {
+    let dir = repository();
+    let old = [
+        "commit",
+        "--allow-empty",
+        "--date=@1600000000 +0000",
+        "-m",
+        "old",
+    ];
+    git(dir.path(), old);
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::ToggleSummary, cx);
+    let days = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let summary = f.project(cx).summary().unwrap().read(cx);
+            summary.digest().days
+        })
+    };
+    let before = days(cx);
+    // Another tab has changed it.
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.summary_period = rgit::summary::Period::Month;
+        });
+    });
+    cx.run_until_parked();
+    let (first, last) = days(cx);
+    assert_ne!((first, last), before);
+    assert_eq!(last - first, 29);
+}
+
+#[gpui_kit::test]
+async fn a_variable_of_a_removed_line_is_found_among_the_removed(cx: &mut TestAppContext) {
+    let dir = project_with_classes();
+    let class = "<?php\nclass Job\n{\n";
+    std::fs::write(dir.path().join("src/Job.php"), class).unwrap();
+    git(dir.path(), ["commit", "-am", "less"]);
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let lines = cx.update(|cx| {
+        let diff = f.project(cx).viewer(cx).read(cx).diff().cloned().unwrap();
+        diff.hunks[0].lines.clone()
+    });
+    let text = "        $user->rename();";
+    let row = lines.iter().position(|line| &*line.text == text).unwrap();
+    assert_eq!(lines[row].new, None);
+    follow(&f, row + 1, text, "user", cx);
+    // It stays among the changes.
+    assert_eq!(landed(&f, cx).0, Screen::Git);
+}
+
+#[gpui_kit::test]
+async fn a_jump_leaves_no_search_behind(cx: &mut TestAppContext) {
+    let f = Fixture::open(project_with_classes(), cx).await;
+    f.dispatch(actions::GoToHead, cx);
+    let browse = Browse {
+        commit: None,
+        path: "src/Job.php".into(),
+    };
+    f.dispatch(browse, cx);
+    f.dispatch(actions::FindInHistory, cx);
+    // The search is not finished yet when the click comes.
+    cx.update(|cx| {
+        let explorer = f.project(cx).explorer().clone();
+        f.window
+            .update(cx, |_, window, cx| {
+                window.input("Job", cx);
+                explorer.update(cx, |explorer, cx| explorer.jump("src/User.php", window, cx));
+            })
+            .unwrap();
+    });
+    cx.run_until_parked();
+    let rows = tree_rows(&f, cx);
+    assert!(rows.contains(&"src/User.php".to_owned()), "{rows:?}");
 }

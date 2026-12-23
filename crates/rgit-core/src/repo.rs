@@ -42,6 +42,9 @@ pub enum Outcome {
         said: String,
         step: Option<Box<Step>>,
     },
+    /// A later part of it has failed. What the first ones have done is there, and `step` takes
+    /// it back.
+    Failed { error: Error, step: Box<Step> },
 }
 
 impl Repo {
@@ -287,7 +290,12 @@ impl Repo {
             server: Vec::new(),
         };
         let is_deep = was_paused || !operation.only_commits();
-        for command in commands {
+        // Staging comes first here. Without the commit it was not asked for.
+        let staged = match operation {
+            Operation::Commit { all: true, .. } => self.index_tree()?,
+            _ => None,
+        };
+        for (ix, command) in commands.into_iter().enumerate() {
             let mut result = command.run(&self.root());
             // What was staged does not fit into this index any more. The files still may.
             if let (Err(Error::Command { .. }), Operation::ApplyStash { index, drop, .. }) =
@@ -316,7 +324,15 @@ impl Repo {
                         let step = self.step(operation.title(), kind, before, true)?;
                         return Ok(Outcome::Paused { said, step });
                     }
-                    return Err(Error::Command { said, command });
+                    let error = Error::Command { said, command };
+                    if let Some(staged) = staged {
+                        self.read_tree(staged)?;
+                    } else if ix > 0
+                        && let Some(step) = self.step(operation.title(), kind, before, is_deep)?
+                    {
+                        return Ok(Outcome::Failed { error, step });
+                    }
+                    return Err(error);
                 }
                 Err(error) => return Err(error),
             }

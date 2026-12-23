@@ -81,7 +81,6 @@ impl Start {
         this
     }
 
-    /// Looks again at every repository: this page may have been open for long.
     /// The page is on the screen.
     pub fn opened(&mut self, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.is_restored, true) {
@@ -99,6 +98,7 @@ impl Start {
         self.is_restored.then(|| self.source.clone())
     }
 
+    /// Looks again at every repository: this page may have been open for long.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let recent = &session::session(cx).recent;
         let paths: Vec<_> = recent.iter().map(|recent| recent.path.clone()).collect();

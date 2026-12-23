@@ -15,7 +15,7 @@ use crate::{
     Error, GitCommand, Journal, Repo, Result, Stash, Step,
     error::read,
     index::id,
-    journal::{Moment, State},
+    journal::{Moment, Pointer, State},
 };
 
 /// Bigger new files are not kept. Reading gigabytes before every reset helps nobody.
@@ -48,6 +48,7 @@ impl Repo {
         let has_files = self.gix().workdir().is_some();
         Ok(Moment {
             refs: self.refs()?,
+            pointers: self.pointers()?,
             config: self.config()?,
             is_paused: self.progress().is_some(),
             state: if is_deep && has_files {
@@ -56,6 +57,23 @@ impl Repo {
                 None
             },
         })
+    }
+
+    /// Such as `origin/HEAD`, which says what the server's main branch is.
+    fn pointers(&self) -> Result<Vec<Pointer>> {
+        let mut pointers = Vec::new();
+        let repo = self.gix();
+        let platform = repo.references().map_err(read)?;
+        for reference in platform.remote_branches().map_err(read)? {
+            let reference = reference.map_err(read)?;
+            if let Some(target) = reference.target().try_name() {
+                pointers.push(Pointer {
+                    name: reference.name().as_bstr().to_string(),
+                    target: target.as_bstr().to_string(),
+                });
+            }
+        }
+        Ok(pointers)
     }
 
     fn config(&self) -> Result<Vec<u8>> {

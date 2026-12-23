@@ -30,7 +30,14 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -Variable said
+          if ($LASTEXITCODE) {
+            # The log needs an account. These lines are on the page of the run for everybody.
+            $said | Select-String '^test .*FAILED|panicked at' -Context 0, 3 | Select-Object -First 9 |
+              ForEach-Object { "::error::" + ((@($_.Line) + $_.Context.PostContext) -join '%0A') }
+            exit 1
+          }
 
       - name: Build
         env:

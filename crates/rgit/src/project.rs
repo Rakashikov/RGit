@@ -4,8 +4,9 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Task, Window,
+    Focusable, InteractiveElement as _, IntoElement, ModifiersChangedEvent, MouseButton,
+    NavigationDirection, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -51,6 +52,7 @@ use crate::{
     summary::{Summary, SummaryEvent},
     terminal::{Terminal, TerminalEvent},
     theme, time,
+    trail::{Place, Trail},
 };
 
 /// How often an open repository looks for changes made elsewhere, while its window is in front.
@@ -71,6 +73,7 @@ pub struct Project {
     shows_summary: bool,
     explorer: Entity<Explorer>,
     shows_explorer: bool,
+    trail: Trail,
     /// A commit in the explorer that has no row in the history, such as one of a hidden branch, and
     /// the commit that was selected then. Another selection ends it.
     apart: Option<(ObjectId, Option<ObjectId>)>,
@@ -148,6 +151,12 @@ impl Project {
                     ExplorerEvent::Step { is_newer } => this
                         .history
                         .update(cx, |history, cx| history.step_commit(*is_newer, cx)),
+                    ExplorerEvent::Go {
+                        commit,
+                        path,
+                        line,
+                        from,
+                    } => this.jump(*commit, path, *line, *from, window, cx),
                     ExplorerEvent::Close => this.close_page(window, cx),
                 },
             ),
@@ -189,6 +198,12 @@ impl Project {
             cx.subscribe_in(&diff, window, |this, _, event, window, cx| match event {
                 DiffEvent::Reveal(id) => this.reveal(*id, window, cx),
                 DiffEvent::MakeRoom => this.merge.update(cx, |merge, cx| merge.set_wide(false, cx)),
+                DiffEvent::Go {
+                    commit,
+                    path,
+                    line,
+                    from,
+                } => this.jump(*commit, path, *line, *from, window, cx),
                 // Only the view in the explorer says that.
                 DiffEvent::Version(..) | DiffEvent::OpenFolder(_) | DiffEvent::Save => {}
             }),
@@ -235,6 +250,7 @@ impl Project {
             shows_summary: false,
             explorer,
             shows_explorer: false,
+            trail: Trail::default(),
             apart: None,
             has_appeared: false,
             is_on_screen: false,
@@ -373,7 +389,6 @@ impl Project {
         &self.diff
     }
 
-    /// Reads again what may have been changed in an editor or a terminal.
     /// Tells whether its tab is the chosen one.
     pub fn set_on_screen(&mut self, is_on_screen: bool, cx: &App) {
         self.is_on_screen = is_on_screen;
@@ -383,6 +398,7 @@ impl Project {
         }
     }
 
+    /// Reads again what may have been changed in an editor or a terminal.
     pub fn look_around(&mut self, cx: &mut Context<Self>) {
         self.repository.update(cx, |repository, cx| {
             let is_free = !repository.is_reading() && repository.running().is_none();
@@ -1459,6 +1475,74 @@ impl Project {
         }
     }
 
+    /// Follows a name in the code from line `from` of the file on the screen.
+    fn jump(
+        &mut self,
+        commit: ObjectId,
+        path: &str,
+        line: u32,
+        from: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trail.leave(self.place(Some(from), cx));
+        let place = Place::File {
+            commit,
+            path: path.to_owned(),
+            line,
+        };
+        self.go_to(place, window, cx);
+    }
+
+    /// Where the user is, to come back.
+    fn place(&self, line: Option<u32>, cx: &App) -> Place {
+        let explorer = self.explorer.read(cx);
+        match explorer.commit().filter(|_| self.shows_explorer) {
+            Some(commit) => Place::File {
+                commit,
+                path: explorer.path().to_owned(),
+                line: line.unwrap_or_else(|| explorer.viewer().read(cx).line()),
+            },
+            None => Place::Git,
+        }
+    }
+
+    /// Back to where the last name was followed, or forward again.
+    pub fn go_along(&mut self, is_back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.place(None, cx);
+        let place = if is_back {
+            self.trail.go_back(here)
+        } else {
+            self.trail.go_ahead(here)
+        };
+        if let Some(place) = place {
+            self.go_to(place, window, cx);
+        }
+    }
+
+    fn go_to(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        match place {
+            Place::Git => self.show_screen(Screen::Git, window, cx),
+            Place::File { commit, path, line } => {
+                let viewer = self.explorer.read(cx).viewer().clone();
+                viewer.update(cx, |viewer, cx| {
+                    viewer.land(commit, path.clone(), line, cx);
+                });
+                if self.here(cx) != Some(commit) {
+                    self.reveal(commit, window, cx);
+                }
+                self.browse_commit(commit, cx);
+                self.explorer
+                    .update(cx, |explorer, cx| explorer.jump(&path, window, cx));
+                self.show_screen(Screen::Files, window, cx);
+                viewer.focus_handle(cx).focus(window, cx);
+            }
+        }
+        let ways = self.trail.ways();
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_ways(ways, cx));
+    }
+
     /// The whole file instead of its changes.
     pub fn show_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.files.read(cx).selected().map(ToOwned::to_owned);
@@ -1807,7 +1891,6 @@ fn branch_name(answers: &Answers) -> Result<String, SharedString> {
     Ok(name.replace(' ', "-"))
 }
 
-/// What to say when it worked. `None` when it can be seen anyway.
 /// A step in the menu: what was done, and when.
 fn listed_step(menu: PopupMenu, action: Box<dyn Action>, step: &(SharedString, i64)) -> PopupMenu {
     let (title, time) = step.clone();
@@ -1826,6 +1909,7 @@ fn listed_step(menu: PopupMenu, action: Box<dyn Action>, step: &(SharedString, i
     })
 }
 
+/// What to say when it worked. `None` when it can be seen anyway.
 fn done(operation: &Operation) -> Option<String> {
     Some(match operation {
         Operation::Fetch => "Fetched".into(),
@@ -1920,7 +2004,22 @@ impl Render for Project {
             .min_w_0()
             .h_full()
             // Buttons say what they do while Shift is held.
-            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()));
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    // And names in the code are links while Ctrl is.
+                    let viewer = this.viewer(cx).clone();
+                    viewer.update(cx, |viewer, cx| viewer.hold(&event.modifiers, window, cx));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.go_along(true, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.go_along(false, window, cx)),
+            );
         // The list of files has the focus: the keys still decide the conflict beside it.
         let page = page
             .on_action(cx.listener(|this, _: &TakeOurs, _, cx| {

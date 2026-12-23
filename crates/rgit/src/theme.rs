@@ -198,6 +198,10 @@ pub const SIGN_WIDTH: Pixels = px(20.);
 pub const CODE_END: Pixels = px(16.);
 /// The place of the bar that scrolls code to the side.
 pub const SIDE_BAR_HEIGHT: Pixels = px(14.);
+/// The list of definitions or usages.
+pub const CHOICES_WIDTH: Pixels = px(560.);
+/// Below a name that leads somewhere.
+pub const UNDERLINE: Pixels = px(1.);
 pub const BLAME_WIDTH: Pixels = px(300.);
 pub const STAGE_WIDTH: Pixels = px(316.);
 pub const STAGE_RANGE: Range<Pixels> = px(200.)..px(520.);
@@ -363,6 +367,11 @@ pub fn sidebar_row_height() -> Pixels {
 
 pub fn file_row_height() -> Pixels {
     row(28., 24.)
+}
+
+/// A line of code and the place it is in.
+pub fn choice_height() -> Pixels {
+    code_row_height() * 2. + px(4.)
 }
 
 /// A line of code, in proportion to its letters.

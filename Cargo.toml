@@ -14,6 +14,7 @@ publish = false
 rgit-core = { path = "crates/rgit-core" }
 rgit-hosting = { path = "crates/rgit-hosting" }
 rgit-graph = { path = "crates/rgit-graph" }
+rgit-symbols = { path = "crates/rgit-symbols" }
 rgit-update = { path = "crates/rgit-update" }
 
 async-channel = "2.5"

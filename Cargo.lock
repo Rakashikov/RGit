@@ -7083,6 +7083,7 @@ version = "0.1.3"
 dependencies = [
  "gix",
  "rgit-graph",
+ "rgit-symbols",
  "serde",
  "serde_json",
  "similar",
@@ -7104,6 +7105,10 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq",
 ]
+
+[[package]]
+name = "rgit-symbols"
+version = "0.1.3"
 
 [[package]]
 name = "rgit-update"

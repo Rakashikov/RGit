@@ -181,6 +181,30 @@ impl GitCommand {
         Ok((output, is_whole))
     }
 
+    /// Like [`Self::run`] for commands that say with 1 that they have found nothing. Reads no more
+    /// than `limit` bytes.
+    pub(crate) fn search(&self, dir: &Path, limit: usize) -> Result<Vec<u8>> {
+        let mut child = self.start(dir, Stdio::null())?;
+        let mut output = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let most = u64::try_from(limit).unwrap_or(u64::MAX);
+            let read = stdout.take(most).read_to_end(&mut output);
+            read.map_err(crate::error::read)?;
+        }
+        if output.len() >= limit {
+            // It may have ended in this moment.
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(crate::error::read)?;
+        if output.is_empty() && status.code() != Some(1) && !status.success() {
+            return Err(Error::Command {
+                command: self.to_string(),
+                said: String::new(),
+            });
+        }
+        Ok(output)
+    }
+
     /// Runs in `dir` and returns stdout. No shell is involved: arguments arrive as they are.
     pub fn run(&self, dir: &Path) -> Result<Vec<u8>> {
         let child = self.start(dir, Stdio::piped())?;

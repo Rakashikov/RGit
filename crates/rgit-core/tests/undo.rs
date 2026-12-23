@@ -19,7 +19,10 @@ use rgit_core::{
 fn whole(f: &Fixture) -> String {
     let mut all = vec![
         std::fs::read_to_string(f.path().join(".git/HEAD")).unwrap(),
-        f.git(["for-each-ref", "--format=%(refname) %(objectname)"]),
+        f.git([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+        ]),
         f.git(["stash", "list", "--format=%H %gs %gd", "--date=unix"]),
         f.git(["config", "--local", "--list"]),
         f.git(["ls-files", "--stage"]),
@@ -318,7 +321,12 @@ fn remotes_with_their_branches() {
     let name = || "origin".to_owned();
     there_and_back(&f, &[Operation::AddRemote { name: name(), url }]);
     f.git(["branch", "--set-upstream-to=origin/main"]);
+    // A clone has it, and a newer Git also makes it with a fetch.
+    f.git(["remote", "set-head", "origin", "main"]);
+    let head = f.path().join(".git/refs/remotes/origin/HEAD");
+    assert!(head.exists());
     there_and_back(&f, &[Operation::RemoveRemote { name: name() }]);
+    assert!(!head.exists(), "it would lead to a branch that is gone");
 }
 
 #[test]
@@ -411,23 +419,9 @@ fn a_forced_push_brings_back_what_it_has_replaced() {
     assert_eq!(on(&server), before);
 }
 
-#[test]
-fn typed_commands_that_destroy() {
-    for line in [
-        "reset --hard HEAD~1",
-        "clean -fd",
-        "checkout -- one.txt",
-        "restore --staged --worktree .",
-        "rm -f one.txt",
-        "stash",
-        "stash -u",
-        "add .",
-        "config user.nick x",
-        "tag here",
-        "branch -m other",
-        "checkout --detach HEAD~1",
-        "mv three.txt moved",
-    ] {
+/// Types every line into a repository of its own, and takes back what it has done.
+fn typed_and_taken_back(lines: &[&str]) {
+    for line in lines {
         let f = at_work();
         let before = whole(&f);
         let typed = Typed::parse(line).unwrap();
@@ -440,6 +434,32 @@ fn typed_commands_that_destroy() {
         }
         assert_eq!(whole(&f), before, "{line}");
     }
+}
+
+#[test]
+fn typed_commands_that_destroy() {
+    typed_and_taken_back(&[
+        "reset --hard HEAD~1",
+        "clean -fd",
+        "checkout -- one.txt",
+        "restore --staged --worktree .",
+    ]);
+}
+
+#[test]
+fn typed_commands_that_put_work_away() {
+    typed_and_taken_back(&["rm -f one.txt", "stash", "stash -u", "mv three.txt moved"]);
+}
+
+#[test]
+fn typed_commands_that_change_little() {
+    typed_and_taken_back(&[
+        "add .",
+        "config user.nick x",
+        "tag here",
+        "branch -m other",
+        "checkout --detach HEAD~1",
+    ]);
 }
 
 #[test]
@@ -495,4 +515,66 @@ fn a_worktree_has_an_undo_of_its_own() {
     );
     assert!(place.join("two.txt").exists());
     assert_eq!(whole(&f), here);
+}
+
+#[test]
+fn an_alias_never_replaces_a_command_of_git() {
+    let f = at_work();
+    let before = whole(&f);
+    f.git(["config", "alias.reset", "log"]);
+    let with_alias = whole(&f);
+    let typed = Typed::parse("reset --hard HEAD~1").unwrap();
+    let answer = f.repo().type_in(&typed, 80, &Stop::default(), &mut |_| ());
+    assert!(answer.is_success());
+    assert_ne!(whole(&f), before);
+    f.repo().revert(&answer.steps[0]).unwrap();
+    assert_eq!(whole(&f), with_alias);
+}
+
+#[test]
+fn a_commit_that_is_refused_leaves_the_staged_files_alone() {
+    let f = at_work();
+    let hook = f.path().join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let before = whole(&f);
+    let commit = Operation::Commit {
+        message: "all".into(),
+        amend: false,
+        all: true,
+    };
+    assert!(f.repo().perform(&commit).is_err());
+    assert_eq!(whole(&f), before);
+}
+
+#[test]
+fn a_push_without_its_tags_can_still_be_taken_back() {
+    let server = server();
+    let f = Fixture::new();
+    f.commit("one");
+    f.git(["tag", "v1"]);
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    f.git(["push", "origin", "v1"]);
+    let before = on(&server);
+    f.commit("two");
+    // The server knows another commit by this name.
+    f.git(["tag", "--force", "v1"]);
+    let push = Operation::Push {
+        remote: "origin".into(),
+        branch: "main".into(),
+        to: "main".into(),
+        force: false,
+        tags: true,
+    };
+    let Outcome::Failed { step, .. } = f.repo().perform(&push).unwrap() else {
+        panic!("the tag cannot be pushed");
+    };
+    assert_ne!(on(&server), before);
+    f.repo().revert(&step).unwrap();
+    assert_eq!(on(&server), before);
 }

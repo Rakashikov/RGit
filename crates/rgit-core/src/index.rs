@@ -118,7 +118,7 @@ impl Repo {
         self.read_tree(trees.before)
     }
 
-    fn read_tree(&self, tree: ObjectId) -> Result<()> {
+    pub(crate) fn read_tree(&self, tree: ObjectId) -> Result<()> {
         let root = self.root();
         GitCommand::new(["read-tree"])
             .arg(tree.to_string())

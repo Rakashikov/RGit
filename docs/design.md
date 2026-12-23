@@ -95,6 +95,13 @@ Another commit changes the content and nothing else: the same file stays open at
 yet says so. What the commit has changed carries the same letter as in the list of changes, folders with a change inside a
 dot, and new lines a green edge. Nothing can be staged here, so those keys do nothing.
 
+## Names in the code
+
+With Ctrl held the name under the mouse is a link, wherever code is shown: in a file, in changes and in blame. It gets the link
+colour and a line below, nothing moves, and a small card says what it is and where. A click goes to the definition in Files:
+the line stands in the middle, stays marked, and a light runs along it once. Several definitions, or the usages of a definition,
+open a list at the mouse with code first and comments last. Going back leads to the same line, or to the graph as it was left.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output

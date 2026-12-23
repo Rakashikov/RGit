@@ -396,7 +396,9 @@ impl Terminal {
         if self.columns != columns {
             self.columns = columns;
             self.marked = None;
-            self.lay_out(true);
+            // Whoever reads further up stays there.
+            let is_at_end = self.scroll.is_scrolled_to_end().unwrap_or(true);
+            self.lay_out(is_at_end);
             cx.notify();
         }
     }
