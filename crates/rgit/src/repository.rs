@@ -430,6 +430,17 @@ impl Repository {
         this
     }
 
+    /// Whether this is the repository in `folder`. One folder can be written in several ways: with
+    /// a short name, through a link, in other letters. Git knows it by one of them.
+    pub fn is_in(&self, folder: &Path) -> bool {
+        let refs = self.refs();
+        let worktrees = refs.map(|refs| &refs.worktrees[..]).unwrap_or_default();
+        self.path == folder
+            || worktrees
+                .iter()
+                .any(|one| one.is_current && one.path == folder)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

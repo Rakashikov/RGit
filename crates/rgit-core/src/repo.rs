@@ -610,7 +610,9 @@ fn worktrees(repo: &gix::Repository) -> Vec<Worktree> {
     let Ok(all) = repo.worktrees_including_main() else {
         return Vec::new();
     };
-    let here = std::path::absolute(repo.git_dir()).ok();
+    // The same folder may be written in another way here than where Git has noted it.
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let here = real(repo.git_dir());
     let all: Vec<_> = all
         .enumerate()
         .filter_map(|(ix, one)| {
@@ -620,7 +622,7 @@ fn worktrees(repo: &gix::Repository) -> Vec<Worktree> {
             // With the slashes of this computer.
             let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
             Some(Worktree {
-                is_current: std::path::absolute(one.git_dir()).ok() == here,
+                is_current: here.is_some() && real(one.git_dir()) == here,
                 is_main: ix == 0,
                 is_missing: !path.is_dir(),
                 head: head(&one).ok()?,

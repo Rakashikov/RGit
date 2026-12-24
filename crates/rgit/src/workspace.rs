@@ -89,6 +89,12 @@ struct Tab {
     _subscription: Subscription,
 }
 
+impl Tab {
+    fn is_in(&self, folder: &Path, cx: &App) -> bool {
+        self.path == folder || self.project.read(cx).repository().read(cx).is_in(folder)
+    }
+}
+
 /// A tab on its way to another place.
 #[derive(Clone)]
 struct DraggedTab(usize, SharedString);
@@ -241,7 +247,8 @@ impl Workspace {
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        if let Some(ix) = self.tabs.iter().position(|tab| tab.path == path) {
+        let known = self.tabs.iter().position(|tab| tab.is_in(&path, cx));
+        if let Some(ix) = known {
             return self.activate(Some(ix), window, cx);
         }
         let project = cx.new(|cx| Project::new(path.clone(), window, cx));
@@ -327,7 +334,8 @@ impl Workspace {
         self.remember(cx);
         let shown = self.active.and_then(|ix| self.tabs.get(ix));
         let shown = shown.map(|tab| tab.path.clone());
-        self.tabs.retain(|tab| !paths.contains(&tab.path));
+        self.tabs
+            .retain(|tab| !paths.iter().any(|path| tab.is_in(path, cx)));
         self.closed.extend_from_slice(paths);
         let too_many = self.closed.len().saturating_sub(CLOSED_TABS);
         self.closed.drain(..too_many);

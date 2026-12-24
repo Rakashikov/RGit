@@ -2446,6 +2446,50 @@ async fn a_branch_opens_in_a_worktree_of_its_own(cx: &mut TestAppContext) {
     assert_eq!(tabs(cx), 1);
 }
 
+/// Git notes the real place of a folder, whatever way led to it.
+#[gpui_kit::test]
+async fn a_folder_behind_a_link_is_the_same_folder(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let (real, beside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let link = beside.path().join("link");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, real.path()])
+            .output();
+        assert!(made.unwrap().status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+
+    let place = link.join("there");
+    f.dispatch(
+        Perform(Operation::AddWorktree {
+            path: place.to_string_lossy().into_owned(),
+            branch: "side".into(),
+            from: WorktreeFrom::Existing,
+        }),
+        cx,
+    );
+    let tabs = |cx: &mut TestAppContext| cx.update(|cx| f.view.read(cx).len());
+    assert_eq!(tabs(cx), 2);
+    f.dispatch(actions::PreviousTab, cx);
+    f.dispatch(actions::Refresh, cx);
+    let path = cx.update(|cx| {
+        let refs = f.repository(cx).refs().unwrap();
+        refs.elsewhere("side").unwrap().path.clone()
+    });
+    // The other name for it leads to the same tab, and the tab goes with the folder.
+    f.dispatch(actions::OpenPath(path.clone()), cx);
+    assert_eq!(tabs(cx), 2);
+    f.dispatch(actions::PreviousTab, cx);
+    let path = path.to_string_lossy().into_owned();
+    f.dispatch(Perform(Operation::RemoveWorktree { path }), cx);
+    assert!(!place.exists());
+    assert_eq!(tabs(cx), 1);
+}
+
 #[gpui_kit::test]
 async fn the_palette_runs_what_was_chosen(cx: &mut TestAppContext) {
     let f = Fixture::open(repository(), cx).await;
