@@ -17,8 +17,9 @@ use crate::{
         ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository, NewTagHere,
         OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Question, Redo,
         Refresh, SearchFiles, SearchNames, SearchText, ShowFiles, ShowGit, ShowLog, ShowSettings,
-        ShowShortcuts, ShowSummary, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal, ToggleTimeline, Undo,
+        ShowShortcuts, ShowSummary, StashAll, ToggleFolders, ToggleLayers, ToggleOverview,
+        ToggleSeparateChanges, ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal,
+        ToggleTimeline, Undo,
     },
     clashes,
     project::Project,
@@ -220,6 +221,11 @@ fn commands() -> Vec<Entry> {
             "Diff in one or two columns",
             IconName::Columns2,
             ToggleSplit,
+        ),
+        entry(
+            "Changed files as a list or in their folders",
+            IconName::FolderTree,
+            ToggleFolders,
         ),
         entry(
             "Hide or show changes of spaces",

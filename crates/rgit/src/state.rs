@@ -8,7 +8,7 @@ use gpui_kit::WindowBounds;
 use rgit_core::{Choice, Seen};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
-use crate::actions::Scope;
+use crate::{actions::Scope, files::FileList};
 
 /// Where the window is when it is not maximized, in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +58,9 @@ pub struct ProjectState {
     #[serde(deserialize_with = "lenient")]
     pub unfolded: BTreeSet<String>,
     pub file: Option<String>,
+    /// Folders that were closed among the uncommitted files.
+    #[serde(deserialize_with = "lenient")]
+    pub closed_folders: BTreeSet<(FileList, String)>,
     /// The message that was begun.
     pub subject: String,
     pub body: String,

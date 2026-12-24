@@ -88,6 +88,9 @@ pub struct Settings {
     pub hides_spaces: bool,
     /// Uncommitted changes have a page of their own instead of a place below the graph.
     pub separate_changes: bool,
+    /// Changed files stand in their folders, not one below the other.
+    #[serde(deserialize_with = "state::lenient")]
+    pub files_in_folders: bool,
     /// Changes, authors or history: how the last file was looked at.
     pub file_view: FileView,
     pub pull_with_rebase: bool,
@@ -116,6 +119,7 @@ impl Default for Settings {
             split_diff: false,
             hides_spaces: false,
             separate_changes: false,
+            files_in_folders: false,
             file_view: FileView::Diff,
             pull_with_rebase: false,
             fetch_minutes: 0,

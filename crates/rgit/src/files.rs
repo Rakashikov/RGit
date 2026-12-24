@@ -1,6 +1,12 @@
 //! The files of the selected commit, or the next commit and what goes into it.
 
-use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+    rc::Rc,
+    time::Instant,
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
@@ -15,7 +21,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputState, Textarea, TextareaState},
-        menu::ContextMenuExt as _,
+        menu::{ContextMenuExt as _, PopupMenu},
         resizable::resizable_panel,
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
@@ -33,9 +39,9 @@ use rgit_hosting::{Checks, Request};
 
 use crate::{
     actions::{
-        Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, LIST, OpenFile, OpenPath,
-        Perform, Question, RevealCommit, SelectAllFiles, SelectNext, SelectPrevious, ShowFile,
-        ToggleAllFiles, ToggleFile,
+        Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, FoldItem, LIST, OpenFile,
+        OpenPath, Perform, Question, RevealCommit, SelectAllFiles, SelectNext, SelectPrevious,
+        ShowFile, ToggleAllFiles, ToggleFile, UnfoldItem,
     },
     additions::DraggedFiles,
     controls,
@@ -48,8 +54,11 @@ use crate::{
     theme, time,
 };
 
+mod folders;
 mod request;
 
+use folders::{Line, List, Opening};
+pub use folders::{List as FileList, guides};
 pub use request::settle_button;
 
 /// The text of a commit comes in this many rows after its title.
@@ -66,7 +75,13 @@ pub struct FilePanel {
     /// appears in parts.
     wanted: Showing,
     details: Option<Details>,
+    /// In the order in which they are shown.
     rows: Rc<Vec<Row>>,
+    /// What stands in the list of all files and in both parts: files, and folders if they are shown.
+    lines: [Rc<Vec<Line>>; 3],
+    in_folders: bool,
+    closed: BTreeSet<(List, String)>,
+    opening: Option<Opening>,
     /// The file whose changes are shown.
     selected: Option<String>,
     /// All selected files, the one on the screen too. Empty while there is only that one.
@@ -101,7 +116,7 @@ pub struct FilePanel {
     entrance: motion::Entrance<Showing>,
     drawn: Instant,
     discussion: Entity<Discussion>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,6 +286,7 @@ impl FilePanel {
             }),
             cx.observe(&subject, |_, _, cx| cx.notify()),
             cx.observe(&discussion, |_, _, cx| cx.notify()),
+            cx.observe_global::<session::Session>(Self::settings_changed),
         ];
         let mut this = Self {
             repository,
@@ -278,6 +294,10 @@ impl FilePanel {
             wanted: Showing::Working,
             details: None,
             rows: Rc::default(),
+            lines: Default::default(),
+            in_folders: session::settings(cx).files_in_folders,
+            closed: BTreeSet::new(),
+            opening: None,
             selected: None,
             marked: HashSet::new(),
             anchor: None,
@@ -351,10 +371,8 @@ impl FilePanel {
 
     fn select_in(&mut self, part: Part, ix: usize, cx: &mut Context<Self>) {
         self.part = part;
-        if let Some(at) = self.listed(part).iter().position(|row| *row == ix) {
-            self.part_scrolls[part as usize].scroll_to_item(at, ScrollStrategy::Nearest);
-        }
         self.select(ix, cx);
+        self.scroll_to(Some(part), ix);
     }
 
     pub fn show(&mut self, showing: Showing, cx: &mut Context<Self>) {
@@ -373,6 +391,8 @@ impl FilePanel {
             self.about_open = 0.;
             self.selected = None;
             self.repository_changed(cx);
+            // Even with the same files these are other lists.
+            self.lay_out();
             self.select_first(cx);
             return;
         }
@@ -449,7 +469,12 @@ impl FilePanel {
     ) {
         self.showing = showing;
         self.details = details;
-        self.rows = Rc::new(changes.into_iter().map(Row::committed).collect());
+        // Another commit has other folders. Those of the uncommitted files stay as they are.
+        self.closed.retain(|(list, _)| *list != List::Commit);
+        let mut rows: Vec<_> = changes.into_iter().map(Row::committed).collect();
+        folders::arrange(&mut rows, self.in_folders, false);
+        self.rows = Rc::new(rows);
+        self.lay_out();
         self.select_first(cx);
     }
 
@@ -511,10 +536,7 @@ impl FilePanel {
             })
             .collect();
         let is_pending = repository.is_pending();
-        rows.sort_by(|a, b| {
-            let key = |row: &Row| (!row.is_conflicted(), row.path.to_lowercase());
-            key(a).cmp(&key(b))
-        });
+        folders::arrange(&mut rows, self.in_folders, true);
         // `git rm --cached` reports a file twice: deleted, and new.
         rows.dedup_by(|a, b| a.path == b.path);
         if *self.rows == rows {
@@ -541,6 +563,7 @@ impl FilePanel {
         let is_conflicted = |rows: &[Row], ix: usize| rows.get(ix).is_some_and(Row::is_conflicted);
         let was_conflicted = was_at.is_some_and(|ix| is_conflicted(&self.rows, ix));
         self.rows = Rc::new(rows);
+        self.lay_out();
         // What left the list is no longer selected.
         let part = self.current_part(cx);
         let here = self
@@ -555,8 +578,8 @@ impl FilePanel {
         let is_resolved = self
             .selected_ix()
             .is_some_and(|ix| was_conflicted && !is_conflicted(&self.rows, ix));
-        // One conflict less: on to the next one. They stand first.
-        if is_resolved && is_conflicted(&self.rows, 0) {
+        // One conflict less: on to the next one.
+        if is_resolved && self.conflict_count() > 0 {
             return self.select_first(cx);
         }
         if let Some((part, at)) = left
@@ -619,12 +642,24 @@ impl FilePanel {
             return;
         }
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        // Conflicts have to be settled before anything else.
+        let first = |part: Option<Part>| {
+            let list = self.list(part);
+            let is_conflicted = |ix: &usize| self.rows.get(*ix).is_some_and(Row::is_conflicted);
+            let conflict = list.iter().copied().find(is_conflicted);
+            let seen = conflict.or_else(|| self.in_sight(part).next());
+            seen.or(list.first().copied())
+        };
         if self.is_parted(cx)
-            && let Some(ix) = self.listed(Part::Unstaged).first()
+            && let Some(ix) = first(Some(Part::Unstaged))
         {
-            return self.select_in(Part::Unstaged, *ix, cx);
+            return self.select_in(Part::Unstaged, ix, cx);
         }
-        self.select(0, cx);
+        let ix = first(None).unwrap_or(0);
+        self.select(ix, cx);
+        if ix > 0 {
+            self.scroll_to(None, ix);
+        }
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -636,8 +671,10 @@ impl FilePanel {
 
     pub fn select_path(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(ix) = self.rows.iter().position(|row| row.path == path) {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             self.select(ix, cx);
+            let part = self.current_part(cx);
+            self.open_around(part, path);
+            self.scroll_to(part, ix);
         }
     }
 
@@ -661,31 +698,36 @@ impl FilePanel {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.is_parted(cx) {
-            // Both lists are one way for the arrow keys.
-            let places: Vec<_> = Part::ALL
-                .into_iter()
-                .flat_map(|part| self.listed(part).into_iter().map(move |ix| (part, ix)))
-                .collect();
-            let now = self.selected_part().zip(self.selected_ix());
-            let at = places.iter().position(|place| Some(*place) == now);
-            let at = at.map_or(0, |at| {
-                at.saturating_add_signed(delta)
-                    .min(places.len().saturating_sub(1))
-            });
-            if let Some((part, ix)) = places.get(at) {
-                self.select_in(*part, *ix, cx);
-            }
-            return;
-        }
-        let Some(last) = self.rows.len().checked_sub(1) else {
-            return;
+        // Both parts are one way for the arrow keys.
+        let lists = if self.is_parted(cx) {
+            Part::ALL.map(Some).to_vec()
+        } else {
+            vec![None]
         };
-        let ix = self
-            .selected_ix()
-            .map_or(0, |ix| ix.saturating_add_signed(delta).min(last));
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        self.select(ix, cx);
+        let places = lists.into_iter();
+        let places = places.flat_map(|part| self.in_sight(part).map(move |ix| (part, ix)));
+        let places: Vec<_> = places.collect();
+        let now = self.selected_ix().map(|ix| (self.current_part(cx), ix));
+        let at = places.iter().position(|place| Some(*place) == now);
+        let at = match (at, now) {
+            (Some(at), _) => at.saturating_add_signed(delta),
+            // It is in a closed folder: go on from there.
+            (None, Some((part, ix))) => {
+                let order = |part: Option<Part>| part.map_or(0, |part| part as usize);
+                let now = (order(part), ix);
+                let next = places.partition_point(|(part, ix)| (order(*part), *ix) < now);
+                if delta > 0 {
+                    next
+                } else {
+                    next.saturating_sub(1)
+                }
+            }
+            (None, None) => 0,
+        };
+        if let Some((part, ix)) = places.get(at).or(places.last()) {
+            self.select_only(*part, *ix, cx);
+            self.scroll_to(*part, *ix);
+        }
     }
 
     /// The part whose list has the selection. `None` when all files stand in one list.
@@ -781,10 +823,12 @@ impl FilePanel {
         let at = list.iter().position(|ix| Some(*ix) == now);
         let next = at.and_then(|at| list.get(at.checked_add_signed(delta)?));
         if let Some(ix) = next {
-            if part.is_none() {
-                self.scroll.scroll_to_item(*ix, ScrollStrategy::Nearest);
+            let ix = *ix;
+            self.select_through(part, ix, cx);
+            if let Some(path) = self.selected.clone() {
+                self.open_around(part, &path);
             }
-            self.select_through(part, *ix, cx);
+            self.scroll_to(part, ix);
         }
     }
 
@@ -840,6 +884,9 @@ impl FilePanel {
     pub fn keep_in(&self, state: &mut ProjectState, cx: &App) {
         let restored = self.restored.as_ref().map(|(_, path)| path);
         state.file = restored.or(self.selected.as_ref()).cloned();
+        let closed = self.closed.iter();
+        let closed = closed.filter(|(list, _)| *list != List::Commit);
+        state.closed_folders = closed.cloned().collect();
         let message = Some(self.message(cx)).filter(|message| !message.is_empty());
         // What Git has written comes from Git again.
         if message.is_none() || message == self.prepared || message == self.amended {
@@ -861,6 +908,8 @@ impl FilePanel {
         cx: &mut Context<Self>,
     ) {
         self.restored = state.file.clone().map(|path| (showing, path));
+        self.closed.extend(state.closed_folders.iter().cloned());
+        self.lay_out();
         self.amending = state.amends.as_ref().and_then(|id| id.parse().ok());
         let (subject, body) = (state.subject.clone(), state.body.clone());
         self.subject
@@ -989,7 +1038,7 @@ impl FilePanel {
         let several: Option<Rc<[String]>> = batch
             .as_ref()
             .map(|rows| movable(rows).flat_map(Row::paths).collect());
-        let listed = part.map(|part| self.listed(part));
+        let lines = self.lines(part).clone();
         let selected_part = self.selected_part();
         let is_working = self.showing == Showing::Working;
         let is_paused = self.repository.read(cx).progress().is_some();
@@ -999,18 +1048,26 @@ impl FilePanel {
         };
         let colors = cx.theme();
         range
-            .filter_map(|ix| {
-                let light = self.entrance.part(ix);
-                let ix = match &listed {
-                    Some(listed) => *listed.get(ix)?,
-                    None => ix,
+            .filter_map(|line| {
+                let (ix, depth) = match lines.get(line)? {
+                    Line::File { ix, depth } => (*ix, *depth),
+                    Line::Folder(folder) => {
+                        return Some(self.render_folder(part, line, folder, cx));
+                    }
                 };
                 let row = self.rows.get(ix)?;
+                let light = self.light(part, line, &row.path);
                 let viewed = part.map(|part| part.view(row));
                 let row = viewed.as_ref().unwrap_or(row);
                 let is_selected =
                     self.is_marked(&row.path) && (part.is_none() || part == selected_part);
                 let (name, folder) = row.name();
+                // The folder stands above the file already. Where it came from does not.
+                let about = match &row.from {
+                    Some(from) if self.in_folders => format!("from {from}"),
+                    _ if self.in_folders => String::new(),
+                    _ => folder.to_owned(),
+                };
                 let (letter, color) = letter(row.change, cx);
                 let path = row.path.clone();
                 let batch = batch.clone().filter(|_| is_selected);
@@ -1087,6 +1144,16 @@ impl FilePanel {
                             )
                         },
                     )
+                    .when(self.in_folders, |element| {
+                        // As far in as the names of the folders beside it.
+                        element.child(
+                            h_flex()
+                                .flex_none()
+                                .h_full()
+                                .children(guides(depth, cx))
+                                .child(div().w(theme::TREE_INDENT)),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -1116,7 +1183,7 @@ impl FilePanel {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(colors.muted_foreground)
-                                    .child(folder.to_owned()),
+                                    .child(about),
                             ),
                     )
                     .when(is_working, |element| {
@@ -1148,7 +1215,10 @@ impl FilePanel {
                                 })),
                         )
                     });
-                let element = element.opacity(light);
+                let element = element
+                    .relative()
+                    .left(theme::ENTRY * (light - 1.))
+                    .opacity(light);
                 Some(match batch {
                     Some(rows) => {
                         batch_menu(element, part, rows, is_working, is_paused).into_any_element()
@@ -1221,7 +1291,7 @@ impl FilePanel {
             .child(
                 uniform_list(
                     "files",
-                    self.rows.len(),
+                    self.lines(None).len(),
                     cx.processor(|this, range, _, cx| this.render_rows(None, range, cx)),
                 )
                 .track_scroll(&self.scroll)
@@ -1296,6 +1366,9 @@ impl FilePanel {
                             .text_color(muted)
                             .child(count.to_string()),
                     )
+                    .when(part == Part::Unstaged, |header| {
+                        header.child(self.render_switch())
+                    })
                     .child(
                         controls::text(id, every.is_some(), cx)
                             .label(label)
@@ -1319,7 +1392,7 @@ impl FilePanel {
                     .child(
                         uniform_list(
                             part.name(),
-                            count,
+                            self.lines(Some(part)).len(),
                             cx.processor(move |this, range, _, cx| {
                                 this.render_rows(Some(part), range, cx)
                             }),
@@ -1387,6 +1460,7 @@ impl FilePanel {
             .child(div().flex_none().font_semibold().child(title))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_color(if conflicts > 0 {
@@ -1396,6 +1470,9 @@ impl FilePanel {
                     })
                     .child(note),
             )
+            .when(!self.is_parted(cx), |header| {
+                header.child(self.render_switch())
+            })
     }
 
     /// The text about a commit opens and changes its height smoothly: the files below it glide.
@@ -1414,7 +1491,7 @@ impl FilePanel {
 
     fn render_commit_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
-        let total = total(&self.rows);
+        let total = total(&*self.rows);
         let id_button = |label: SharedString, id: ObjectId| {
             Button::new(SharedString::from(format!("go {id}")))
                 .link()
@@ -1551,7 +1628,9 @@ impl FilePanel {
             .child(
                 header(cx)
                     .child(div().font_semibold().child(files(self.rows.len())))
-                    .child(render_counts(total, cx)),
+                    .child(render_counts(total, cx))
+                    .child(div().flex_1())
+                    .child(self.render_switch()),
             )
     }
 
@@ -1732,8 +1811,8 @@ pub fn files(count: usize) -> String {
     format!("{count} {}", if count == 1 { "file" } else { "files" })
 }
 
-pub fn total(rows: &[Row]) -> Counts {
-    let counts = rows.iter().filter_map(|row| row.counts);
+pub fn total<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Counts {
+    let counts = rows.into_iter().filter_map(|row| row.counts);
     counts.fold(Counts::default(), |sum, counts| Counts {
         added: sum.added.saturating_add(counts.added),
         removed: sum.removed.saturating_add(counts.removed),
@@ -1809,47 +1888,62 @@ fn batch_menu(
     is_working: bool,
     is_paused: bool,
 ) -> impl IntoElement {
-    element.context_menu(move |menu, _, _| {
-        let count = movable(&rows).count();
-        let many = if count == 1 { "File" } else { "Files" };
-        let menu = match moving(part, &rows).filter(|_| is_working) {
-            Some(operation) => {
-                let is_staged = matches!(operation, Operation::Unstage { .. });
-                let label = match (part.is_some(), is_staged) {
-                    (true, false) => format!("Stage {count} {many}"),
-                    (true, true) => format!("Unstage {count} {many}"),
-                    (false, false) => format!("Include {count} {many} in Commit"),
-                    (false, true) => format!("Exclude {count} {many} from Commit"),
-                };
-                menu.menu(label, Box::new(Perform(operation)))
-            }
-            None => menu,
-        };
-        let menu = if is_working {
-            // Files in conflict, too: discarding them settles the conflict.
-            let paths = rows.iter().flat_map(Row::paths).collect();
-            menu.menu_with_enable(
-                format!("Discard Changes in {} Files…", rows.len()),
-                Box::new(Perform(Operation::Discard { paths })),
-                !is_paused,
-            )
-            .menu_with_enable(
-                format!("Add {count} {many} to an Earlier Commit…"),
-                Box::new(Ask(Question::AddTo {
-                    paths: Some(movable(&rows).flat_map(Row::paths).collect()),
-                })),
-                !is_paused && count > 0,
-            )
-            .separator()
-        } else {
-            menu
-        };
-        let paths: Vec<_> = rows.iter().map(|row| row.path.as_str()).collect();
-        menu.menu(
-            format!("Copy {} Paths", paths.len()),
-            Box::new(crate::actions::Copy::new(paths.join("\n"))),
+    element.context_menu(move |menu, _, _| batch_items(menu, part, &rows, is_working, is_paused))
+}
+
+fn batch_items(
+    menu: PopupMenu,
+    part: Option<Part>,
+    rows: &[Row],
+    is_working: bool,
+    is_paused: bool,
+) -> PopupMenu {
+    let count = movable(rows).count();
+    let many = if count == 1 { "File" } else { "Files" };
+    let menu = match moving(part, rows).filter(|_| is_working) {
+        Some(operation) => {
+            let is_staged = matches!(operation, Operation::Unstage { .. });
+            let label = match (part.is_some(), is_staged) {
+                (true, false) => format!("Stage {count} {many}"),
+                (true, true) => format!("Unstage {count} {many}"),
+                (false, false) => format!("Include {count} {many} in Commit"),
+                (false, true) => format!("Exclude {count} {many} from Commit"),
+            };
+            menu.menu(label, Box::new(Perform(operation)))
+        }
+        None => menu,
+    };
+    let menu = if is_working {
+        // Files in conflict, too: discarding them settles the conflict.
+        let paths = rows.iter().flat_map(Row::paths).collect();
+        menu.menu_with_enable(
+            format!(
+                "Discard Changes in {}…",
+                if rows.len() == 1 {
+                    "1 File".to_owned()
+                } else {
+                    format!("{} Files", rows.len())
+                }
+            ),
+            Box::new(Perform(Operation::Discard { paths })),
+            !is_paused,
         )
-    })
+        .menu_with_enable(
+            format!("Add {count} {many} to an Earlier Commit…"),
+            Box::new(Ask(Question::AddTo {
+                paths: Some(movable(rows).flat_map(Row::paths).collect()),
+            })),
+            !is_paused && count > 0,
+        )
+        .separator()
+    } else {
+        menu
+    };
+    let paths: Vec<_> = rows.iter().map(|row| row.path.as_str()).collect();
+    menu.menu(
+        format!("Copy {} Paths", paths.len()),
+        Box::new(crate::actions::Copy::new(paths.join("\n"))),
+    )
 }
 
 /// What stands behind the last dot. `.env` has nothing there.
@@ -2090,6 +2184,10 @@ impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.animate(window, cx);
         self.entrance.update(self.showing.clone(), window, cx);
+        match &self.opening {
+            Some(opening) if !opening.is_over() => window.request_animation_frame(),
+            _ => self.opening = None,
+        }
         let is_working = self.showing == Showing::Working;
         let is_clean = is_working && self.rows.is_empty();
         let is_parted = self.is_parted(cx);
@@ -2104,6 +2202,8 @@ impl Render for FilePanel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &UnfoldItem, _, cx| this.fold(true, cx)))
+            .on_action(cx.listener(|this, _: &FoldItem, _, cx| this.fold(false, cx)))
             .on_action(cx.listener(|this, _: &ToggleFile, window, cx| {
                 this.toggle_selected(window, cx);
             }))

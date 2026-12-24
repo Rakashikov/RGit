@@ -572,7 +572,7 @@ impl Render for Stage {
             .child(
                 header(cx)
                     .child(div().font_semibold().child(format!("{count} {layers}")))
-                    .child(render_counts(total(&self.rows), cx)),
+                    .child(render_counts(total(&*self.rows), cx)),
             )
             .child(
                 div()

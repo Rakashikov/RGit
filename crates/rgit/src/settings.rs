@@ -327,6 +327,13 @@ impl SettingsView {
                 cx,
             ),
             toggle(
+                "Changed files in their folders",
+                "A tree instead of a list, for commits and for local changes",
+                settings.files_in_folders,
+                |settings, value| settings.files_in_folders = value,
+                cx,
+            ),
+            toggle(
                 "Grid behind the graph",
                 "",
                 look.has_grid,

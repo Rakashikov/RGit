@@ -870,6 +870,154 @@ async fn several_files_are_staged_at_once(cx: &mut TestAppContext) {
     assert_eq!(marked(&f, cx), ["second"]);
 }
 
+/// Three files in two folders, and one beside them.
+fn write_in_folders(dir: &Path) {
+    for path in ["src/app/a", "src/app/b", "src/web/c", "zero"] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "new\n").unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn local_changes_stand_in_their_folders(cx: &mut TestAppContext) {
+    let dir = repository();
+    write_in_folders(dir.path());
+    let f = Fixture::open(dir, cx).await;
+    // Rows that are still coming in cannot be clicked.
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(ToggleSeparateChanges, cx);
+    f.dispatch(GoToChanges, cx);
+    let staged = |f: &Fixture| f.git(["diff", "--cached", "--name-only"]);
+    let has = |id: &'static str, cx: &mut TestAppContext| {
+        let mut has = false;
+        f.in_window(cx, |window, _| has = window.try_find(id).is_some());
+        has
+    };
+    assert!(!has("unstaged src/", cx));
+    f.in_window(cx, |window, cx| window.click("folders", cx));
+    for id in ["unstaged src/", "unstaged src/app/", "unstaged src/app/a"] {
+        assert!(has(id, cx), "{id}");
+    }
+
+    // A closed folder keeps its files, and the arrow keys go past them.
+    f.in_window(cx, |window, cx| window.click("unstaged src/web/c", cx));
+    f.in_window(cx, |window, cx| window.click("unstaged src/app/", cx));
+    assert!(!has("unstaged src/app/a", cx));
+    f.dispatch(SelectPrevious, cx);
+    assert_eq!(parts(&f, cx).1.as_deref(), Some("src/web/c"));
+    f.dispatch(SelectNext, cx);
+    assert_eq!(parts(&f, cx).1.as_deref(), Some("zero"));
+
+    // The button of a folder is for everything in it, seen or not.
+    f.in_window(cx, |window, cx| window.click("Stage src/app/", cx));
+    assert_eq!(staged(&f), "src/app/a\nsrc/app/b");
+    assert!(has("staged src/app/a", cx) && !has("unstaged src/app/", cx));
+    f.in_window(cx, |window, cx| window.click("Unstage src/app/", cx));
+    assert_eq!(staged(&f), "");
+    // It is still closed, but only in this list.
+    assert!(has("unstaged src/app/", cx) && !has("unstaged src/app/a", cx));
+
+    // Ctrl + click takes the whole folder into the selection.
+    let ctrl = Modifiers::control();
+    f.in_window(cx, |window, cx| window.click("unstaged zero", cx));
+    f.in_window(cx, |window, cx| {
+        window.click_with_modifiers("unstaged src/app/", ctrl, cx);
+    });
+    assert_eq!(marked(&f, cx), ["src/app/a", "src/app/b", "zero"]);
+
+    // The keys close and open what is around the selected file.
+    f.in_window(cx, |window, cx| window.click("unstaged src/web/c", cx));
+    f.in_window(cx, |window, cx| window.press("left", cx));
+    assert!(has("unstaged src/web/", cx) && !has("unstaged src/web/c", cx));
+    f.in_window(cx, |window, cx| window.press("left", cx));
+    assert!(!has("unstaged src/web/", cx));
+    f.in_window(cx, |window, cx| window.press("right", cx));
+    f.in_window(cx, |window, cx| window.press("right", cx));
+    assert!(has("unstaged src/web/c", cx));
+
+    // Back in the list the same file is selected.
+    f.in_window(cx, |window, cx| window.press("t", cx));
+    assert!(!has("unstaged src/", cx));
+    assert_eq!(parts(&f, cx).1.as_deref(), Some("src/web/c"));
+}
+
+#[gpui_kit::test]
+async fn a_closed_folder_stays_closed_after_a_restart(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let dir = repository();
+    write_in_folders(dir.path());
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    // Rows that are still coming in cannot be clicked.
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(ToggleSeparateChanges, cx);
+    f.dispatch(GoToChanges, cx);
+    f.dispatch(actions::ToggleFolders, cx);
+    f.in_window(cx, |window, cx| window.click("unstaged zero", cx));
+    f.in_window(cx, |window, cx| window.click("unstaged src/app/", cx));
+    let f = f.restart(&file, cx).await;
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("unstaged src/app/").is_some());
+        assert!(window.try_find("unstaged src/app/a").is_none());
+        assert!(window.try_find("unstaged src/web/c").is_some());
+    });
+}
+
+#[gpui_kit::test]
+async fn files_of_a_commit_stand_in_their_folders(cx: &mut TestAppContext) {
+    let dir = repository();
+    write_in_folders(dir.path());
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "folders"]);
+    std::fs::write(dir.path().join("src/app/a"), "newer\n").unwrap();
+    std::fs::write(dir.path().join("src/web/c"), "newer\n").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    // Rows that are still coming in cannot be clicked.
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    cx.update(|cx| session::update(cx, |session| session.settings.files_in_folders = true));
+    let show = |showing: Showing, cx: &mut TestAppContext| {
+        let files = cx.update(|cx| f.project(cx).files().clone());
+        cx.update(|cx| files.update(cx, |files, cx| files.show(showing, cx)));
+        cx.run_until_parked();
+    };
+    let has = |id: &'static str, cx: &mut TestAppContext| {
+        let mut has = false;
+        f.in_window(cx, |window, _| has = window.try_find(id).is_some());
+        has
+    };
+    let last = f.git(["rev-parse", "HEAD"]).parse().unwrap();
+    show(Showing::Commit(last), cx);
+    cx.update(|cx| {
+        let files = f.project(cx).files().read(cx);
+        let paths: Vec<_> = files.rows().iter().map(|row| &*row.path).collect();
+        assert_eq!(paths, ["src/app/a", "src/app/b", "src/web/c", "zero"]);
+        assert_eq!(files.selected(), Some("src/app/a"));
+    });
+    f.in_window(cx, |window, cx| window.click("src/", cx));
+    assert!(has("src/", cx) && !has("src/app/", cx));
+    // Whoever is led to a file sees it.
+    let files = cx.update(|cx| f.project(cx).files().clone());
+    cx.update(|cx| files.update(cx, |files, cx| files.select_path("src/web/c", cx)));
+    assert!(has("src/web/c", cx));
+
+    // The box of a folder is for all its files.
+    cx.update(|cx| session::update(cx, |session| session.settings.separate_changes = false));
+    show(Showing::Working, cx);
+    f.in_window(cx, |window, cx| window.click("src/app/", cx));
+    assert!(!has("src/app/a", cx));
+    f.in_window(cx, |window, cx| window.click("stage src/", cx));
+    let staged = || f.git(["diff", "--cached", "--name-only"]);
+    assert_eq!(staged(), "src/app/a\nsrc/web/c");
+    // What was closed there is closed again after a look at a commit.
+    show(Showing::Commit(last), cx);
+    assert!(has("src/app/a", cx));
+    show(Showing::Working, cx);
+    assert!(has("src/app/", cx) && !has("src/app/a", cx));
+    f.in_window(cx, |window, cx| window.click("stage src/", cx));
+    assert_eq!(staged(), "");
+}
+
 #[gpui_kit::test]
 async fn shift_commits_and_pushes(cx: &mut TestAppContext) {
     let f = on_changes(cx).await;

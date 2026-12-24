@@ -24,7 +24,7 @@ installed when you close RGit. You can switch this off in the settings.
 
 - **Branch graph first.** History, branches and uncommitted work in one picture. A hollow commit
   is only on your computer, a dashed one is not committed yet.
-- **Commit exactly what you want.** Stage files, blocks or single lines, amend, commit and push.
+- **Commit exactly what you want.** Stage files, whole folders, blocks or single lines, amend, commit and push.
 - **Undo for everything.** Commits, merges, rebases, hard resets, stashes, discarded files, deleted branches, answers
   to conflicts, even a push. Go back one step or many, also after a restart. Only ignored files and merged pull requests stay as they are.
 - **Conflicts without markers.** Both files side by side, the result below, all at the same place.
@@ -49,6 +49,7 @@ installed when you close RGit. You can switch this off in the settings.
 - **Follow the code.** Ctrl and a click on a class, method or variable lead to its definition in the same commit, and from a
   definition to everything that uses it. PHP, JavaScript, TypeScript, Vue, Java, Kotlin, C#, Go, Rust, Python, Ruby, C and others.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
+- **Changed files as a list or in their folders.** One key switches, for commits, pull requests and local changes.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
@@ -91,6 +92,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl+N` / `Ctrl+Shift+N` | Go to a class or function / to a file |
 | `Ctrl+Shift+F` | Search text in all files |
 | `W` | Hide or show changes of spaces |
+| `T` | Changed files as a list or in their folders |
 | `Shift+click` / `Ctrl+click` | Select several files |
 | `Space` / `Shift+Space` | Stage or unstage the selected files / all files |
 | `Ctrl+Enter` / `Ctrl+Shift+Enter` | Commit / commit and push |

@@ -61,9 +61,9 @@ const MAX_FOUND: usize = 500;
 /// Whoever only passes a folder does not need to know who has changed what in it.
 const PATIENCE: Duration = Duration::from_millis(150);
 /// The rows of an opened folder come in one after another.
-const ROW_DELAY: Duration = Duration::from_millis(12);
-const ROW_ENTRY: Duration = Duration::from_millis(200);
-const ENTERING: usize = 24;
+pub const ROW_DELAY: Duration = Duration::from_millis(12);
+pub const ROW_ENTRY: Duration = Duration::from_millis(200);
+pub const ENTERING: usize = 24;
 
 pub struct Explorer {
     repository: Entity<Repository>,
@@ -884,15 +884,7 @@ impl Explorer {
                 let moving = self.moving(ix, &node.path, node.id, cx);
                 let light = self.entry(ix, &node.path);
                 let depth = if self.is_filtered { 0 } else { node.depth };
-                let guides = (0..depth).map(|_| {
-                    div().flex_none().w(theme::TREE_INDENT).h_full().child(
-                        div()
-                            .h_full()
-                            .ml(theme::TREE_GUIDE)
-                            .border_l_1()
-                            .border_color(colors.border),
-                    )
-                });
+                let guides = files::guides(depth.into(), cx);
                 let chevron = is_folder.then(|| {
                     let icon = if is_unfolded {
                         IconName::ChevronDown

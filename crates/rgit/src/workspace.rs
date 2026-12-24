@@ -38,8 +38,9 @@ use crate::{
         Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame,
         ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette,
         ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer,
-        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSpaces,
-        ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
+        ToggleFolders, ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar,
+        ToggleSpaces, ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder,
+        Undo, UndoSteps,
     },
     command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
@@ -1035,6 +1036,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleSplit, _, cx| {
                 session::update(cx, |session| {
                     session.settings.split_diff = !session.settings.split_diff;
+                });
+            }))
+            .on_action(cx.listener(|_, _: &ToggleFolders, _, cx| {
+                session::update(cx, |session| {
+                    session.settings.files_in_folders = !session.settings.files_in_folders;
                 });
             }))
             .on_action(cx.listener(|_, _: &ToggleSeparateChanges, _, cx| {

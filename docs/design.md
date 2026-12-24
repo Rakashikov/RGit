@@ -57,6 +57,17 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - The button keeps its width, so nothing beside it moves (`controls::word`). Tools in a bar are as wide as
   what is in them, with the same space around it: a reserved width looks like a mistake. Capital letters in a message do not switch it.
 
+## Files in folders
+
+- Changed files stand in a list, or in their folders: the button above them and `T` switch, for commits, pull requests and
+  local changes alike. The order is that of the screen Files, folders first.
+- Folders with nothing in them but one other folder share a line. The number behind the name is how many files changed in
+  there. A closed folder adds up their lines, and an open one leaves that to its files.
+- A click opens or closes, `Left` and `Right` do it around the selected file. A closed folder with the selected file in it keeps the line of
+  a selected row. The button, the box, the menu and dragging mean all files of the folder, also those out of sight.
+- Whoever is led to a file sees it: folders around it open. In every commit all folders are open at first. What was closed
+  among the local changes stays closed, also after a restart.
+
 ## Undo
 
 - The button takes back the last step. The arrow beside it lists all steps with their age: a click takes back everything

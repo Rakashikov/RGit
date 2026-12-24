@@ -341,6 +341,8 @@ gpui_kit::actions!(
         ToggleTimeline,
         /// Uncommitted changes on a page of their own, or below the graph.
         ToggleSeparateChanges,
+        /// Changed files in their folders, or one below the other.
+        ToggleFolders,
         /// To the definition of the word under the mouse. Ctrl and a click do the same.
         GoToDefinition,
         FindUsages,
@@ -456,6 +458,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("h", ShowHistory, list),
         KeyBinding::new("s", ToggleSplit, list),
         KeyBinding::new("w", ToggleSpaces, list),
+        KeyBinding::new("t", ToggleFolders, list),
+        KeyBinding::new("right", UnfoldItem, list),
+        KeyBinding::new("left", FoldItem, list),
         KeyBinding::new("1", TakeOurs, Some("Merge && !Input")),
         KeyBinding::new("2", TakeTheirs, Some("Merge && !Input")),
         KeyBinding::new("3", TakeBoth, Some("Merge && !Input")),
@@ -594,6 +599,9 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("File history", Box::new(ShowHistory), list),
         ("One or two columns", Box::new(ToggleSplit), list),
         ("Changes of spaces", Box::new(ToggleSpaces), list),
+        ("Changed files in folders", Box::new(ToggleFolders), list),
+        ("Close the folder", Box::new(FoldItem), list),
+        ("Open the folder", Box::new(UnfoldItem), list),
         ("Open repository", Box::new(OpenRepository), all),
         ("New tab", Box::new(ShowStart), all),
         ("Close tab", Box::new(CloseTab), all),
@@ -644,6 +652,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Diff in Two Columns", ToggleSplit),
             MenuItem::action("Hide or Show Changes of Spaces", ToggleSpaces),
             MenuItem::action("Local Changes on Their Own Page", ToggleSeparateChanges),
+            MenuItem::action("Changed Files in Folders", ToggleFolders),
             line(),
             MenuItem::action("Show Whole File", ShowContent),
             MenuItem::action("Show Changes", ShowDiff),
