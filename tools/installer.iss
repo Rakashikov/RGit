@@ -32,8 +32,8 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Source: "{#Program}"; DestDir: "{app}"; DestName: "rgit.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\RGit"; Filename: "{app}\rgit.exe"
-Name: "{autodesktop}\RGit"; Filename: "{app}\rgit.exe"; Tasks: desktopicon
+Name: "{autoprograms}\RGit"; Filename: "{app}\rgit.exe"; AppUserModelID: "Rakashikov.RGit"
+Name: "{autodesktop}\RGit"; Filename: "{app}\rgit.exe"; AppUserModelID: "Rakashikov.RGit"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rgit.exe"; Description: "{cm:LaunchProgram,RGit}"; Flags: nowait postinstall skipifsilent

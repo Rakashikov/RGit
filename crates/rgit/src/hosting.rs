@@ -333,6 +333,11 @@ impl Requests {
         &self.list
     }
 
+    /// The service has answered, or has refused to.
+    pub fn is_settled(&self) -> bool {
+        self.reading.is_none() && self.read_at > 0
+    }
+
     pub fn find(&self, number: u64) -> Option<&Request> {
         self.list.iter().find(|request| request.number == number)
     }

@@ -9,10 +9,11 @@ use gpui_kit::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
     },
     div,
+    prelude::FluentBuilder as _,
 };
 use rgit_core::{Finding, Operation, Trouble};
 
-use crate::{controls, project::Project, theme};
+use crate::{authors::Person, controls, project::Project, theme};
 
 /// So many are listed. Whoever has more has to look at the files anyway.
 const LISTED: usize = 100;
@@ -24,6 +25,9 @@ pub struct Doubts {
     /// Push when it is done.
     pub push: bool,
     pub found: Vec<Finding>,
+    /// Who usually commits here, when `now` is somebody else.
+    pub expected: Option<Person>,
+    pub now: String,
 }
 
 struct View {
@@ -87,6 +91,49 @@ impl View {
                     .text_size(theme::SMALL_TEXT)
                     .text_color(colors.muted_foreground)
                     .child(count.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn render_author(&self, person: &Person, cx: &App) -> AnyElement {
+        let colors = cx.theme();
+        let line = |what: &'static str, email: &str, color| {
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w(theme::CODE_SIZE_WIDTH)
+                        .text_color(colors.muted_foreground)
+                        .child(what),
+                )
+                .child(div().truncate().text_color(color).child(email.to_owned()))
+        };
+        let now = if self.doubts.now.is_empty() {
+            "nobody"
+        } else {
+            &self.doubts.now
+        };
+        h_flex()
+            .items_start()
+            .p_3()
+            .gap_3()
+            .text_sm()
+            .rounded(colors.radius)
+            .border_1()
+            .border_color(colors.warning.opacity(0.4))
+            .child(
+                Icon::new(IconName::UserPen)
+                    .small()
+                    .text_color(colors.warning),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().font_semibold().child("Not the usual author here"))
+                    .child(line("Now", now, colors.foreground))
+                    .child(line("Usual", &person.email, colors.foreground)),
             )
             .into_any_element()
     }
@@ -164,13 +211,43 @@ impl Render for View {
             "Commit anyway"
         };
         let (doubts, project) = (self.doubts.clone(), self.project.clone());
+        let expected = self.doubts.expected.clone();
+        let (back, use_it) = match &expected {
+            // Without anything else the right author is the next step.
+            Some(_) if found.is_empty() => (controls::action("back"), "use author"),
+            _ => (controls::main_action("back"), "use author only"),
+        };
+        let author = expected
+            .as_ref()
+            .map(|person| self.render_author(person, cx));
+        let as_expected = expected.map(|person| {
+            let (doubts, project) = (doubts.clone(), project.clone());
+            let button = if found.is_empty() {
+                controls::main_action(use_it)
+            } else {
+                controls::action(use_it)
+            };
+            button
+                .label(format!("Commit as {}", person.email))
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let (operation, push) = (doubts.operation.clone(), doubts.push);
+                    project.update(cx, |project, cx| {
+                        let files = project.files().clone();
+                        files.update(cx, |files, cx| files.send_as(&person, operation, push, cx));
+                    });
+                })
+        });
         v_flex()
             .gap_2()
-            .child(note(
+            .children(author)
+            .when(!found.is_empty(), |view| {
+                view.child(note(
                 "These lines are new. Click one to go there. The settings, under Git, say what \
                  is looked for."
                     .to_owned(),
             ))
+            })
             .child(
                 v_flex()
                     .id("doubts")
@@ -185,8 +262,7 @@ impl Render for View {
                     .gap_2()
                     // The first one has the focus: Enter must not commit.
                     .child(
-                        controls::main_action("back")
-                            .label("Back")
+                        back.label("Back")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(controls::action("commit anyway").label(verb).on_click(
@@ -198,7 +274,8 @@ impl Render for View {
                                 files.update(cx, |files, cx| files.send(operation, push, cx));
                             });
                         },
-                    )),
+                    ))
+                    .children(as_expected),
             )
     }
 }

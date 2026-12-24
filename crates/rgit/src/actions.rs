@@ -152,6 +152,15 @@ impl Copy {
     }
 }
 
+/// To something in a project, wherever that is.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct GoTo(pub crate::inbox::Target);
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct OpenUrl(pub SharedString);
+
 /// Copies the path inside the repository as a path on this computer.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
@@ -263,6 +272,8 @@ gpui_kit::actions!(
         CloneRepository,
         NewRepository,
         ShowStart,
+        /// The page with everything that waits for you.
+        ShowMine,
         CloseTab,
         ReopenTab,
         /// Tells Git that the folder on the screen is safe, although somebody else owns it.
@@ -397,6 +408,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-o", CloneRepository, everywhere),
         KeyBinding::new("ctrl-alt-n", NewRepository, everywhere),
         KeyBinding::new("ctrl-t", ShowStart, everywhere),
+        KeyBinding::new("ctrl-shift-a", ShowMine, everywhere),
         KeyBinding::new("ctrl-w", CloseTab, everywhere),
         KeyBinding::new("ctrl-shift-t", ReopenTab, everywhere),
         KeyBinding::new("ctrl-tab", NextTab, everywhere),
@@ -641,6 +653,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Close the folder", Box::new(FoldItem), list),
         ("Open the folder", Box::new(UnfoldItem), list),
         ("Open repository", Box::new(OpenRepository), all),
+        ("Mine: what waits for you", Box::new(ShowMine), all),
         ("New tab", Box::new(ShowStart), all),
         ("Close tab", Box::new(CloseTab), all),
         ("Next tab", Box::new(NextTab), all),
@@ -682,6 +695,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Files", ShowFiles),
             MenuItem::action("Summary", ShowSummary),
             MenuItem::action("Pipelines", ShowRuns),
+            MenuItem::action("Mine, in All Projects", ShowMine),
             line(),
             MenuItem::action("Overview", ToggleOverview),
             MenuItem::action("Terminal", ToggleTerminal),

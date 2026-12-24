@@ -199,6 +199,16 @@ pub enum Operation {
     RemoveRemote {
         name: String,
     },
+    /// Commits made in this repository carry this name and address from now on.
+    SetAuthor {
+        name: String,
+        email: String,
+    },
+    /// As everywhere on this computer again. Says which of the two this repository has of its own.
+    UnsetAuthor {
+        name: bool,
+        email: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +403,8 @@ impl Operation {
             }
             Self::AddRemote { name, .. } => format!("Add remote {name}"),
             Self::RemoveRemote { name } => format!("Remove remote {name}"),
+            Self::SetAuthor { name, .. } => format!("Commit as {name}"),
+            Self::UnsetAuthor { .. } => "Commit under the usual name".into(),
         }
     }
 
@@ -658,6 +670,28 @@ impl Operation {
             Self::RemoveRemote { name: remote } => {
                 GitCommand::new(["remote", "remove", name(remote)?])
             }
+            Self::SetAuthor {
+                name: author,
+                email,
+            } => {
+                // There may be more than one line of it.
+                let set = |key, value| {
+                    GitCommand::new(["config", "--local", "--replace-all", key, value])
+                };
+                return Ok(vec![
+                    set("user.name", name(author)?),
+                    set("user.email", name(email)?),
+                ]);
+            }
+            Self::UnsetAuthor {
+                name: has_name,
+                email,
+            } => {
+                let keys = [("user.name", has_name), ("user.email", email)];
+                let keys = keys.into_iter().filter(|(_, is_there)| **is_there);
+                let unset = |(key, _)| GitCommand::new(["config", "--local", "--unset-all", key]);
+                return Ok(keys.map(unset).collect());
+            }
         };
         Ok(vec![command])
     }
@@ -683,7 +717,9 @@ impl Operation {
             | Self::AddWorktree { .. }
             | Self::RemoveWorktree { .. }
             | Self::AddRemote { .. }
-            | Self::RemoveRemote { .. } => false,
+            | Self::RemoveRemote { .. }
+            | Self::SetAuthor { .. }
+            | Self::UnsetAuthor { .. } => false,
             Self::Stage { .. }
             | Self::Unstage { .. }
             | Self::StageLines(_)

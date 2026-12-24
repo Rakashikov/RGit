@@ -33,7 +33,7 @@ use gpui_kit::{
 };
 use rgit_core::{
     Change, Comparison, Counts, Details, FileChange, FileStatus, ObjectId, Operation, Overlap,
-    Progress, Side,
+    Progress, Repo, Side,
 };
 use rgit_hosting::{Checks, Request};
 
@@ -44,6 +44,7 @@ use crate::{
         ShowFile, ToggleAllFiles, ToggleFile, UnfoldItem,
     },
     additions::DraggedFiles,
+    authors::{self, Person},
     controls,
     diff::{FileView, Target},
     discussion::Discussion,
@@ -98,6 +99,8 @@ pub struct FilePanel {
     amended: Option<String>,
     /// The commit that runs now is followed by a push.
     push_after: bool,
+    /// The author changes first, then this commit is made.
+    after_author: Option<(Operation, bool)>,
     /// What goes into the next commit is being looked through.
     inspecting: Option<Task<()>>,
     /// The restored message was meant to amend this commit.
@@ -315,6 +318,7 @@ impl FilePanel {
             amend: false,
             amended: None,
             push_after: false,
+            after_author: None,
             inspecting: None,
             is_merging: false,
             prepared: None,
@@ -617,9 +621,15 @@ impl FilePanel {
                 RepositoryEvent::Failed { .. } | RepositoryEvent::Paused { .. }
             ) {
                 self.push_after = false;
+                self.after_author = None;
             }
             return;
         };
+        if matches!(**operation, Operation::SetAuthor { .. })
+            && let Some((commit, push)) = self.after_author.take()
+        {
+            return self.send(commit, push, cx);
+        }
         if matches!(
             **operation,
             Operation::Commit { .. } | Operation::Continue(_)
@@ -638,6 +648,11 @@ impl FilePanel {
                 cx.emit(FilesEvent::Push);
             }
         }
+    }
+
+    /// Whether this file is among the changed ones.
+    pub fn has(&self, path: &str) -> bool {
+        self.rows.iter().any(|row| row.path == path)
     }
 
     fn selected_ix(&self) -> Option<usize> {
@@ -1001,13 +1016,32 @@ impl FilePanel {
     /// Looks for accidents in a commit, and makes it when there are none.
     fn inspect(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
         let settings = session::settings(cx);
-        if !settings.inspects {
+        let (inspects, rules) = (settings.inspects, settings.rules);
+        let repository = self.repository.read(cx);
+        let (all, amend) = match operation {
+            Operation::Commit { all, amend, .. } => (all, amend),
+            _ => (false, false),
+        };
+        let expected = authors::expected(
+            repository.identity(),
+            repository.remotes(),
+            repository.path(),
+            cx,
+        );
+        // An amended commit keeps its author.
+        let expected = expected.filter(|_| !amend);
+        let now = repository.identity().email.clone();
+        if !inspects && expected.is_none() {
             return self.send(operation, push, cx);
         }
-        let rules = settings.rules;
-        let all = matches!(operation, Operation::Commit { all: true, .. });
-        let repository = self.repository.read(cx);
-        let found = repository.read(move |repo| repo.inspect(all, rules), cx);
+        let look = move |repo: &Repo| {
+            if inspects {
+                repo.inspect(all, rules)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let found = repository.read(look, cx);
         self.inspecting = Some(cx.spawn(async move |this, cx| {
             let found = found.await.unwrap_or_else(|error| {
                 // No reason to keep anybody from committing.
@@ -1016,17 +1050,31 @@ impl FilePanel {
             });
             let _ = this.update(cx, |this, cx| {
                 this.inspecting = None;
-                if found.is_empty() {
+                if found.is_empty() && expected.is_none() {
                     this.send(operation, push, cx);
                 } else {
                     cx.emit(FilesEvent::Doubt(Doubts {
                         operation,
                         push,
                         found,
+                        expected,
+                        now: now.unwrap_or_default(),
                     }));
                 }
             });
         }));
+    }
+
+    /// Commits under another name from now on, beginning with this commit.
+    pub fn send_as(
+        &mut self,
+        author: &Person,
+        operation: Operation,
+        push: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_author = Some((operation, push));
+        cx.emit(FilesEvent::Commit(author.set()));
     }
 
     pub fn send(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
@@ -1765,6 +1813,13 @@ impl FilePanel {
                     ),
                 }),
         };
+        let author = authors::chip(
+            repository.identity(),
+            repository.remotes(),
+            repository.path(),
+            is_busy,
+            cx,
+        );
         let needs_message = progress.is_none_or(|progress| progress == Progress::Merge);
         let amend = progress.is_none().then(|| {
             Checkbox::new("amend")
@@ -1795,10 +1850,19 @@ impl FilePanel {
                         h_flex()
                             .gap_2()
                             .child(div().flex_1().children(amend))
+                            .child(author)
                             .child(buttons.gap_2()),
                     )
                 } else {
-                    composer.children(amend).child(buttons.gap_2())
+                    composer
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_between()
+                                .children(amend.map(|amend| div().flex_none().child(amend)))
+                                .child(div().min_w_0().overflow_hidden().child(author)),
+                        )
+                        .child(buttons.gap_2())
                 }
             })
     }

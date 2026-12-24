@@ -53,6 +53,10 @@ installed when you close RGit. You can switch this off in the settings.
 - **Pipelines of GitHub Actions and GitLab CI.** A mark on commits, branches and pull requests shows how they went. A pipeline is drawn
   like the branch graph, with the last ones as bars beside it. A failed job opens at its first error, and a path in the log leads to the
   file. Run it again, stop it, or start a manual job.
+- **What waits for you, in all projects.** One page with the requests to review, your own with their checks and answers, and the
+  commits that were never pushed. Windows tells you when a pipeline has ended, a review is asked for or somebody has answered, and
+  a click leads to the error or the line. Choose in the settings what you want to hear about.
+- **The right author.** Say which name and address belong to which projects. RGit asks before a commit goes out under another one.
 - **A look before you commit.** RGit points out forgotten `dd()` and `console.log`, conflict markers, keys and tokens, `.env` files
   and very large files. You decide.
 - **Find what got lost.** Commits, branches and stashes that nothing points to any more, whoever removed them, come back with one click.
@@ -112,6 +116,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Alt+F7` | Everything that uses it |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Back and forward |
 | `Ctrl+Shift+G` / `Ctrl+Shift+E` / `Ctrl+Shift+M` / `Ctrl+Shift+U` | The screens: Git / Files / Summary / Pipelines |
+| `Ctrl+Shift+A` | Mine: what waits for you in all projects |
 | `O` | Open the line in your editor |
 | `G` | Overview |
 | `E` | All files of the commit, and back |
@@ -129,6 +134,9 @@ Without a path RGit opens the tabs of the last time, or the start screen.
   resolved from RGit, on GitLab one can approve but not request changes.
 - Pipelines are shown for GitHub and GitLab, the newest 50 of them, and not yet tested with real accounts either. Elsewhere they open
   in the browser. GitHub hands out a log only when its job has ended. Reruns and stops happen on the server, so Undo cannot take them back.
+- The page "Mine" and the notifications know GitHub, GitLab, Gitea and Forgejo, and are not yet tested with real accounts. Bitbucket and
+  Azure DevOps are missing there. Notifications come while RGit runs, also minimised, and accounts are asked about every two minutes.
+  On Gitea and Forgejo only your own requests and those you are asked to review are listed. Pipelines are told for open projects and your own requests.
 - Updates of submodules and downloads of large files cannot be undone.
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
 - Bitbucket Data Center and Azure DevOps Server only open their pages in the browser. One account for each server, so

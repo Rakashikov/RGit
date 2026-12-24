@@ -202,6 +202,20 @@ the service leads to another server for a log.
 - `runs/map.rs` puts the jobs into columns (`plan`, pure) and paints the lines between them.
 - Reruns, stops and manual jobs are no `Operation`: they change the server, and Undo does not know them.
 
+## News, from the services to the line
+
+- `rgit-hosting/src/mine.rs` asks one account for all requests that concern it, as `Matter`s: one question at GitHub, several at the others.
+- `Inbox` (`inbox.rs`) belongs to the window, not to a project. It keeps the last answer of every account, and `news` (pure) compares it with
+  the new one. `Watch` reports runs that have ended in open projects.
+- A `Target` says where a piece of news leads. `Workspace` finds the repository on this computer or opens the web page, and
+  `Project::lead_to` waits until the requests, the files and the remarks are there.
+- Windows shows notifications only under a known identity: `inbox::introduce` and the shortcuts of the installer name the same one.
+
+## The author of a commit
+
+`Repo::identity` reads what Git would write. The people and their folders are in the session, and `authors::expected` (pure) says who fits a
+repository. Changing it is `Operation::SetAuthor`, which writes only to the configuration of that repository.
+
 ## Lost commits, the look before a commit, and the editor
 
 - `lost.rs` reads the reflogs with `gix`, and `git fsck` only when asked. Bringing something back is an `Operation` like any other.

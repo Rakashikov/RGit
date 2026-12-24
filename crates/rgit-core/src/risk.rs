@@ -216,6 +216,8 @@ impl Repo {
             | Operation::RemoveRemote { .. }
             | Operation::RenameBranch { .. }
             | Operation::Revert { .. }
+            | Operation::SetAuthor { .. }
+            | Operation::UnsetAuthor { .. }
             | Operation::Settle { .. }
             | Operation::Skip(_)
             | Operation::Stage { .. }

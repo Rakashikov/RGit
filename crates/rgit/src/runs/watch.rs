@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use gpui_kit::{App, Context, Entity, SharedString, Subscription, Task};
+use gpui_kit::{App, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use rgit_core::ObjectId;
 use rgit_hosting::{Project, Run, RunState, Runs, state_of};
 
@@ -37,7 +37,28 @@ pub struct Watch {
     _subscription: Subscription,
 }
 
+pub enum WatchEvent {
+    /// It was going the last time, or has begun since then.
+    Ended(Run),
+}
+
+impl EventEmitter<WatchEvent> for Watch {}
+
 impl Watch {
+    /// Those that have come to an end since the last answer. The first one tells nothing new.
+    fn ended(&self, list: &[Run]) -> Vec<Run> {
+        if !self.is_read {
+            return Vec::new();
+        }
+        let newest = self.list.iter().map(|run| run.id).max().unwrap_or_default();
+        let has_ended = |run: &&Run| {
+            let before = self.list.iter().find(|known| known.id == run.id);
+            let was_going = before.map_or(run.id > newest, |known| known.state.is_going());
+            was_going && matches!(run.state, RunState::Passed | RunState::Failed)
+        };
+        list.iter().filter(has_ended).cloned().collect()
+    }
+
     pub fn new(requests: Entity<Requests>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&requests, |this, _, cx| this.follow(cx));
         Self {
@@ -179,6 +200,7 @@ impl Watch {
     }
 
     pub fn arrived(&mut self, list: Vec<Run>, cx: &mut Context<Self>) {
+        let ended = self.ended(&list);
         self.problem = None;
         if self.is_read && self.list == list {
             return;
@@ -193,6 +215,9 @@ impl Watch {
             .filter_map(|(id, runs)| Some((id.parse().ok()?, state_of(runs)?)));
         self.states = states.collect();
         self.list = list;
+        for run in ended {
+            cx.emit(WatchEvent::Ended(run));
+        }
         cx.notify();
     }
 }

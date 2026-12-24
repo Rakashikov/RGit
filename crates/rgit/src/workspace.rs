@@ -1,15 +1,17 @@
 //! The window: its title bar, one tab for every open repository, and the start page.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    Action, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem,
+    Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -31,27 +33,31 @@ use crate::{
     actions::{
         self, AddRemote, Ask, Browse, CONTEXT, CheckForUpdates, CloneFrom, CloneRepository,
         CloseTab, Commit, CommitAndPush, ConnectAccount, Copy, CopyFullPath, Dismiss,
-        FindInHistory, ForcePush, GoBack, GoForward, GoToChanges, GoToHead, GoToTab, Highlight,
-        HighlightAuthor, NewBranchHere, NewRepository, NewTagHere, NextChange, NextOfAuthor,
-        NextTab, OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, Page, Perform,
-        PreviousChange, PreviousOfAuthor, PreviousTab, Pull, Push, PushOptions, PushWithTags,
-        Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame,
-        ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette,
-        ShowRuns, ShowRunsOf, ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll,
-        ToggleExplorer, ToggleFolders, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline,
-        TrustFolder, Undo, UndoSteps,
+        FindInHistory, ForcePush, GoBack, GoForward, GoTo, GoToChanges, GoToHead, GoToTab,
+        Highlight, HighlightAuthor, NewBranchHere, NewRepository, NewTagHere, NextChange,
+        NextOfAuthor, NextTab, OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, OpenUrl,
+        Page, Perform, PreviousChange, PreviousOfAuthor, PreviousTab, Pull, Push, PushOptions,
+        PushWithTags, Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout,
+        ShowBlame, ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowMine,
+        ShowOnly, ShowPalette, ShowRuns, ShowRunsOf, ShowSettings, ShowShortcuts, ShowStart,
+        ShowSummary, StashAll, ToggleExplorer, ToggleFolders, ToggleLayers, ToggleOverview,
+        ToggleSeparateChanges, ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleSummary,
+        ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
     },
     command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
     effects::{self, Effects},
     hosting,
+    inbox::{self, Inbox, InboxEvent, News, Pipelines, Target},
     logo::logo,
-    lost, motion, palette,
-    project::Project,
+    lost,
+    mine::Mine,
+    motion, palette,
+    project::{Project, open_page},
     rail::Screen,
     repository::{self, folder_name},
+    runs::watch::WatchEvent,
     search::Mode,
     session, settings,
     start::{Start, commits},
@@ -61,6 +67,13 @@ use crate::{
 
 /// How often is noted how everything looks.
 const REMEMBER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often is looked whether a service has to be asked, and when that begins.
+const ASK: Duration = Duration::from_secs(30);
+const SETTLING: Duration = Duration::from_secs(3);
+
+/// More news than this at once are told in one notification.
+const TOLD_APART: usize = 3;
 
 /// So many closed tabs can be opened again.
 const CLOSED_TABS: usize = 20;
@@ -72,6 +85,12 @@ pub struct Workspace {
     closed: Vec<PathBuf>,
     shows_panels: bool,
     start: Entity<Start>,
+    inbox: Entity<Inbox>,
+    mine: Entity<Mine>,
+    /// Without an open tab: the page with what waits, instead of the repositories.
+    shows_mine: bool,
+    /// Where the notifications of the system lead, by their tags. `None` is the page itself.
+    told: HashMap<SharedString, Option<Target>>,
     menu_bar: Entity<AppMenuBar>,
     /// The mark of the open tab, and the page that comes in under it.
     slider: motion::Slider,
@@ -80,6 +99,7 @@ pub struct Workspace {
     /// Where the window is, when it is not maximized.
     place: WindowPlace,
     _fetching: Task<()>,
+    _asking: Task<()>,
     _remembering: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -87,7 +107,7 @@ pub struct Workspace {
 struct Tab {
     path: PathBuf,
     project: Entity<Project>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Tab {
@@ -165,6 +185,29 @@ impl Workspace {
                 }
             }
         });
+        let asking = cx.spawn_in(window, async move |this, cx| {
+            // The window comes first.
+            cx.background_executor().timer(SETTLING).await;
+            loop {
+                if this.update_in(cx, Self::ask_services).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(ASK).await;
+            }
+        });
+        let inbox = cx.new(Inbox::new);
+        let mine = cx.new(|cx| Mine::new(inbox.clone(), cx));
+        let shows_mine = session::session(cx).shows_mine && session::settings(cx).reopens;
+        let (handle, view) = (window.window_handle(), cx.weak_entity());
+        cx.on_system_notification_response(move |response, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = view.update(cx, |this, cx| match this.told.remove(&response.tag) {
+                    Some(Some(target)) => this.go_to(target, window, cx),
+                    _ => this.show_mine(window, cx),
+                });
+            });
+        });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
@@ -173,20 +216,35 @@ impl Workspace {
             closed: session::session(cx).closed.clone(),
             shows_panels: false,
             start: cx.new(|cx| Start::new(window, cx)),
+            mine,
+            shows_mine: false,
+            told: HashMap::new(),
             slider: motion::Slider::default(),
             effects: Effects::install(cx),
             menu_bar: AppMenuBar::new(cx),
             focus,
             place: window.window_bounds().into(),
             _fetching: fetching,
+            _asking: asking,
             _remembering: remembering,
             _subscriptions: subscriptions,
+            inbox,
         };
+        this._subscriptions.extend([
+            cx.observe(&this.inbox, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&this.inbox, window, |this, _, event, window, cx| {
+                let InboxEvent::News(news) = event;
+                this.tell(news, window, cx);
+            }),
+        ]);
         for path in paths {
             this.open(path, window, cx);
         }
         if this.tabs.is_empty() {
             this.start.update(cx, |start, cx| start.opened(cx));
+        }
+        if shows_mine {
+            this.show_mine(window, cx);
         }
         if let Some((version, page)) = update::news(cx) {
             window.defer(cx, move |window, cx| {
@@ -222,7 +280,138 @@ impl Workspace {
     fn look_around(&mut self, cx: &mut Context<Self>) {
         match self.project().cloned() {
             Some(project) => project.update(cx, |project, cx| project.look_around(cx)),
+            None if self.shows_mine => self.inbox.update(cx, Inbox::look_for_work),
             None => self.start.update(cx, |start, cx| start.refresh(cx)),
+        }
+    }
+
+    /// Asks the services for what waits. A window nobody sees asks only when it may tell.
+    fn ask_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let news = session::settings(cx).news;
+        if !news.is_on && !window.is_visible() {
+            return;
+        }
+        self.inbox.update(cx, Inbox::tick);
+        if news.is_on && news.pipelines != Pipelines::None {
+            for tab in &self.tabs {
+                let watch = tab.project.read(cx).watch().clone();
+                watch.update(cx, |watch, cx| watch.tick(false, cx));
+            }
+        }
+    }
+
+    pub fn inbox(&self) -> &Entity<Inbox> {
+        &self.inbox
+    }
+
+    pub fn shows_mine(&self) -> bool {
+        self.shows_mine && self.active.is_none()
+    }
+
+    fn show_mine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(None, window, cx);
+        self.shows_mine = true;
+        self.save(cx);
+        self.inbox.update(cx, |inbox, cx| {
+            inbox.tick(cx);
+            inbox.look_for_work(cx);
+        });
+    }
+
+    /// In the window while somebody looks at it, and otherwise where the system shows such things.
+    fn tell(&mut self, news: &[News], window: &mut Window, cx: &mut Context<Self>) {
+        let is_seen = window.is_window_active();
+        if news.len() > TOLD_APART {
+            let text: Vec<_> = news
+                .iter()
+                .map(|one| &*one.title)
+                .take(TOLD_APART)
+                .collect();
+            let all = News {
+                tag: "news".into(),
+                title: format!("{} updates in your projects", news.len()),
+                text: format!("{} and more", text.join(", ")),
+                is_bad: false,
+                ..news[0].clone()
+            };
+            return self.tell_one(&all, None, is_seen, window, cx);
+        }
+        for one in news {
+            self.tell_one(one, Some(one.target.clone()), is_seen, window, cx);
+        }
+    }
+
+    fn tell_one(
+        &mut self,
+        news: &News,
+        target: Option<Target>,
+        is_seen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_seen {
+            let tag = SharedString::from(news.tag.clone());
+            self.told.insert(tag.clone(), target);
+            return cx.show_system_notification(SystemNotification {
+                tag,
+                title: news.title.clone().into(),
+                body: news.text.clone().into(),
+                actions: Vec::new(),
+            });
+        }
+        let note = if news.is_bad {
+            Notification::warning(news.text.clone())
+        } else {
+            Notification::info(news.text.clone())
+        };
+        let go: Box<dyn Action> = match target {
+            Some(target) => Box::new(GoTo(target)),
+            None => Box::new(ShowMine),
+        };
+        let note = note.title(news.title.clone()).action(move |_, _, _| {
+            let go = go.boxed_clone();
+            Button::new("show news")
+                .link()
+                .label("Show")
+                .on_click(move |_, window, cx| window.dispatch_action(go.boxed_clone(), cx))
+        });
+        window.push_notification(note, cx);
+    }
+
+    /// To something in a project: in its tab, in a repository you know, or on the web.
+    fn go_to(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().position(|tab| {
+            let requests = tab.project.read(cx).requests().read(cx);
+            requests
+                .project()
+                .is_some_and(|project| inbox::is_same(project, &target.project))
+        });
+        if let Some(ix) = open {
+            self.activate(Some(ix), window, cx);
+            return self.lead(target, window, cx);
+        }
+        let session = session::session(cx);
+        let paths: Vec<_> = session.recent.iter().map(|one| one.path.clone()).collect();
+        let accounts = session.accounts.clone();
+        let project = target.project.clone();
+        let found =
+            cx.background_spawn(async move { inbox::find_local(&project, &paths, &accounts) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Some(path) => {
+                    this.open(path, window, cx);
+                    this.lead(target, window, cx);
+                }
+                None => open_page(&target.page, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn lead(&self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.project().cloned() {
+            project.update(cx, |project, cx| project.lead_to(target, window, cx));
         }
     }
 
@@ -254,7 +443,23 @@ impl Workspace {
         }
         let project = cx.new(|cx| Project::new(path.clone(), window, cx));
         self.tabs.push(Tab {
-            _subscription: cx.observe(&project, |_, _, cx| cx.notify()),
+            _subscriptions: [
+                cx.observe(&project, |_, _, cx| cx.notify()),
+                cx.subscribe(
+                    &project.read(cx).watch().clone(),
+                    |this, watch, event, cx| {
+                        let WatchEvent::Ended(run) = event;
+                        let watch = watch.read(cx);
+                        let Some((project, account)) = watch.about(cx) else {
+                            return;
+                        };
+                        let state = run.commit.parse().ok().and_then(|id| watch.state(id));
+                        this.inbox.update(cx, |inbox, cx| {
+                            inbox.ended(&project, &account, run.clone(), state, cx);
+                        });
+                    },
+                ),
+            ],
             path,
             project,
         });
@@ -263,6 +468,7 @@ impl Workspace {
 
     fn activate(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.filter(|ix| *ix < self.tabs.len());
+        self.shows_mine = false;
         let is_on_start = self.active.is_none();
         self.effects
             .update(cx, |effects, _| effects.set_on_start(is_on_start));
@@ -321,6 +527,7 @@ impl Workspace {
         session::update(cx, |session| {
             session.open = open;
             session.active = active;
+            session.shows_mine = self.shows_mine;
         });
     }
 
@@ -601,6 +808,47 @@ impl Workspace {
         restart(window, cx);
     }
 
+    /// It stands before the tabs: it belongs to all of them.
+    fn render_inbox_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let count = self.inbox.read(cx).waiting();
+        let is_open = self.shows_mine();
+        let hint = match count {
+            0 => "Mine: nothing waits for you".to_owned(),
+            1 => "Mine: 1 request waits for you".to_owned(),
+            count => format!("Mine: {count} requests wait for you"),
+        };
+        let colors = cx.theme();
+        // It lies over the corner, so the tabs stay where they are when it comes.
+        let badge = (count > 0).then(|| {
+            h_flex()
+                .absolute()
+                .top_0()
+                .right_0()
+                .h(theme::BADGE_HEIGHT)
+                .min_w(theme::BADGE_HEIGHT)
+                .px_1()
+                .justify_center()
+                .rounded_full()
+                .bg(colors.primary)
+                .text_color(colors.primary_foreground)
+                .text_size(theme::BADGE_TEXT)
+                .font_semibold()
+                .child(count.min(99).to_string())
+        });
+        div().occlude().px_1p5().child(
+            div()
+                .relative()
+                .child(
+                    controls::icon("mine")
+                        .icon(IconName::Inbox)
+                        .when(is_open, |button| button.bg(colors.list_active))
+                        .tooltip_with_action(hint, &ShowMine, None)
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowMine), cx)),
+                )
+                .children(badge),
+        )
+    }
+
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.theme();
         let slider = self.slider.clone();
@@ -877,6 +1125,9 @@ impl Workspace {
 
     fn render_page(&self, cx: &Context<Self>) -> AnyElement {
         let Some(project) = self.project() else {
+            if self.shows_mine {
+                return self.mine.clone().into_any_element();
+            }
             return self.start.clone().into_any_element();
         };
         if let Some(command) = project.read(cx).repository().read(cx).trust_command() {
@@ -994,6 +1245,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowStart, window, cx| {
                 this.activate(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ShowMine, window, cx| this.show_mine(window, cx)))
+            .on_action(cx.listener(|this, GoTo(target): &GoTo, window, cx| {
+                this.go_to(target.clone(), window, cx);
+            }))
+            .on_action(|OpenUrl(page): &OpenUrl, _, cx: &mut App| open_page(page, cx))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(ix) = this.active {
                     this.close(ix, window, cx);
@@ -1229,6 +1485,7 @@ impl Render for Workspace {
                             .w(theme::MENU_BAR_WIDTH)
                             .child(self.menu_bar.clone()),
                     )
+                    .child(self.render_inbox_button(cx))
                     .child(self.render_tabs(cx)),
             ),
         )

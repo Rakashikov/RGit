@@ -100,6 +100,10 @@ impl Discussion {
         self.trouble.as_ref()
     }
 
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
     /// Whoever clicks twice should not say it twice.
     pub fn is_sending(&self) -> bool {
         self.is_sending

@@ -46,7 +46,10 @@ use rgit_core::{
     Change, Choice, Comparison, Editor, GitCommand, ObjectId, Operation, ResetMode, Side,
     WorktreeFrom,
 };
-use rgit_hosting::{Checks, Job, Place, Remark, Request, Review, Run, RunState, Service, Thread};
+use rgit_hosting::{
+    Checks, Job, Matter, Place, Remark, Request, Review, Role, Run, RunState, Service, Thread,
+    Verdict,
+};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -3397,4 +3400,197 @@ async fn the_bars_of_the_last_runs_choose_one_and_the_screen_is_remembered(
     });
     let fixture = fixture.restart(&file, cx).await;
     cx.update(|cx| assert_eq!(fixture.project(cx).screen(), Screen::Runs));
+}
+
+#[gpui_kit::test]
+async fn a_commit_under_the_wrong_name_is_a_question(cx: &mut TestAppContext) {
+    let dir = repository();
+    let remote = "https://github.com/Work/engine.git";
+    git(dir.path(), ["remote", "add", "origin", remote]);
+    std::fs::write(dir.path().join("a"), "a").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            session.people = vec![rgit::authors::Person {
+                name: "Ada at Work".into(),
+                email: "ada@work.example".into(),
+                places: vec!["github.com/work".into()],
+            }];
+        });
+    });
+    cx.run_until_parked();
+    let head = f.git(["rev-parse", "HEAD"]);
+    f.type_message("Add a", cx);
+    f.dispatch(actions::Commit, cx);
+    cx.run_until_parked();
+    assert_eq!(
+        f.git(["rev-parse", "HEAD"]),
+        head,
+        "nothing has happened yet"
+    );
+
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.render_frame(cx);
+        window.click("use author", cx);
+    });
+    cx.run_until_parked();
+    let last = || f.git(["log", "-1", "--format=%s %ae"]);
+    assert_eq!(last(), "Add a ada@work.example");
+
+    // From now on it is right.
+    std::fs::write(f.dir.path().join("b"), "b").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    f.type_message("Add b", cx);
+    f.dispatch(actions::Commit, cx);
+    cx.run_until_parked();
+    assert_eq!(last(), "Add b ada@work.example");
+}
+
+/// Nobody answers there.
+fn nowhere() -> Account {
+    Account {
+        service: Service::GitHub,
+        host: "127.0.0.1:1".into(),
+        organisation: None,
+        name: "ada".into(),
+        has_token: true,
+    }
+}
+
+fn matter(number: u64, role: Role) -> Matter {
+    Matter {
+        project: rgit_hosting::Project {
+            service: Service::GitHub,
+            host: "127.0.0.1:1".into(),
+            path: "ada/engine".into(),
+        },
+        request: Request {
+            number,
+            title: format!("Request {number}"),
+            author: "leo".into(),
+            from: "search".into(),
+            into: "main".into(),
+            head: "abc".into(),
+            page: format!("https://example.com/{number}"),
+            is_draft: false,
+        },
+        role,
+        verdict: Verdict::None,
+        checks: Checks::None,
+        updated: 1_000,
+        remarks: 0,
+        last: None,
+    }
+}
+
+#[gpui_kit::test]
+async fn news_are_told_and_lead_to_their_place(cx: &mut TestAppContext) {
+    let dir = repository();
+    let url = "http://127.0.0.1:1/ada/engine.git";
+    git(dir.path(), ["remote", "add", "origin", url]);
+    let head = git(dir.path(), ["rev-parse", "HEAD"]);
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    cx.update(|cx| {
+        rgit::inbox::introduce(cx);
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            session.accounts.push(nowhere());
+        });
+    });
+    cx.run_until_parked();
+    let inbox = cx.update(|cx| f.view.read(cx).inbox().clone());
+    let answer = |matters: Vec<Matter>, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            inbox.update(cx, |inbox, cx| inbox.arrived(&nowhere(), Ok(matters), cx));
+        });
+        cx.run_until_parked();
+    };
+    let notes = |cx: &mut TestAppContext| {
+        let mut count = 0;
+        f.in_window(cx, |window, cx| count = window.notifications(cx).len());
+        count + cx.shown_system_notifications().len()
+    };
+    // What was there before is no news.
+    let before = notes(cx);
+    answer(vec![matter(1, Role::Reviewer)], cx);
+    assert_eq!(notes(cx), before);
+    answer(
+        vec![matter(1, Role::Reviewer), matter(2, Role::Reviewer)],
+        cx,
+    );
+    assert_eq!(notes(cx), before + 1);
+
+    // A pipeline of mine in an open tab. That of somebody else is not told.
+    let runs = |state, author: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let watch = f.project(cx).watch().clone();
+            let mut list = vec![run(7, &head, state)];
+            list[0].author = author.into();
+            watch.update(cx, |watch, cx| watch.arrived(list, cx));
+        });
+        cx.run_until_parked();
+    };
+    runs(RunState::Running, "leo", cx);
+    runs(RunState::Failed, "leo", cx);
+    assert_eq!(notes(cx), before + 1);
+    runs(RunState::Running, "ada", cx);
+    runs(RunState::Failed, "ada", cx);
+    assert_eq!(notes(cx), before + 2);
+
+    // The page counts what waits, and a click leads to the run.
+    f.dispatch(actions::ShowMine, cx);
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(f.view.read(cx).shows_mine());
+        assert_eq!(inbox.read(cx).waiting(), 2);
+        assert!(window.try_find("matter https://example.com/2").is_some());
+    });
+    let project = matter(1, Role::Author).project;
+    let target = rgit::inbox::Target {
+        project,
+        goal: rgit::inbox::Goal::Run(7),
+        page: String::new(),
+    };
+    f.dispatch(actions::GoTo(target), cx);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(!f.view.read(cx).shows_mine());
+        assert_eq!(f.project(cx).screen(), Screen::Runs);
+        assert_eq!(f.project(cx).runs().read(cx).chosen(), Some(7));
+    });
+
+    // It is there again after a restart.
+    f.dispatch(actions::ShowMine, cx);
+    let f = f.restart(&file, cx).await;
+    cx.update(|cx| assert!(f.view.read(cx).shows_mine()));
+}
+
+#[gpui_kit::test]
+async fn forgotten_work_is_listed_and_opens(cx: &mut TestAppContext) {
+    let server = tempfile::tempdir().unwrap();
+    let dir = repository();
+    let url = server.path().to_string_lossy().into_owned();
+    git(dir.path(), ["init", "--bare", &url]);
+    git(dir.path(), ["remote", "add", "origin", &url]);
+    git(dir.path(), ["push", "origin", "side"]);
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(actions::ShowMine, cx);
+    cx.run_until_parked();
+    let path = cx.update(|cx| session::session(cx).recent[0].path.clone());
+    let row = SharedString::from(format!("left {}", path.display()));
+    f.in_window(cx, |window, cx| {
+        let inbox = f.view.read(cx).inbox().read(cx);
+        let unsent = &inbox.left()[0].unsent;
+        assert_eq!((&*unsent[0].branch, unsent[0].count), ("main", 1));
+        window.render_frame(cx);
+        window.click(row, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!f.view.read(cx).shows_mine()));
 }

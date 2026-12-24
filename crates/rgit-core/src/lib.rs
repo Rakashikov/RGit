@@ -32,6 +32,7 @@ mod navigate;
 mod operation;
 mod overlap;
 mod passage;
+mod people;
 mod refs;
 mod repo;
 mod risk;
@@ -72,6 +73,7 @@ pub use operation::{
 };
 pub use overlap::Overlap;
 pub use passage::Story;
+pub use people::{Identity, Unsent};
 pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream, Worktree};
 pub use repo::{Divergence, Outcome, Repo};
 pub use rgit_symbols::Kind;

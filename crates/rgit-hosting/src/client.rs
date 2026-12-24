@@ -303,7 +303,7 @@ impl Client {
         format!("{}/{number}", self.requests_path(project))
     }
 
-    fn request(&self, value: &Value) -> Option<Request> {
+    pub(crate) fn request(&self, value: &Value) -> Option<Request> {
         let text = |path: &str| value.pointer(path)?.as_str().map(str::to_owned);
         let is_draft = value.get("draft").and_then(Value::as_bool);
         let is_draft = is_draft.unwrap_or_default();
@@ -339,15 +339,34 @@ impl Client {
 
     /// Asks GitHub in its second language. Some things it only tells there.
     pub(crate) fn query(&self, query: &str, variables: &Value) -> Result<Value> {
-        // On a server of its own it stands beside the versions of the other one.
-        let base = self.base.strip_suffix("/v3").unwrap_or(&self.base);
-        let body = serde_json::json!({ "query": query, "variables": variables });
-        let answer = self.call(Method::POST, &format!("{base}/graphql"), Some(&body))?;
+        let answer = self.ask_graph(query, variables)?;
         // A refusal is a success here, too.
         match answer.pointer("/errors/0/message").and_then(Value::as_str) {
             Some(said) => Err(Error::Refused { said: said.into() }),
             None => Ok(answer),
         }
+    }
+
+    /// Like [`Self::query`], and takes what there is. An organisation that wants another sign-in
+    /// must not hide everything else.
+    pub(crate) fn query_partly(&self, query: &str, variables: &Value) -> Result<Value> {
+        let answer = self.ask_graph(query, variables)?;
+        let has_data = answer.get("data").is_some_and(|data| !data.is_null());
+        match answer.pointer("/errors/0/message").and_then(Value::as_str) {
+            Some(said) if !has_data => Err(Error::Refused { said: said.into() }),
+            _ => Ok(answer),
+        }
+    }
+
+    fn ask_graph(&self, query: &str, variables: &Value) -> Result<Value> {
+        // On a server of its own it stands beside the versions of the other one.
+        let base = self.base.strip_suffix("/v3").unwrap_or(&self.base);
+        let body = json!({ "query": query, "variables": variables });
+        self.call(Method::POST, &format!("{base}/graphql"), Some(&body))
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
     }
 
     pub(crate) fn send(&self, method: Method, path: &str, body: &Value) -> Result<Value> {

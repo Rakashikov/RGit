@@ -13,9 +13,9 @@ use std::{
 use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
-    Bisect, Commit, Content, Divergence, Error, FileDiff, FileStatus, GitCommand, Head, Index,
-    Journal, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS, Page,
-    Progress, Refs, Repo, Risk, Search, Stash, Status, Step, Stop, Target, Typed,
+    Bisect, Commit, Content, Divergence, Error, FileDiff, FileStatus, GitCommand, Head, Identity,
+    Index, Journal, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS, Page,
+    Progress, Refs, Repo, Risk, Search, Stash, Status, Step, Stop, Target, Typed, Unsent,
 };
 
 use crate::{
@@ -209,6 +209,7 @@ impl Ahead {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Side {
     remotes: Vec<(String, String)>,
+    identity: Identity,
     progress: Option<Progress>,
     bisect: Option<Bisect>,
     modules: Vec<Module>,
@@ -635,6 +636,11 @@ impl Repository {
     /// Names and addresses of the servers.
     pub fn remotes(&self) -> &[(String, String)] {
         &self.side.remotes
+    }
+
+    /// Who commits here.
+    pub fn identity(&self) -> &Identity {
+        &self.side.identity
     }
 
     /// What Git has begun and not finished.
@@ -1430,6 +1436,7 @@ fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_
     }
     let _ = sender.send_blocking(Update::Side(Side {
         remotes: repo.remotes()?,
+        identity: repo.identity(),
         progress: repo.progress(),
         // The rest is worth showing without them.
         bisect: repo.bisect().unwrap_or_else(|error| {
@@ -1453,7 +1460,7 @@ pub struct Summary {
     pub divergence: Divergence,
 }
 
-/// Blocks: for the background only. So do the two functions below.
+/// Blocks: for the background only. So do the functions below.
 pub fn summary(path: &Path) -> rgit_core::Result<Summary> {
     let repo = Repo::discover(path)?;
     let refs = repo.refs()?;
@@ -1466,6 +1473,37 @@ pub fn summary(path: &Path) -> rgit_core::Result<Summary> {
         changes: repo.status()?.files.len(),
         divergence: divergence.unwrap_or_default(),
     })
+}
+
+/// What of a repository is only on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Left {
+    pub path: PathBuf,
+    pub unsent: Vec<Unsent>,
+    pub changes: usize,
+    pub stashes: usize,
+}
+
+impl Left {
+    /// Stashes alone are nothing that anybody has forgotten to finish.
+    pub fn is_nothing(&self) -> bool {
+        self.unsent.is_empty() && self.changes == 0
+    }
+}
+
+pub fn left(path: &Path) -> rgit_core::Result<Left> {
+    let repo = Repo::discover(path)?;
+    Ok(Left {
+        path: path.to_owned(),
+        unsent: repo.unsent()?,
+        changes: repo.status()?.files.len(),
+        stashes: repo.refs()?.stashes.len(),
+    })
+}
+
+/// Names and addresses of the servers of a repository that is not open.
+pub fn remotes(path: &Path) -> rgit_core::Result<Vec<(String, String)>> {
+    Repo::discover(path)?.remotes()
 }
 
 pub fn create(path: &Path) -> rgit_core::Result<()> {

@@ -16,7 +16,9 @@ use rgit_hosting::Service;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    authors::Person,
     diff::FileView,
+    inbox::Wanted,
     motion::{self, Motion},
     state::{self, ProjectState, WindowPlace},
     summary::Period,
@@ -31,11 +33,16 @@ pub struct Session {
     /// The tabs of the last window, from left to right.
     pub open: Vec<PathBuf>,
     pub active: Option<PathBuf>,
+    /// The page with everything that waits was open.
+    pub shows_mine: bool,
     pub settings: Settings,
     /// The version that ran the last time.
     pub version: Option<String>,
     /// Connected accounts. Their tokens stay with Git's credential helper.
     pub accounts: Vec<Account>,
+    /// Names to commit under.
+    #[serde(deserialize_with = "state::lenient_list")]
+    pub people: Vec<Person>,
     #[serde(deserialize_with = "state::lenient")]
     pub window: Option<WindowPlace>,
     /// How big the panels are that can be dragged, by the name of their group.
@@ -117,6 +124,9 @@ pub struct Settings {
     /// What opens a file to change it.
     #[serde(deserialize_with = "state::lenient")]
     pub editor: EditorChoice,
+    /// What is worth a notification.
+    #[serde(deserialize_with = "state::lenient")]
+    pub news: Wanted,
     pub look: Look,
 }
 
@@ -150,6 +160,7 @@ impl Default for Settings {
             inspects: true,
             rules: Rules::default(),
             editor: EditorChoice::default(),
+            news: Wanted::default(),
             look: Look::default(),
         }
     }

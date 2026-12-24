@@ -46,6 +46,7 @@ use crate::{
     history::{self, HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
     hunt,
+    inbox::{self, Goal},
     merge::{MergeEvent, MergeView},
     motion,
     overview::{Overview, OverviewEvent},
@@ -104,6 +105,10 @@ pub struct Project {
     terminal_entrance: motion::Entrance<bool>,
     /// Something that waits for the repository to be read.
     waiting: Option<Subscription>,
+    /// Where to go as soon as the service has told enough, and then to the newest remark of this
+    /// request.
+    awaited: Option<inbox::Target>,
+    awaited_remark: Option<u64>,
     /// A repository was created on a service. The branch follows as soon as its remote is there.
     is_publishing: bool,
     /// The filter gets the focus as soon as the history is on the screen.
@@ -213,6 +218,11 @@ impl Project {
                 }
             }),
             cx.observe(&watch, |_, _, cx| cx.notify()),
+            cx.observe_in(&requests, window, |this, _, window, cx| {
+                this.arrive(window, cx)
+            }),
+            cx.observe(&discussion, |this, _, cx| this.arrive_at_remark(cx)),
+            cx.observe(&files, |this, _, cx| this.arrive_at_remark(cx)),
             cx.subscribe_in(&runs, window, |this, _, event, window, cx| match event {
                 RunsEvent::Reveal(id) => this.reveal(*id, window, cx),
                 // Back leads to the log again.
@@ -323,6 +333,8 @@ impl Project {
             terminal,
             terminal_entrance: motion::Entrance::default(),
             waiting: None,
+            awaited: None,
+            awaited_remark: None,
             is_publishing: false,
             finds: false,
             entrance: motion::Entrance::default(),
@@ -1204,6 +1216,94 @@ impl Project {
         );
     }
 
+    /// To a request or a run. A repository that has just been opened knows neither yet.
+    pub fn lead_to(&mut self, target: inbox::Target, window: &mut Window, cx: &mut Context<Self>) {
+        let number = match target.goal {
+            Goal::Request(number) | Goal::Remark(number) => Some(number),
+            Goal::Checks(..) | Goal::Run(_) => None,
+        };
+        let is_known = number.is_none_or(|number| self.requests.read(cx).find(number).is_some());
+        self.awaited = Some(target);
+        if !is_known {
+            self.requests
+                .update(cx, |requests, cx| requests.refresh(true, cx));
+        }
+        self.arrive(window, cx);
+    }
+
+    fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = self.requests.read(cx);
+        let is_ready = |target: &mut inbox::Target| {
+            let is_here = requests
+                .project()
+                .is_some_and(|project| inbox::is_same(project, &target.project));
+            is_here
+                && match target.goal {
+                    Goal::Request(number) | Goal::Remark(number) => {
+                        requests.find(number).is_some() || requests.is_settled()
+                    }
+                    Goal::Checks(..) | Goal::Run(_) => true,
+                }
+        };
+        let Some(target) = self.awaited.take_if(is_ready) else {
+            return;
+        };
+        match target.goal {
+            Goal::Run(id) => {
+                self.show_runs(Runs::All, window, cx);
+                self.runs.update(cx, |runs, cx| runs.choose(id, cx));
+            }
+            Goal::Checks(number, head) => {
+                self.show_runs(Runs::Request(number, head), window, cx);
+            }
+            Goal::Request(number) | Goal::Remark(number) => {
+                let request = self.requests.read(cx).find(number).cloned();
+                let Some(request) = request else {
+                    // It is closed by now, or the service does not answer.
+                    return open_page(&target.page, cx);
+                };
+                let is_remark = matches!(target.goal, Goal::Remark(_));
+                self.awaited_remark = is_remark.then_some(number);
+                self.show_request(request, window, cx);
+            }
+        }
+    }
+
+    /// To the line of the newest remark, as soon as both the remarks and the files are there.
+    fn arrive_at_remark(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.awaited_remark else {
+            return;
+        };
+        let files = self.files.read(cx);
+        let comparison = files.showing().comparison();
+        let discussion = self.discussion.read(cx);
+        let is_it = discussion.subject().is_some_and(|(_, one)| one == number);
+        let review = discussion.review(comparison);
+        let Some(review) = review.filter(|_| is_it && !discussion.is_reading()) else {
+            return;
+        };
+        let newest = review
+            .threads
+            .iter()
+            .max_by_key(|thread| thread.remarks.last().map(|remark| remark.time));
+        let Some(place) = newest.and_then(|thread| thread.place.clone()) else {
+            // It is about the whole request, and stands beside the files.
+            self.awaited_remark = None;
+            return;
+        };
+        if !files.has(&place.path) {
+            return;
+        }
+        self.awaited_remark = None;
+        self.files
+            .update(cx, |files, cx| files.select_path(&place.path, cx));
+        if let Some(line) = place.new {
+            self.diff.update(cx, |diff, cx| {
+                diff.land_in(comparison, place.path, line, cx);
+            });
+        }
+    }
+
     pub fn on_request(
         &mut self,
         &OnRequest(number, step): &OnRequest,
@@ -1876,6 +1976,10 @@ impl Project {
         &self.runs
     }
 
+    pub fn requests(&self) -> &Entity<Requests> {
+        &self.requests
+    }
+
     pub fn watch(&self) -> &Entity<Watch> {
         &self.watch
     }
@@ -2442,6 +2546,10 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::Abort(_) => operation.title(),
         Operation::AddRemote { name, .. } => format!("Added remote {name}"),
         Operation::RemoveRemote { name } => format!("Removed remote {name}"),
+        Operation::SetAuthor { name, email } => {
+            format!("Commits here are from {name}, {email}")
+        }
+        Operation::UnsetAuthor { .. } => "Commits here carry your usual name again".to_owned(),
         _ => return None,
     })
 }
@@ -2683,5 +2791,12 @@ impl Project {
                 ),
             )
             .into_any_element()
+    }
+}
+
+/// Only what a browser is for.
+pub fn open_page(page: &str, cx: &App) {
+    if page.starts_with("https://") || page.starts_with("http://") {
+        cx.open_url(page);
     }
 }

@@ -171,6 +171,22 @@ names its line. Over a line number a sign for a new remark appears, and nothing 
 - A failed job opens at its first error. What is guessed from the text of a log is tinted, never hidden.
 - Stopping and starting name the project, the branch and the job, and ask first: they happen for everybody.
 
+## Mine
+
+A page above all projects, so its button stands left of their tabs, with the number of what waits for you. On the left the requests: what
+waits for you, your own, and those you have a say in. On the right what is only on this computer. The state and the age stand at the
+right edge. A click leads to what is wrong first: the failed check, then the newest remark, then the request.
+
+## Notifications
+
+A note in the window when RGit is in front, one of Windows when it is not, never both. What was there before the first look is no
+news, and a commit is told once. More than three at a time become one that leads to "Mine".
+
+## The author
+
+The name stands beside the message, quiet when it is the usual one and yellow when it is not. The question before the commit shows both
+addresses, and the main button takes the usual one. Nothing is asked where no author was set for the project.
+
 ## Before a commit
 
 Only what was added is looked at. No findings, no window. "Back" has the focus, and a secret is never shown in full.

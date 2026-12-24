@@ -22,10 +22,12 @@ use rgit_graph::Layout;
 
 use crate::{
     actions::ConnectAccount,
+    authors::{self, Person},
     controls::{self, OnPick},
     dialogs::{self, Field, Questions},
     effects::{self, Cue},
     graph::{self, Drift, Uncommitted},
+    inbox::Pipelines,
     motion::{self, Motion},
     services,
     session::{self, EditorChoice, Settings},
@@ -56,17 +58,21 @@ const SYSTEM: &str = "The system's program";
 enum Section {
     General,
     Appearance,
+    Notifications,
     Code,
     Git,
+    Authors,
     Accounts,
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
+        Self::Notifications,
         Self::Code,
         Self::Git,
+        Self::Authors,
         Self::Accounts,
     ];
 
@@ -74,8 +80,10 @@ impl Section {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Notifications => "Notifications",
             Self::Code => "Code",
             Self::Git => "Git",
+            Self::Authors => "Authors",
             Self::Accounts => "Accounts",
         }
     }
@@ -84,8 +92,10 @@ impl Section {
         match self {
             Self::General => IconName::Settings2,
             Self::Appearance => IconName::Palette,
+            Self::Notifications => IconName::Bell,
             Self::Code => IconName::Code,
             Self::Git => IconName::GitBranch,
+            Self::Authors => IconName::UserPen,
             Self::Accounts => IconName::CircleUser,
         }
     }
@@ -103,7 +113,15 @@ struct SettingsView {
 }
 
 pub fn open(window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| SettingsView::new(cx));
+    open_at(Section::General, window, cx);
+}
+
+pub fn open_authors(window: &mut Window, cx: &mut App) {
+    open_at(Section::Authors, window, cx);
+}
+
+fn open_at(section: Section, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| SettingsView::new(section, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title("Settings")
@@ -178,7 +196,7 @@ fn toggle(
 }
 
 impl SettingsView {
-    fn new(cx: &Context<Self>) -> Self {
+    fn new(section: Section, cx: &Context<Self>) -> Self {
         let editors = cx.background_spawn(async { Editor::installed() });
         let looking = cx.spawn(async move |this, cx| {
             let editors = editors.await;
@@ -189,7 +207,7 @@ impl SettingsView {
         });
         let installed = cx.text_system().all_font_names();
         Self {
-            section: Section::General,
+            section,
             code_fonts: CODE_FONTS
                 .into_iter()
                 .filter(|font| installed.iter().any(|name| name == font))
@@ -644,6 +662,134 @@ impl SettingsView {
         rows
     }
 
+    fn news(settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        let news = settings.news;
+        let mut rows = vec![toggle(
+            "Notifications",
+            "Tell what has changed in your projects, also while RGit is in the background",
+            news.is_on,
+            |settings, value| settings.news.is_on = value,
+            cx,
+        )];
+        if news.is_on {
+            let pipelines = [
+                ("Never", Pipelines::None),
+                ("Failed", Pipelines::Failed),
+                ("All", Pipelines::All),
+            ];
+            let pipelines = pipelines.map(|(label, which)| {
+                choice(label, news.pipelines == which, move |settings| {
+                    settings.news.pipelines = which;
+                })
+            });
+            rows.extend([
+                toggle(
+                    "Somebody asks for your review",
+                    "",
+                    news.reviews,
+                    |settings, value| settings.news.reviews = value,
+                    cx,
+                ),
+                toggle(
+                    "Comments and answers",
+                    "On your requests, and where you have said something",
+                    news.remarks,
+                    |settings, value| settings.news.remarks = value,
+                    cx,
+                ),
+                toggle(
+                    "Your request is approved or refused",
+                    "",
+                    news.verdicts,
+                    |settings, value| settings.news.verdicts = value,
+                    cx,
+                ),
+                setting(
+                    "Pipelines and checks",
+                    "Those you have started, in open tabs and in your requests",
+                    controls::segments(pipelines, cx),
+                    cx,
+                ),
+            ]);
+        }
+        rows
+    }
+
+    /// The names to commit under.
+    fn authors(cx: &App) -> Vec<AnyElement> {
+        let colors = cx.theme();
+        let small = |text: String| {
+            div()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(colors.muted_foreground)
+                .truncate()
+                .child(text)
+        };
+        let people = session::session(cx).people.iter().enumerate();
+        let mut rows: Vec<_> = people
+            .map(|(ix, person)| {
+                let email = person.email.clone();
+                let id = |what: &str| SharedString::from(format!("{what} {email}"));
+                let (edit, remove) = (id("edit"), id("remove"));
+                let known = person.clone();
+                let places = if person.places.is_empty() {
+                    "Only where you choose it".to_owned()
+                } else {
+                    format!("For {}", person.places.join(", "))
+                };
+                h_flex()
+                    .flex_none()
+                    .min_h(theme::SETTING_HEIGHT)
+                    .py_1p5()
+                    .gap_4()
+                    .text_sm()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_medium().truncate().child(person.name.clone()))
+                            .child(small(email.clone()))
+                            .child(small(places)),
+                    )
+                    .child(controls::text(edit, true, cx).label("Edit").on_click(
+                        move |_, window, cx| {
+                            authors::ask(known.clone(), Some(ix), false, window, cx);
+                        },
+                    ))
+                    .child(controls::text(remove, true, cx).label("Remove").on_click(
+                        move |_, _, cx| {
+                            session::update(cx, |session| {
+                                session.people.retain(|person| person.email != email);
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(
+                        "Add the address you use at work and the one for everything else, and say \
+                         where each belongs. RGit tells you before a commit goes out under the \
+                         wrong one.",
+                    )
+                    .into_any_element(),
+            );
+        }
+        let add = controls::action("add author")
+            .icon(IconName::Plus)
+            .label("Add an author")
+            .on_click(|_, window, cx| authors::ask(Person::default(), None, false, window, cx));
+        rows.push(h_flex().flex_none().py_3().child(add).into_any_element());
+        rows
+    }
+
     fn accounts(cx: &App) -> Vec<AnyElement> {
         let colors = cx.theme();
         let accounts = &session::session(cx).accounts;
@@ -884,8 +1030,10 @@ impl Render for SettingsView {
         let rows = match self.section {
             Section::General => Self::general(&settings, cx),
             Section::Appearance => self.appearance(&settings, cx),
+            Section::Notifications => Self::news(&settings, cx),
             Section::Code => self.code(&settings, cx),
             Section::Git => Self::git(&settings, cx),
+            Section::Authors => Self::authors(cx),
             Section::Accounts => Self::accounts(cx),
         };
         // One setting after another.

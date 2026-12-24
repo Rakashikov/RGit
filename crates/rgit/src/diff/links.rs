@@ -462,9 +462,20 @@ impl DiffView {
 
     /// The same for a line that is not committed yet.
     pub fn land_in_changes(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        self.land_in(Comparison::Working, path, line, cx);
+    }
+
+    /// Goes to a line of what is compared on the screen now.
+    pub fn land_in(
+        &mut self,
+        comparison: Comparison,
+        path: String,
+        line: u32,
+        cx: &mut Context<Self>,
+    ) {
         let is_there = matches!(self.content, Content::Diff(_));
         self.show_view(FileView::Diff, cx);
-        self.links.landing = Some((Comparison::Working, path, line));
+        self.links.landing = Some((comparison, path, line));
         // Nothing comes when the file is already on the screen.
         if is_there {
             self.arrive(cx);

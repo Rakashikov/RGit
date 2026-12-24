@@ -300,6 +300,27 @@ fn the_very_first_commit() {
     there_and_back(&f, &[commit]);
 }
 
+#[test]
+fn the_author_of_a_repository() {
+    let f = Fixture::new();
+    f.commit("one");
+    let author = |name: &str, email: &str| Operation::SetAuthor {
+        name: name.into(),
+        email: email.into(),
+    };
+    there_and_back(
+        &f,
+        &[
+            author("Ada at Work", "ada@work.example"),
+            author("Ada", "ada@home.example"),
+            Operation::UnsetAuthor {
+                name: true,
+                email: true,
+            },
+        ],
+    );
+}
+
 fn server() -> tempfile::TempDir {
     let server = tempfile::tempdir().unwrap();
     GitCommand::new(["init", "--bare", "-b", "main"])
