@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use rgit_core::{Line, LineKind};
 
-use super::{Content, DiffEvent, DiffView, FileView, Row, colored};
+use super::{Content, DiffEvent, DiffView, FileView, Prepared, Row, colored};
 use crate::{controls, files::header, syntax::Language, theme, time};
 
 /// How many rows away from a removed line its function is looked for.
@@ -61,6 +61,18 @@ impl Story {
     }
 }
 
+impl Prepared {
+    /// The line of the new file closest to rows `from` to `to`.
+    fn line_near(&self, from: usize, to: usize) -> Option<u32> {
+        let number = |ix: usize| match self.rows.get(ix)? {
+            Row::One(cell) | Row::Two(_, Some(cell)) => self.line(cell)?.new,
+            _ => None,
+        };
+        let below = (to..self.rows.len()).take(NEAR).find_map(number);
+        below.or_else(|| (0..from).rev().take(NEAR).find_map(number))
+    }
+}
+
 impl DiffView {
     /// The lines that are marked, as numbers in the file on the screen.
     fn marked_lines(&self) -> Option<RangeInclusive<u32>> {
@@ -82,16 +94,24 @@ impl DiffView {
                     return Some(*first..=*last);
                 }
                 // Removed lines were in the function that is still around them.
-                let number = |ix: usize| match prepared.rows.get(ix)? {
-                    Row::One(cell) | Row::Two(_, Some(cell)) => prepared.line(cell)?.new,
-                    _ => None,
-                };
-                let below = (to..prepared.rows.len()).take(NEAR).find_map(number);
-                let near = below.or_else(|| (0..from).rev().take(NEAR).find_map(number))?;
+                let near = prepared.line_near(from, to)?;
                 Some(near..=near)
             }
             _ => None,
         }
+    }
+
+    /// The file on the screen, and the line in it that somebody is at.
+    pub fn place(&self) -> Option<(&str, Option<u32>)> {
+        let target = self.shown.as_ref().or(self.target.as_ref())?;
+        let top = || crate::graph::first_visible(&self.scroll, theme::code_row_height());
+        let marked = self.marked_lines().map(|lines| *lines.start());
+        let line = marked.or_else(|| match &self.content {
+            Content::Text(_) | Content::Blame(_) => u32::try_from(top() + 1).ok(),
+            Content::Diff(prepared) => prepared.line_near(top(), top()),
+            _ => None,
+        });
+        Some((&target.path, line))
     }
 
     /// Adds the way to the story of the lines under the mouse.

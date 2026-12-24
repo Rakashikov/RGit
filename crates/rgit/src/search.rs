@@ -11,6 +11,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         v_flex,
     },
@@ -22,8 +23,8 @@ use rgit_core::{FileBody, Found, ObjectId, Search as Results, Sought, Tree};
 
 use crate::{
     actions::{
-        NextMode, OpenSelected, PreviousMode, SearchFiles, SearchNames, SearchText, SelectNext,
-        SelectPrevious, ToggleCase, TogglePattern, ToggleWord,
+        NextMode, OpenFile, OpenHow, OpenInEditor, OpenSelected, PreviousMode, SearchFiles,
+        SearchNames, SearchText, SelectNext, SelectPrevious, ToggleCase, TogglePattern, ToggleWord,
     },
     choices::sign,
     controls::{self, OnPick},
@@ -380,6 +381,18 @@ impl Search {
         });
     }
 
+    /// Opens the place where it can be changed. The search stays for the next one.
+    fn edit(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.results.found.get(ix) else {
+            return;
+        };
+        let line = Some(found.line);
+        let open = OpenFile::new(&found.path, OpenHow::Editor { line });
+        let _ = self
+            .project
+            .update(cx, |project, cx| project.open_file(&open, window, cx));
+    }
+
     fn render_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let modes = Mode::ALL.map(|mode| {
             let pick = cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
@@ -473,7 +486,16 @@ impl Search {
                         this.choose(ix, cx);
                     }
                 }));
-            Some(render_found(row, found, mode, cx).into_any_element())
+            let view = cx.entity().downgrade();
+            let row = render_found(row, found, mode, cx);
+            let row = row.context_menu(move |menu, _, _| {
+                let view = view.clone();
+                let item = PopupMenuItem::new("Open in Editor");
+                menu.item(item.on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.edit(ix, window, cx));
+                }))
+            });
+            Some(row.into_any_element())
         });
         rows.collect()
     }
@@ -586,12 +608,7 @@ impl Search {
 }
 
 /// A row of the list: what was found, and where.
-fn render_found(
-    row: impl ParentElement + IntoElement,
-    found: &Found,
-    mode: Mode,
-    cx: &App,
-) -> impl IntoElement {
+fn render_found<R: ParentElement>(row: R, found: &Found, mode: Mode, cx: &App) -> R {
     let colors = cx.theme();
     let marked = colors.warning.opacity(0.28);
     let (folder, name) = found.path.rsplit_once('/').unwrap_or(("", &found.path));
@@ -679,6 +696,9 @@ impl Render for Search {
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 this.enter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInEditor, window, cx| {
+                this.edit(this.chosen, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextMode, window, cx| this.turn(true, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousMode, window, cx| {

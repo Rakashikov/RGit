@@ -222,6 +222,7 @@ impl Repo {
             | Operation::StageLines(_)
             | Operation::StartBisect { .. }
             | Operation::Stash { .. }
+            | Operation::StoreStash { .. }
             | Operation::Switch { .. }
             | Operation::TakeSide { .. }
             | Operation::Track { .. }

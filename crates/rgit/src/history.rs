@@ -45,6 +45,7 @@ use crate::{
     motion::{self, Charge, Motion, Wave},
     panorama::{self, ListPlace},
     repository::{Label, LabelKind, Repository, RepositoryEvent},
+    runs::{self, watch::Watch},
     session, sidebar,
     spotlight::{self, Spotlight},
     theme, time,
@@ -73,6 +74,7 @@ const AROUND: usize = 24;
 
 pub struct HistoryList {
     repository: Entity<Repository>,
+    watch: Entity<Watch>,
     selected: Option<Selection>,
     /// The commit that was selected last, to come back to from the page with the changes.
     last: Option<ObjectId>,
@@ -117,7 +119,7 @@ pub struct HistoryList {
     scroll: UniformListScrollHandle,
     /// Where the rows were painted last.
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,12 +171,14 @@ impl Settling {
 impl HistoryList {
     pub fn new(
         repository: Entity<Repository>,
+        watch: Entity<Watch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Message, author, file or hash"));
         let subscriptions = [
+            cx.observe(&watch, |_, _, cx| cx.notify()),
             cx.observe(&repository, |this, repository, cx| {
                 if this.head.is_none() {
                     this.head = head_row(repository.read(cx));
@@ -211,6 +215,7 @@ impl HistoryList {
         ];
         Self {
             repository,
+            watch,
             selected: None,
             last: None,
             wanted: None,
@@ -908,6 +913,11 @@ impl HistoryList {
             graph_width += (settling.width - graph_width) * drift.left;
         }
         let now = time::now();
+        // A narrow list needs the room for the words.
+        let width = self.bounds.get().size.width;
+        let has_room = width == Pixels::ZERO || width >= theme::AUTHOR_FROM;
+        let marks = self.watch.read(cx);
+        let marks = (has_room && marks.has_marks(cx)).then_some(marks);
         let is_paused = repository.progress().is_some();
         let current = repository
             .refs()
@@ -983,6 +993,7 @@ impl HistoryList {
                     )
                     .children(hunt::mark(repository.bisect(), commit.id, cx))
                     .children(render_labels(repository.labels(commit.id), line, cx))
+                    .children(marks.map(|watch| runs::mark(commit.id, watch, "row", cx)))
                     .child(
                         div()
                             .flex_1()

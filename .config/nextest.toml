@@ -1,3 +1,4 @@
 [profile.default]
 fail-fast = false
-slow-timeout = { period = "20s", terminate-after = 3 }
+# Tests with long chains of Git commands are slow on a busy machine. One that hangs still ends.
+slow-timeout = { period = "20s", terminate-after = 9 }

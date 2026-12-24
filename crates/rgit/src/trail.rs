@@ -9,6 +9,8 @@ const MOST: usize = 100;
 pub enum Place {
     /// The graph, with everything as it was left.
     Git,
+    /// What the service has built, with the log that was open.
+    Runs,
     File {
         commit: ObjectId,
         path: String,

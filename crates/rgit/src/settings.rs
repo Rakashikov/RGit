@@ -1,10 +1,10 @@
 //! The settings. Every change is visible at once in the window behind them.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -17,17 +17,18 @@ use gpui_kit::{
     div, fill,
     prelude::FluentBuilder as _,
 };
-use rgit_core::{Commit, ObjectId, Page};
+use rgit_core::{Commit, Editor, ObjectId, Page};
 use rgit_graph::Layout;
 
 use crate::{
     actions::ConnectAccount,
     controls::{self, OnPick},
+    dialogs::{self, Field, Questions},
     effects::{self, Cue},
     graph::{self, Drift, Uncommitted},
     motion::{self, Motion},
     services,
-    session::{self, Settings},
+    session::{self, EditorChoice, Settings},
     syntax::Token,
     theme::{self, Accent, Look, TextSize, Tone},
 };
@@ -47,6 +48,9 @@ const CODE_FONTS: [&str; 12] = [
     "Source Code Pro",
     "Ubuntu Mono",
 ];
+
+/// The program that the system has for a kind of file.
+const SYSTEM: &str = "The system's program";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
@@ -92,6 +96,9 @@ struct SettingsView {
     slider: motion::Slider,
     entrance: motion::Entrance<Section>,
     code_fonts: Vec<SharedString>,
+    /// The editors on this computer. They are looked for while the page is already there.
+    editors: Vec<Editor>,
+    _looking: Task<()>,
     sample: Arc<Page>,
 }
 
@@ -171,7 +178,15 @@ fn toggle(
 }
 
 impl SettingsView {
-    fn new(cx: &App) -> Self {
+    fn new(cx: &Context<Self>) -> Self {
+        let editors = cx.background_spawn(async { Editor::installed() });
+        let looking = cx.spawn(async move |this, cx| {
+            let editors = editors.await;
+            let _ = this.update(cx, |this, cx| {
+                this.editors = editors;
+                cx.notify();
+            });
+        });
         let installed = cx.text_system().all_font_names();
         Self {
             section: Section::General,
@@ -180,6 +195,8 @@ impl SettingsView {
                 .filter(|font| installed.iter().any(|name| name == font))
                 .map(SharedString::from)
                 .collect(),
+            editors: Vec::new(),
+            _looking: looking,
             slider: motion::Slider::default(),
             entrance: motion::Entrance::default(),
             sample: Arc::new(sample()),
@@ -472,6 +489,12 @@ impl SettingsView {
             render_code(cx).into_any_element(),
             setting("Font", "", font, cx),
             setting("Size", "", sizes, cx),
+            setting(
+                "Editor",
+                "Opens files at the line you are at, with O",
+                self.editor(settings, cx),
+                cx,
+            ),
             toggle(
                 "Diff in two columns",
                 "The old code on the left, the new code on the right",
@@ -489,6 +512,112 @@ impl SettingsView {
         ]
     }
 
+    /// The menu with the editors.
+    fn editor(&self, settings: &Settings, _: &App) -> impl IntoElement + use<> {
+        let chosen = settings.editor.clone();
+        let editors = self.editors.clone();
+        let first = editors.first().map(|editor| editor.name.clone());
+        let automatic = match &first {
+            Some(name) => format!("Automatic ({name})"),
+            None => "Automatic".to_owned(),
+        };
+        let label = match &chosen {
+            EditorChoice::Automatic => automatic.clone(),
+            EditorChoice::System => SYSTEM.to_owned(),
+            EditorChoice::Own(editor) => editor.name.clone(),
+        };
+        controls::action("editor")
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let item = |label: String, choice: EditorChoice| {
+                    let is_chosen = chosen == choice;
+                    PopupMenuItem::new(label)
+                        .checked(is_chosen)
+                        .on_click(move |_, _, cx| {
+                            let choice = choice.clone();
+                            change(cx, |settings| settings.editor = choice);
+                        })
+                };
+                let mut menu = menu
+                    .item(item(automatic.clone(), EditorChoice::Automatic))
+                    .separator();
+                for editor in &editors {
+                    let choice = EditorChoice::Own(editor.clone());
+                    menu = menu.item(item(editor.name.clone(), choice));
+                }
+                // One the user has described is not among those that were found.
+                if let EditorChoice::Own(own) = &chosen
+                    && !editors.contains(own)
+                {
+                    menu = menu.item(item(own.name.clone(), chosen.clone()));
+                }
+                let own = match &chosen {
+                    EditorChoice::Own(editor) => Some(editor.clone()),
+                    _ => None,
+                };
+                menu.item(item(SYSTEM.to_owned(), EditorChoice::System))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Another Program…").on_click(move |_, window, cx| {
+                            ask_editor(own.clone(), window, cx);
+                        }),
+                    )
+            })
+    }
+
+    /// What is looked for before a commit.
+    fn rules(settings: &Settings, cx: &App) -> Vec<AnyElement> {
+        let rules = settings.rules;
+        let mut rows = vec![toggle(
+            "Look through a commit before it is made",
+            "Tells about accidents, and lets you commit anyway",
+            settings.inspects,
+            |settings, value| settings.inspects = value,
+            cx,
+        )];
+        if settings.inspects {
+            rows.extend([
+                toggle(
+                    "Passwords and keys",
+                    "Keys of known services, passwords in quotes, and .env files",
+                    rules.secrets,
+                    |settings, value| settings.rules.secrets = value,
+                    cx,
+                ),
+                toggle(
+                    "Conflict markers",
+                    "",
+                    rules.conflicts,
+                    |settings, value| settings.rules.conflicts = value,
+                    cx,
+                ),
+                toggle(
+                    "Debugging",
+                    "dd(), console.log(), debugger, dbg!() and the like",
+                    rules.debug,
+                    |settings, value| settings.rules.debug = value,
+                    cx,
+                ),
+                toggle(
+                    "Big files",
+                    "More than 5 MB, and not in Git LFS",
+                    rules.big_files,
+                    |settings, value| settings.rules.big_files = value,
+                    cx,
+                ),
+                toggle(
+                    "To do",
+                    "New lines with TODO or FIXME",
+                    rules.todos,
+                    |settings, value| settings.rules.todos = value,
+                    cx,
+                ),
+            ]);
+        }
+        rows
+    }
+
     fn git(settings: &Settings, cx: &App) -> Vec<AnyElement> {
         let intervals = [(0, "Never"), (5, "5 min"), (15, "15 min"), (60, "1 hour")];
         let intervals = intervals.map(|(minutes, label)| {
@@ -496,7 +625,7 @@ impl SettingsView {
                 settings.fetch_minutes = minutes
             })
         });
-        vec![
+        let mut rows = vec![
             setting(
                 "Fetch in the background",
                 "Looks for new commits on the remote",
@@ -510,7 +639,9 @@ impl SettingsView {
                 |settings, value| settings.pull_with_rebase = value,
                 cx,
             ),
-        ]
+        ];
+        rows.extend(Self::rules(settings, cx));
+        rows
     }
 
     fn accounts(cx: &App) -> Vec<AnyElement> {
@@ -603,6 +734,50 @@ impl SettingsView {
         );
         rows
     }
+}
+
+/// Asks for a program RGit has not found.
+fn ask_editor(now: Option<Editor>, window: &mut Window, cx: &mut App) {
+    let (program, arguments) = now.map_or_else(Default::default, |editor| {
+        (editor.program.display().to_string(), editor.arguments)
+    });
+    let fields = vec![
+        Field::new("Program", "The full path to it", program),
+        Field::new(
+            "Arguments",
+            "Optional, for example --line {line} {file}",
+            arguments,
+        ),
+    ];
+    let questions = Questions {
+        fields,
+        ..Questions::default()
+    };
+    dialogs::ask(
+        "Editor",
+        "Use this editor",
+        questions,
+        |answers, _, cx| {
+            let program = answers.required(0, "Enter the path to the program.")?;
+            // As it comes from "Copy as path".
+            let program = PathBuf::from(program.trim_matches('"'));
+            let arguments = answers.text(1).to_owned();
+            if !program.is_absolute() || !program.is_file() {
+                return Err("There is no such file. The path has to be complete.".into());
+            }
+            if !arguments.is_empty() && !arguments.contains("{file}") {
+                return Err("Say where the file goes: {file}".into());
+            }
+            let editor = Editor::new(program, arguments);
+            if editor.is_script() {
+                return Err("This is a script. Choose the program that it starts.".into());
+            }
+            change(cx, |settings| settings.editor = EditorChoice::Own(editor));
+            Ok(())
+        },
+        window,
+        cx,
+    );
 }
 
 /// Whether something on the page about the appearance was changed.

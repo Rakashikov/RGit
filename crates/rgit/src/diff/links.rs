@@ -90,7 +90,7 @@ pub(super) struct Links {
     list: Option<(Entity<Choices>, Point<Pixels>, Subscription)>,
     finding: Option<Task<()>>,
     /// Where to go in a file that is still on its way.
-    landing: Option<(ObjectId, String, u32)>,
+    landing: Option<(Comparison, String, u32)>,
     landed: Option<(usize, Instant)>,
 }
 
@@ -457,17 +457,29 @@ impl DiffView {
     /// Goes to a line of a file as soon as that file is on the screen.
     pub fn land(&mut self, commit: ObjectId, path: String, line: u32, cx: &mut Context<Self>) {
         self.show_view(FileView::Content, cx);
-        self.links.landing = Some((commit, path, line));
+        self.links.landing = Some((Comparison::Commit(commit), path, line));
+    }
+
+    /// The same for a line that is not committed yet.
+    pub fn land_in_changes(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        let is_there = matches!(self.content, Content::Diff(_));
+        self.show_view(FileView::Diff, cx);
+        self.links.landing = Some((Comparison::Working, path, line));
+        // Nothing comes when the file is already on the screen.
+        if is_there {
+            self.arrive(cx);
+        }
     }
 
     /// The file has come. Is it the one to land in?
     pub(super) fn arrive(&mut self, cx: &mut Context<Self>) {
-        let Some((commit, path, line)) = &self.links.landing else {
+        let Some((comparison, path, line)) = &self.links.landing else {
             return;
         };
-        let is_it = self.shown.as_ref().is_some_and(|shown| {
-            shown.comparison == Comparison::Commit(*commit) && shown.path == *path
-        });
+        let is_it = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.comparison == *comparison && shown.path == *path);
         if is_it {
             let ix = self.row_of(*line, false);
             self.links.landing = None;

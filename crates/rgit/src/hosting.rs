@@ -3,7 +3,11 @@
 //! Nothing here runs until the user has connected an account. Tokens come from Git's credential
 //! helper for every call and are never in a file of RGit.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task,
@@ -119,6 +123,69 @@ pub fn call<T: Send + 'static>(
     })
 }
 
+/// Why a call did not work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub text: SharedString,
+    /// The service wants to be left alone for so many seconds.
+    pub wait: Option<u64>,
+}
+
+impl From<SharedString> for Problem {
+    fn from(text: SharedString) -> Self {
+        Self { text, wait: None }
+    }
+}
+
+/// A sign-in that is good for a while. Asking Git for it starts programs, which is too much for
+/// somebody who looks every few seconds. It is only in memory, and never longer than this.
+const SIGNED_IN: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Default)]
+pub struct Connection(Arc<Mutex<Option<(Account, Client, Instant)>>>);
+
+impl Connection {
+    /// Like [`call`], for many calls one after another.
+    pub fn call<T: Send + 'static>(
+        &self,
+        account: Account,
+        cx: &App,
+        job: impl FnOnce(&Client) -> rgit_hosting::Result<T> + Send + 'static,
+    ) -> Task<Result<T, Problem>> {
+        let kept = self.0.clone();
+        cx.background_spawn(async move {
+            let known = kept.lock().ok().and_then(|kept| {
+                let (of, client, since) = kept.as_ref()?;
+                (*of == account && since.elapsed() < SIGNED_IN).then(|| client.clone())
+            });
+            let client = match known {
+                Some(client) => client,
+                None => {
+                    let client = client(&account)?;
+                    if let Ok(mut kept) = kept.lock() {
+                        *kept = Some((account, client.clone(), Instant::now()));
+                    }
+                    client
+                }
+            };
+            job(&client).map_err(|error| {
+                if matches!(error, Error::NotSignedIn { .. })
+                    && let Ok(mut kept) = kept.lock()
+                {
+                    *kept = None;
+                }
+                Problem {
+                    text: error.to_string().into(),
+                    wait: match error {
+                        Error::TooOften { wait, .. } => Some(wait),
+                        _ => None,
+                    },
+                }
+            })
+        })
+    }
+}
+
 /// Tries a sign-in and keeps its token. The sign-in of Git may open a window of the credential
 /// helper.
 pub fn connect(sign_in: SignIn, cx: &App) -> Task<Result<Account, SharedString>> {
@@ -142,7 +209,7 @@ pub fn connect(sign_in: SignIn, cx: &App) -> Task<Result<Account, SharedString>>
         let client = Client::new(service, &host, within, &secret)
             .ok_or_else(|| format!("RGit cannot talk to {} yet", service.name()))?;
         let name = client.account().map_err(|error| match error {
-            Error::NotSignedIn { .. } | Error::Refused { .. }
+            Error::NotSignedIn { .. } | Error::Refused { .. } | Error::Forbidden { .. }
                 if has_token && service == Service::Azure =>
             {
                 format!(
@@ -159,12 +226,12 @@ pub fn connect(sign_in: SignIn, cx: &App) -> Task<Result<Account, SharedString>>
             Error::NotSignedIn { .. } if has_token => {
                 format!("{host} does not know this token. It may be expired, or not fully copied.")
             }
-            Error::Refused { said } if has_token => format!(
+            Error::Refused { said } | Error::Forbidden { said } if has_token => format!(
                 "{host} knows this token but refused it: {said}. It may lack the right to use the \
                  API."
             ),
             // Git needs less than RGit: its sign-in often opens repositories and nothing else.
-            Error::NotSignedIn { .. } | Error::Refused { .. } => format!(
+            Error::NotSignedIn { .. } | Error::Refused { .. } | Error::Forbidden { .. } => format!(
                 "The sign-in that Git has for {host} does not work for pull requests. Paste an \
                  access token instead."
             ),

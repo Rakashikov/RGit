@@ -38,6 +38,7 @@ use crate::{
     hosting::Requests,
     motion,
     repository::Repository,
+    runs::{self, watch::Watch},
     session,
     state::ProjectState,
     theme, worktrees,
@@ -58,6 +59,7 @@ struct Turning {
 pub struct Sidebar {
     repository: Entity<Repository>,
     requests: Entity<Requests>,
+    watch: Entity<Watch>,
     collapsed: HashSet<SharedString>,
     turning: Option<Turning>,
     filter: Entity<InputState>,
@@ -65,7 +67,7 @@ pub struct Sidebar {
     /// The page with the uncommitted changes is on the screen.
     is_on_changes: bool,
     scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +211,7 @@ impl Sidebar {
     pub fn new(
         repository: Entity<Repository>,
         requests: Entity<Requests>,
+        watch: Entity<Watch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -216,6 +219,7 @@ impl Sidebar {
         let subscriptions = [
             cx.observe(&repository, |this, _, cx| this.rebuild(cx)),
             cx.observe(&requests, |this, _, cx| this.rebuild(cx)),
+            cx.observe(&watch, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.rebuild(cx);
@@ -225,6 +229,7 @@ impl Sidebar {
         let mut this = Self {
             repository,
             requests,
+            watch,
             collapsed: HashSet::new(),
             turning: None,
             filter,
@@ -800,6 +805,19 @@ impl Sidebar {
             })
             .when(name.clashes > 0, |row| {
                 row.child(self.render_clashes(name, cx))
+            })
+            .map(|row| {
+                let watch = self.watch.read(cx);
+                if section == Section::Branches && watch.state(name.id).is_some() {
+                    row.child(runs::mark(
+                        name.id,
+                        watch,
+                        &format!("branch {}", name.name),
+                        cx,
+                    ))
+                } else {
+                    row
+                }
             })
     }
 }

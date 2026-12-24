@@ -14,12 +14,12 @@ use rgit_core::Operation;
 use crate::{
     actions::{
         AddRemote, Ask, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
-        ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository, NewTagHere,
-        OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Question, Redo,
-        Refresh, SearchFiles, SearchNames, SearchText, ShowFiles, ShowGit, ShowLog, ShowSettings,
-        ShowShortcuts, ShowSummary, StashAll, ToggleFolders, ToggleLayers, ToggleOverview,
-        ToggleSeparateChanges, ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal,
-        ToggleTimeline, Undo,
+        FindLost, ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository,
+        NewTagHere, OpenInEditor, OpenPath, OpenRepository, Perform, Pull, Push, PushOptions,
+        PushWithTags, Question, Redo, Refresh, SearchFiles, SearchNames, SearchText, ShowFiles,
+        ShowGit, ShowLog, ShowRuns, ShowSettings, ShowShortcuts, ShowSummary, StashAll,
+        ToggleFolders, ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar,
+        ToggleSpaces, ToggleSplit, ToggleTerminal, ToggleTimeline, Undo,
     },
     clashes,
     project::Project,
@@ -197,6 +197,7 @@ fn commands() -> Vec<Entry> {
         entry("Overview", IconName::Waypoints, ToggleOverview),
         entry("Git: branches and changes", IconName::GitBranch, ShowGit),
         entry("Files of the commit", IconName::Files, ShowFiles),
+        entry("Pipelines and their logs", IconName::Workflow, ShowRuns),
         entry("Summary of the project", IconName::ChartColumn, ShowSummary),
         entry("Find in history", IconName::Search, FindInHistory),
         entry("Go to a class or function", IconName::Braces, SearchNames),
@@ -228,6 +229,11 @@ fn commands() -> Vec<Entry> {
             ToggleFolders,
         ),
         entry(
+            "Open the file in the editor",
+            IconName::SquarePen,
+            OpenInEditor,
+        ),
+        entry(
             "Hide or show changes of spaces",
             IconName::Pilcrow,
             ToggleSpaces,
@@ -238,6 +244,11 @@ fn commands() -> Vec<Entry> {
             ToggleSeparateChanges,
         ),
         entry("Command history", IconName::Terminal, ShowLog),
+        entry(
+            "Find lost commits and stashes",
+            IconName::ArchiveRestore,
+            FindLost,
+        ),
         entry("Refresh", IconName::RefreshCw, Refresh),
     ]
 }

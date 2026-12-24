@@ -52,6 +52,17 @@ impl Printed {
         self.is_full
     }
 
+    pub fn into_lines(self) -> Vec<Line> {
+        self.lines
+    }
+
+    /// Goes on with the last line, although it was finished.
+    pub fn append(&mut self, bytes: &[u8]) {
+        self.is_open = !self.lines.is_empty();
+        self.push(bytes, usize::MAX);
+        self.is_open = false;
+    }
+
     pub fn push(&mut self, bytes: &[u8], most: usize) {
         let mut bytes = [std::mem::take(&mut self.rest).as_slice(), bytes].concat();
         let whole = whole(&bytes);

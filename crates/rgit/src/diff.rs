@@ -39,8 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     actions::{
-        CopySelection, FindUsages, GoToDefinition, LIST, NextChange, Perform, PreviousChange,
-        SelectNext, SelectPrevious, ToggleFile, ToggleSpaces,
+        CopySelection, FindUsages, GoToDefinition, LIST, NextChange, OpenFile, OpenHow,
+        OpenInEditor, Perform, PreviousChange, SelectNext, SelectPrevious, ToggleFile,
+        ToggleSpaces,
     },
     controls::{self, OnPick},
     discussion::Discussion,
@@ -1200,6 +1201,7 @@ impl DiffView {
                                 menu.menu("Include or Exclude Lines", Box::new(ToggleFile))
                                     .separator()
                             })
+                            .menu("Open in Editor", Box::new(OpenInEditor))
                             .menu("Copy Lines", Box::new(CopySelection))
                     });
                 Some(element.into_any_element())
@@ -1455,7 +1457,9 @@ impl DiffView {
                                 cx.emit(DiffEvent::Reveal(id));
                             }))
                     });
+                let path = self.shown.as_ref().map(|shown| shown.path.clone());
                 let row = h_flex()
+                    .id(("blame", ix))
                     .min_w_full()
                     .h(theme::code_row_height())
                     .when(begins && ix > 0, |row| {
@@ -1479,7 +1483,15 @@ impl DiffView {
                             .text_size(colors.mono_font_size)
                             .whitespace_nowrap()
                             .child(self.linked(code, &line.text, language, None, cx)),
-                    );
+                    )
+                    .context_menu(move |menu, _, _| {
+                        let how = OpenHow::Editor {
+                            line: u32::try_from(ix + 1).ok(),
+                        };
+                        menu.when_some(path.clone(), |menu, path| {
+                            menu.menu("Open in Editor", Box::new(OpenFile::new(&path, how)))
+                        })
+                    });
                 Some(row.into_any_element())
             })
             .collect()
@@ -1548,6 +1560,7 @@ impl DiffView {
                     .children(self.landing_light(ix, cx))
                     .context_menu(move |menu, _, cx| {
                         Self::with_story(&view, Self::with_links(&view, menu, cx), cx)
+                            .menu("Open in Editor", Box::new(OpenInEditor))
                             .menu("Copy Lines", Box::new(CopySelection))
                     });
                 Some(row.into_any_element())

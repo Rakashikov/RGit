@@ -52,6 +52,8 @@ pub struct ProjectState {
     pub shows_summary: bool,
     /// All files of a commit were on the screen.
     pub shows_explorer: bool,
+    /// What the service has built and tested was on the screen.
+    pub shows_runs: bool,
     /// The file or folder that was chosen there, and the open folders.
     #[serde(deserialize_with = "lenient")]
     pub browsed: Option<String>,

@@ -372,7 +372,7 @@ fn straight(window: &mut Window, (color, core): Ink, x: Pixels, top: Pixels, bot
 }
 
 /// Along the lane, then around one corner to the commit.
-fn bend(window: &mut Window, (color, core): Ink, start: Point<Pixels>, node: Point<Pixels>) {
+pub fn bend(window: &mut Window, (color, core): Ink, start: Point<Pixels>, node: Point<Pixels>) {
     if start.x == node.x {
         return straight(
             window,

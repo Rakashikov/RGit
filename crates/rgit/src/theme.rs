@@ -73,6 +73,29 @@ pub const CODE_SIZE_WIDTH: Pixels = px(48.);
 pub const WIDE_DIALOG_WIDTH: Pixels = px(760.);
 pub const HISTORY_DIALOG_WIDTH: Pixels = px(860.);
 pub const HISTORY_DIALOG_HEIGHT: Pixels = px(560.);
+/// Lost commits: two lines of text in a row, beside what the chosen one has changed.
+pub const LOST_ROW_HEIGHT: Pixels = px(46.);
+/// The search above the log of a job.
+pub const LOG_SEARCH_WIDTH: Pixels = px(210.);
+/// The map of a pipeline: the commit it starts from, then a column for jobs side by side, each with the
+/// gap where their lines fork.
+pub const MAP_START: Pixels = px(24.);
+pub const MAP_COLUMN_WIDTH: Pixels = px(168.);
+pub const MAP_COLUMN_MAX: Pixels = px(290.);
+pub const MAP_GAP: Pixels = px(40.);
+pub const MAP_ROW_HEIGHT: Pixels = px(34.);
+pub const MAP_PILL_HEIGHT: Pixels = px(26.);
+pub const MAP_LIGHT: Pixels = px(12.);
+pub const MAP_SWEEP: Pixels = px(80.);
+/// The last runs as bars above their list.
+pub const PULSE_HEIGHT: Pixels = px(44.);
+pub const PULSE_BAR_WIDTH: Pixels = px(12.);
+pub const LOG_FOLD_WIDTH: Pixels = px(18.);
+/// Beside the letters of a log: where it folds, and the scroll bar.
+pub const LOG_EDGE: Pixels = px(48.);
+/// Something broke behind a tab of the bar.
+pub const ALERT_SIZE: Pixels = px(7.);
+pub const LOST_LIST_WIDTH: Pixels = px(330.);
 pub const COMMAND_DETAILS_HEIGHT: Pixels = px(168.);
 /// The terminal: what stands left and right of its text, and the line to type in.
 pub const TERMINAL_INDENT: Pixels = px(14.);

@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    actions::{CONTEXT, ShowFiles, ShowGit, ShowSummary},
+    actions::{CONTEXT, ShowFiles, ShowGit, ShowRuns, ShowSummary},
     motion::Slider,
     theme,
 };
@@ -22,22 +22,32 @@ pub enum Screen {
     /// All files of a commit.
     Files,
     Summary,
+    /// What the service has built and tested.
+    Runs,
 }
 
 impl Screen {
-    const ALL: [Self; 3] = [Self::Git, Self::Files, Self::Summary];
+    const ALL: [Self; 4] = [Self::Git, Self::Files, Self::Summary, Self::Runs];
 
     fn look(self) -> (&'static str, IconName, Box<dyn Action>) {
         match self {
             Self::Git => ("Git", IconName::GitBranch, Box::new(ShowGit)),
             Self::Files => ("Files", IconName::Files, Box::new(ShowFiles)),
             Self::Summary => ("Summary", IconName::ChartColumn, Box::new(ShowSummary)),
+            Self::Runs => ("Pipelines", IconName::Workflow, Box::new(ShowRuns)),
         }
     }
 }
 
-/// `changes` is the number of uncommitted files.
-pub fn rail(shown: Screen, changes: usize, slider: &Slider, cx: &App) -> impl IntoElement + use<> {
+/// `changes` is the number of uncommitted files. `is_broken` when the checks of the current commit
+/// have failed.
+pub fn rail(
+    shown: Screen,
+    changes: usize,
+    is_broken: bool,
+    slider: &Slider,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let colors = cx.theme();
     let accent = colors.link;
     let items = Screen::ALL.map(|screen| {
@@ -83,6 +93,17 @@ pub fn rail(shown: Screen, changes: usize, slider: &Slider, cx: &App) -> impl In
                         .text_size(theme::BADGE_TEXT)
                         .font_semibold()
                         .child(count),
+                )
+            })
+            .when(screen == Screen::Runs && is_broken, |item| {
+                item.child(
+                    div()
+                        .absolute()
+                        .right(theme::BADGE_EDGE * 1.5)
+                        .bottom(theme::BADGE_EDGE * 1.5)
+                        .size(theme::ALERT_SIZE)
+                        .rounded_full()
+                        .bg(colors.danger),
                 )
             })
             .tooltip(move |window, cx| {

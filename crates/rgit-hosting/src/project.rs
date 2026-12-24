@@ -200,6 +200,21 @@ impl Project {
         }
     }
 
+    /// The page with what the service has built and tested.
+    pub fn runs_page(&self) -> String {
+        let page = self.page();
+        match self.service {
+            Service::GitLab => format!("{page}/-/pipelines"),
+            Service::Bitbucket => format!("{page}/pipelines"),
+            // They belong to the project, not to one of its repositories.
+            Service::Azure => match page.split_once("/_git/") {
+                Some((project, _)) => format!("{project}/_build"),
+                None => page,
+            },
+            Service::GitHub | Service::Gitea | Service::Forgejo => format!("{page}/actions"),
+        }
+    }
+
     /// The page where a pull request from this branch is written.
     pub fn new_request_page(&self, branch: &str) -> String {
         let page = self.page();
@@ -322,6 +337,26 @@ mod tests {
             "https://github.com/ada",
         ] {
             assert_eq!(Project::of_remote(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn every_service_has_a_page_with_its_runs() {
+        for (url, page) in [
+            (
+                "https://github.com/ada/engine",
+                "https://github.com/ada/engine/actions",
+            ),
+            (
+                "https://gitlab.com/a/b/engine",
+                "https://gitlab.com/a/b/engine/-/pipelines",
+            ),
+            (
+                "https://dev.azure.com/org/proj/_git/engine",
+                "https://dev.azure.com/org/proj/_build",
+            ),
+        ] {
+            assert_eq!(Project::of_remote(url).unwrap().runs_page(), page);
         }
     }
 

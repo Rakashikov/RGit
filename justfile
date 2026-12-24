@@ -11,6 +11,8 @@ fmt-check:
     cargo fmt --all --check
 
 lint:
+    # Without the tests, too: they switch on functions of the library that the program does not have.
+    cargo clippy --workspace -- -D warnings
     cargo clippy --workspace --all-targets -- -D warnings
 
 # Run the tests, optionally only those matching a filter

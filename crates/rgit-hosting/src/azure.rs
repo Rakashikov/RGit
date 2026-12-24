@@ -112,7 +112,7 @@ impl Client {
         let builds = match builds {
             Ok(builds) => builds,
             // Not every token may see builds.
-            Err(Error::Refused { .. }) => Value::Null,
+            Err(Error::Refused { .. } | Error::Forbidden { .. }) => Value::Null,
             Err(error) => return Err(error),
         };
         let built = values(&builds).map(|build| match text(build, "/result").as_deref() {

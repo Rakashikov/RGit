@@ -189,6 +189,25 @@ through GraphQL. A token that may not use it still gets the remarks.
 `Say` is the only way to write. A remark and an approval belong to the commit that was looked at: what was pushed since is
 not approved unseen. A text that was refused comes back into its form.
 
+## Pipelines, from the service to the line of a log
+
+`rgit-hosting/src/runs.rs` turns the answers of GitHub and GitLab into `Run`, `Job`, `Step` and `Log`. The token is not sent along when
+the service leads to another server for a log.
+
+- `Watch` (`runs/watch.rs`) asks for the newest runs once for the whole project: marks in the graph, in the sidebar and the list
+  live on that one answer. Every 10 seconds while something runs and the screen is open, else every 2 minutes, and never when the window
+  is hidden. When the service has had enough, it waits as long as it is told, and what was read before stays.
+- `Connection` (`hosting.rs`) keeps the signed-in client for some minutes, so that not every question asks for the token.
+- `runs/log.rs` reads what was printed, off the UI thread: colours, parts to fold, errors, and words that are files of the commit.
+- `runs/map.rs` puts the jobs into columns (`plan`, pure) and paints the lines between them.
+- Reruns, stops and manual jobs are no `Operation`: they change the server, and Undo does not know them.
+
+## Lost commits, the look before a commit, and the editor
+
+- `lost.rs` reads the reflogs with `gix`, and `git fsck` only when asked. Bringing something back is an `Operation` like any other.
+- `inspect.rs` gets the patch that is about to be committed and has rules that are pure functions. When it fails, the commit goes on.
+- `editor.rs` finds editors and builds their arguments. `command.rs` starts them, directly and never through a shell.
+
 ## A conflict, from Git to the result
 
 `Repo::conflicts` reads the file Git left on disk as parts: agreed lines, and conflicts with the

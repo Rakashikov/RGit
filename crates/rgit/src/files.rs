@@ -47,6 +47,7 @@ use crate::{
     controls,
     diff::{FileView, Target},
     discussion::Discussion,
+    doubts::Doubts,
     motion,
     repository::{CONTEXT_LINES, Repository, RepositoryEvent},
     session,
@@ -97,6 +98,8 @@ pub struct FilePanel {
     amended: Option<String>,
     /// The commit that runs now is followed by a push.
     push_after: bool,
+    /// What goes into the next commit is being looked through.
+    inspecting: Option<Task<()>>,
     /// The restored message was meant to amend this commit.
     amending: Option<ObjectId>,
     is_merging: bool,
@@ -157,6 +160,10 @@ pub enum FilesEvent {
     Reveal(ObjectId),
     /// Go to this thread in the file that was just selected.
     Discuss(String),
+    /// Make this commit.
+    Commit(Operation),
+    /// Ask first: something in it looks like an accident.
+    Doubt(Doubts),
     Push,
 }
 
@@ -308,6 +315,7 @@ impl FilePanel {
             amend: false,
             amended: None,
             push_after: false,
+            inspecting: None,
             is_merging: false,
             prepared: None,
             reading: None,
@@ -983,12 +991,47 @@ impl FilePanel {
 
     pub fn commit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.commit_operation(cx) {
-            Some(operation) => {
-                self.push_after = push;
-                window.dispatch_action(Box::new(Perform(operation)), cx);
-            }
+            // One press is enough, however long it takes.
+            Some(_) if self.inspecting.is_some() => {}
+            Some(operation) => self.inspect(operation, push, cx),
             None => self.subject.update(cx, |input, cx| input.focus(window, cx)),
         }
+    }
+
+    /// Looks for accidents in a commit, and makes it when there are none.
+    fn inspect(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
+        let settings = session::settings(cx);
+        if !settings.inspects {
+            return self.send(operation, push, cx);
+        }
+        let rules = settings.rules;
+        let all = matches!(operation, Operation::Commit { all: true, .. });
+        let repository = self.repository.read(cx);
+        let found = repository.read(move |repo| repo.inspect(all, rules), cx);
+        self.inspecting = Some(cx.spawn(async move |this, cx| {
+            let found = found.await.unwrap_or_else(|error| {
+                // No reason to keep anybody from committing.
+                tracing::warn!(%error, "could not look through the commit");
+                Vec::new()
+            });
+            let _ = this.update(cx, |this, cx| {
+                this.inspecting = None;
+                if found.is_empty() {
+                    this.send(operation, push, cx);
+                } else {
+                    cx.emit(FilesEvent::Doubt(Doubts {
+                        operation,
+                        push,
+                        found,
+                    }));
+                }
+            });
+        }));
+    }
+
+    pub fn send(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
+        self.push_after = push;
+        cx.emit(FilesEvent::Commit(operation));
     }
 
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2159,18 +2202,23 @@ fn file_menu(
             menu
         };
         let open = |how| Box::new(OpenFile::new(&path, how));
-        menu.menu("Open", open(crate::actions::OpenHow::Default))
-            .menu("Show in Folder", open(crate::actions::OpenHow::Reveal))
-            .separator()
-            .menu("Copy Path", Box::new(crate::actions::Copy::new(&path)))
-            .menu(
-                "Copy Full Path",
-                Box::new(crate::actions::CopyFullPath(path.clone())),
-            )
-            .when(is_working && !is_paused, |menu| {
-                menu.separator()
-                    .menu("Stash All Changes…", Box::new(Ask(Question::Stash)))
-            })
+        let line = None;
+        menu.menu(
+            "Open in Editor",
+            open(crate::actions::OpenHow::Editor { line }),
+        )
+        .menu("Open", open(crate::actions::OpenHow::Default))
+        .menu("Show in Folder", open(crate::actions::OpenHow::Reveal))
+        .separator()
+        .menu("Copy Path", Box::new(crate::actions::Copy::new(&path)))
+        .menu(
+            "Copy Full Path",
+            Box::new(crate::actions::CopyFullPath(path.clone())),
+        )
+        .when(is_working && !is_paused, |menu| {
+            menu.separator()
+                .menu("Stash All Changes…", Box::new(Ask(Question::Stash)))
+        })
     })
 }
 

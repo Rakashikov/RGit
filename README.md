@@ -50,6 +50,13 @@ installed when you close RGit. You can switch this off in the settings.
   definition to everything that uses it. PHP, JavaScript, TypeScript, Vue, Java, Kotlin, C#, Go, Rust, Python, Ruby, C and others.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
 - **Changed files as a list or in their folders.** One key switches, for commits, pull requests and local changes.
+- **Pipelines of GitHub Actions and GitLab CI.** A mark on commits, branches and pull requests shows how they went. A pipeline is drawn
+  like the branch graph, with the last ones as bars beside it. A failed job opens at its first error, and a path in the log leads to the
+  file. Run it again, stop it, or start a manual job.
+- **A look before you commit.** RGit points out forgotten `dd()` and `console.log`, conflict markers, keys and tokens, `.env` files
+  and very large files. You decide.
+- **Find what got lost.** Commits, branches and stashes that nothing points to any more, whoever removed them, come back with one click.
+- **On to the editor.** `O` opens the line you are looking at in PhpStorm, VS Code, Cursor, Zed, Sublime Text, Notepad++ or your own.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
@@ -104,7 +111,8 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Ctrl` + click, `F12` | To the definition of the name under the mouse |
 | `Alt+F7` | Everything that uses it |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Back and forward |
-| `Ctrl+Shift+G` / `Ctrl+Shift+E` / `Ctrl+Shift+M` | The screens: Git / Files / Summary |
+| `Ctrl+Shift+G` / `Ctrl+Shift+E` / `Ctrl+Shift+M` / `Ctrl+Shift+U` | The screens: Git / Files / Summary / Pipelines |
+| `O` | Open the line in your editor |
 | `G` | Overview |
 | `E` | All files of the commit, and back |
 | `F` | The whole file instead of its changes |
@@ -119,6 +127,8 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 - Sign-in and pull requests, with their comments, are written for GitHub, GitLab, Bitbucket, Azure DevOps, Gitea and
   Forgejo with Codeberg, but not yet tested with real accounts. On Gitea and Forgejo threads cannot be marked as
   resolved from RGit, on GitLab one can approve but not request changes.
+- Pipelines are shown for GitHub and GitLab, the newest 50 of them, and not yet tested with real accounts either. Elsewhere they open
+  in the browser. GitHub hands out a log only when its job has ended. Reruns and stops happen on the server, so Undo cannot take them back.
 - Updates of submodules and downloads of large files cannot be undone.
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
 - Bitbucket Data Center and Azure DevOps Server only open their pages in the browser. One account for each server, so

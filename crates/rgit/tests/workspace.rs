@@ -20,10 +20,10 @@ use gpui_kit::{
 };
 use rgit::{
     actions::{
-        self, Browse, CheckForUpdates, FindInHistory, GoToChanges, Highlight, HighlightAuthor,
-        NextOfAuthor, Perform, PushWithTags, Redo, RedoSteps, SelectNext, SelectPrevious, ShowLog,
-        ToggleExplorer, ToggleFile, ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo,
-        UndoSteps,
+        self, Browse, CheckForUpdates, FindInHistory, GoBack, GoToChanges, Highlight,
+        HighlightAuthor, NextOfAuthor, OpenSelected, Perform, PushWithTags, Redo, RedoSteps,
+        SelectNext, SelectPrevious, ShowLog, ShowRuns, ToggleExplorer, ToggleFile,
+        ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo, UndoSteps,
     },
     commands::{self, End},
     diff::FileView,
@@ -34,17 +34,19 @@ use rgit::{
     project::Project,
     rail::Screen,
     repository::{LabelKind, Repository},
+    runs::log::Log,
     search::Mode,
-    session::{self, Account},
+    session::{self, Account, EditorChoice},
     summary::Period,
     theme,
     update::{self, State},
     workspace::Workspace,
 };
 use rgit_core::{
-    Change, Choice, Comparison, GitCommand, ObjectId, Operation, ResetMode, Side, WorktreeFrom,
+    Change, Choice, Comparison, Editor, GitCommand, ObjectId, Operation, ResetMode, Side,
+    WorktreeFrom,
 };
-use rgit_hosting::{Checks, Place, Remark, Request, Review, Service, Thread};
+use rgit_hosting::{Checks, Job, Place, Remark, Request, Review, Run, RunState, Service, Thread};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -642,6 +644,165 @@ async fn another_commit_appears_in_one_step(cx: &mut TestAppContext) {
     let expected = [(ids[0], "second"), (ids[1], "first")]
         .map(|(id, path)| (Showing::Commit(id), vec![path.to_owned()]));
     assert_eq!(*seen.borrow(), expected);
+}
+
+/// Where `git` itself is: a program that every computer with these tests has.
+fn git_program() -> PathBuf {
+    let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap();
+    let mut programs = std::env::split_paths(&path).map(|folder| folder.join(&name));
+    programs.find(|program| program.is_file()).unwrap()
+}
+
+/// What the editor was told, as soon as it has written that down.
+async fn told(note: &Path, cx: &mut TestAppContext) -> String {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if let Ok(text) = std::fs::read_to_string(note)
+            && text.ends_with('\n')
+        {
+            return text.lines().last().unwrap().trim().to_owned();
+        }
+        cx.background_executor.timer(Duration::from_millis(1)).await;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the editor was not started");
+}
+
+#[gpui_kit::test]
+async fn a_file_opens_in_the_editor_at_its_line(cx: &mut TestAppContext) {
+    let dir = repository();
+    let note = tempfile::tempdir().unwrap();
+    let note = note.path().join("told");
+    // Lines 1 to 9 are committed, then line 7 is changed.
+    let text = |seventh: &str| format!("1\n2\n3\n4\n5\n6\n{seventh}\n8\n9\n");
+    std::fs::write(dir.path().join("first"), text("7")).unwrap();
+    git(dir.path(), ["commit", "-aqm", "lines"]);
+    std::fs::write(dir.path().join("first"), text("seven")).unwrap();
+    let f = Fixture::open(dir, cx).await;
+    // Git plays the editor. It writes into a file what it was given.
+    let arguments = format!(
+        "config --file \"{}\" editor.told \"{{file}}:{{line}}\"",
+        note.display()
+    );
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            let editor = Editor::new(git_program(), arguments);
+            session.settings.editor = EditorChoice::Own(editor);
+        });
+    });
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        // The rows of the diff: its head, three lines around the change, the old, the new, line 8.
+        window.click("gutter old 6", cx);
+    });
+    f.dispatch(actions::OpenInEditor, cx);
+    let place = told(&note, cx).await;
+    assert!(place.contains("first:8"), "{place}");
+
+    // A file that is gone says so, and nothing is started.
+    std::fs::remove_file(&note).unwrap();
+    let how = actions::OpenHow::Editor { line: None };
+    f.dispatch(actions::OpenFile::new("gone.txt", how), cx);
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1)
+    });
+    assert!(!note.exists());
+}
+
+#[gpui_kit::test]
+async fn an_accident_is_told_before_the_commit(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("a.php"), "one();\ntwo();\ndd($user);\n").unwrap();
+    git(dir.path(), ["add", "a.php"]);
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+        });
+    });
+    cx.run_until_parked();
+    let head = f.git(["rev-parse", "HEAD"]);
+    f.type_message("Add a", cx);
+    f.dispatch(actions::Commit, cx);
+    cx.run_until_parked();
+
+    // Nothing has happened yet. A click leads to the line.
+    assert_eq!(f.git(["rev-parse", "HEAD"]), head);
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.render_frame(cx);
+        window.click("doubt Debug a.php:3", cx);
+    });
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        let diff = f.project(cx).diff().read(cx);
+        assert_eq!(diff.place(), Some(("a.php", Some(3))));
+    });
+
+    // It is only a question.
+    f.dispatch(actions::Commit, cx);
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        window.click("commit anyway", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(f.git(["log", "-1", "--format=%s"]), "Add a");
+    assert_eq!(f.message(cx), "");
+
+    // Whoever does not want it is not asked.
+    std::fs::write(f.dir.path().join("a.php"), "dd(2);\n").unwrap();
+    cx.update(|cx| session::update(cx, |session| session.settings.inspects = false));
+    f.dispatch(actions::Refresh, cx);
+    cx.run_until_parked();
+    f.type_message("Again", cx);
+    f.dispatch(actions::Commit, cx);
+    cx.run_until_parked();
+    assert_eq!(f.git(["log", "-1", "--format=%s"]), "Again");
+}
+
+#[gpui_kit::test]
+async fn a_lost_commit_is_found_and_brought_back(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("first"), "work\n").unwrap();
+    git(dir.path(), ["commit", "-qam", "A day of work"]);
+    let id = git(dir.path(), ["rev-parse", "HEAD"]);
+    git(dir.path(), ["reset", "-q", "--hard", "HEAD~1"]);
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| session.settings.animations = Motion::Off);
+    });
+    f.dispatch(actions::FindLost, cx);
+    cx.run_until_parked();
+    let row = SharedString::from(format!("lost {id}"));
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(row.clone()).is_some());
+        window.click("bring back", cx);
+    });
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        window.input("day", cx);
+        window.click("submit", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(f.git(["rev-parse", "day"]), id);
+    // It has a name now, so it leaves the list.
+    f.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(row.clone()).is_none());
+        window.close_dialog(cx);
+    });
+    f.dispatch(Undo, cx);
+    cx.run_until_parked();
+    assert_eq!(f.git(["branch", "--list", "day"]), "");
 }
 
 #[gpui_kit::test]
@@ -3080,4 +3241,160 @@ async fn an_account_is_connected_in_two_steps(cx: &mut TestAppContext) {
         assert!(window.try_find("GitHub").is_some());
         assert!(window.try_find("where it lives").is_none());
     });
+}
+
+fn run(id: u64, commit: &str, state: RunState) -> Run {
+    Run {
+        id,
+        number: id,
+        title: format!("Try {id}"),
+        workflow: "Tests".into(),
+        branch: "main".into(),
+        commit: commit.into(),
+        author: "ada".into(),
+        state,
+        began: 1_000,
+        ended: Some(1_090),
+        page: "https://example.com".into(),
+    }
+}
+
+fn job(id: u64, name: &str, state: RunState) -> Job {
+    Job {
+        id,
+        name: name.into(),
+        stage: String::new(),
+        state,
+        may_fail: false,
+        began: Some(1_000),
+        ended: Some(1_080),
+        page: String::new(),
+        steps: Vec::new(),
+        home: String::new(),
+    }
+}
+
+#[gpui_kit::test]
+async fn a_failed_run_leads_from_the_graph_to_the_line_that_broke(cx: &mut TestAppContext) {
+    let dir = repository();
+    let url = "https://github.com/ada/engine.git";
+    git(dir.path(), ["remote", "add", "origin", url]);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/sum.rs"), "one\ntwo\nthree\n").unwrap();
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "sum"]);
+    let head = git(dir.path(), ["rev-parse", "HEAD"]);
+    let fixture = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+
+    // Without an account the page says what to do.
+    fixture.dispatch(ShowRuns, cx);
+    cx.run_until_parked();
+    fixture.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        assert_eq!(fixture.project(cx).screen(), Screen::Runs);
+        assert!(window.try_find("connect").is_some());
+    });
+    fixture.dispatch(actions::ShowGit, cx);
+
+    // The list marks the commits.
+    let mark = format!("row checks {head}");
+    fixture.in_window(cx, |window, cx| {
+        let watch = fixture.project(cx).watch().clone();
+        let list = vec![
+            run(2, &head, RunState::Failed),
+            run(1, &head, RunState::Passed),
+        ];
+        watch.update(cx, |watch, cx| watch.arrived(list, cx));
+        window.render_frame(cx);
+        window.click(SharedString::from(mark), cx);
+    });
+    cx.run_until_parked();
+
+    // The run opens at the job that failed, and its log at the reason.
+    fixture.in_window(cx, |_, cx| {
+        assert_eq!(fixture.project(cx).screen(), Screen::Runs);
+        let runs = fixture.project(cx).runs().clone();
+        runs.update(cx, |runs, cx| {
+            let jobs = vec![
+                job(20, "lint", RunState::Passed),
+                job(21, "test", RunState::Failed),
+            ];
+            runs.arrived(run(2, &head, RunState::Failed), jobs, cx);
+            assert_eq!(runs.chosen_job().unwrap().name, "test");
+            let text = "##[group]Prepare\nhidden\n##[endgroup]\n\
+                error: wrong at /home/runner/work/engine/src/sum.rs:3:1\n\
+                ##[error]Process completed with exit code 1.\n";
+            runs.log_arrived(21, Some(Log::read(text.as_bytes(), false)), "", cx);
+            assert_eq!(runs.text().len(), 3, "a part is closed");
+            assert!(runs.marked_text().unwrap().starts_with("error: wrong"));
+        });
+    });
+    cx.run_until_parked();
+    fixture.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("job 21").is_some());
+        assert!(window.try_find("log 0 0").is_some());
+        // The map leads to a job, and back to the one that failed.
+        window.click("pill 20", cx);
+        let runs = fixture.project(cx).runs().clone();
+        assert_eq!(runs.read(cx).chosen_job().unwrap().id, 20);
+        window.click("pill 21", cx);
+        assert_eq!(runs.read(cx).chosen_job().unwrap().id, 21);
+    });
+
+    // From there to the line in the file, and back to the log.
+    fixture.dispatch(OpenSelected, cx);
+    cx.run_until_parked();
+    fixture.in_window(cx, |_, cx| {
+        let project = fixture.project(cx);
+        assert_eq!(project.screen(), Screen::Files);
+        assert_eq!(project.explorer().read(cx).path(), "src/sum.rs");
+    });
+    fixture.dispatch(GoBack, cx);
+    cx.run_until_parked();
+    fixture.in_window(cx, |window, cx| {
+        assert_eq!(fixture.project(cx).screen(), Screen::Runs);
+        assert!(fixture.project(cx).runs().read(cx).marked_text().is_some());
+        // Escape leads to the graph.
+        window.press("escape", cx);
+    });
+    cx.run_until_parked();
+    fixture.in_window(cx, |_, cx| {
+        assert_eq!(fixture.project(cx).screen(), Screen::Git);
+    });
+}
+
+#[gpui_kit::test]
+async fn the_bars_of_the_last_runs_choose_one_and_the_screen_is_remembered(
+    cx: &mut TestAppContext,
+) {
+    let dir = repository();
+    let url = "https://github.com/ada/engine.git";
+    git(dir.path(), ["remote", "add", "origin", url]);
+    let head = git(dir.path(), ["rev-parse", "HEAD"]);
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let fixture = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    fixture.dispatch(ShowRuns, cx);
+    cx.run_until_parked();
+    fixture.in_window(cx, |_, cx| {
+        let watch = fixture.project(cx).watch().clone();
+        let list = vec![
+            run(3, &head, RunState::Running),
+            run(2, &head, RunState::Failed),
+            run(1, &head, RunState::Passed),
+        ];
+        watch.update(cx, |watch, cx| watch.arrived(list, cx));
+    });
+    cx.run_until_parked();
+    fixture.in_window(cx, |window, cx| {
+        window.render_frame(cx);
+        let runs = fixture.project(cx).runs().clone();
+        assert_eq!(runs.read(cx).chosen(), Some(3));
+        window.click("bar 1", cx);
+        assert_eq!(runs.read(cx).chosen(), Some(1));
+    });
+    let fixture = fixture.restart(&file, cx).await;
+    cx.update(|cx| assert_eq!(fixture.project(cx).screen(), Screen::Runs));
 }

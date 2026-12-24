@@ -186,6 +186,11 @@ fn stashes_in_every_way() {
     }
     let id = f.repo().stashes().unwrap()[1].id;
     there_and_back(&f, &[Operation::DropStash { index: 1, id }]);
+
+    // And one that was deleted before comes back at the top.
+    f.git(["stash", "drop", "-q", "stash@{1}"]);
+    let message = "On main: b".to_owned();
+    there_and_back(&f, &[Operation::StoreStash { id, message }]);
 }
 
 #[test]

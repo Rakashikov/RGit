@@ -11,11 +11,11 @@ use gpui_kit::{
         v_flex,
     },
 };
-use rgit_hosting::{Checks, Client, Place, Request, Review, Thread};
+use rgit_hosting::{Checks, Client, Place, Request, Review, Runs, Thread};
 
 use super::{FilePanel, FilesEvent};
 use crate::{
-    actions::{OnRequest, OpenPage, Page, RequestStep, Say, Saying},
+    actions::{OnRequest, OpenPage, Page, RequestStep, Say, Saying, ShowRunsOf},
     controls,
     discussion::Discussion,
     theme, time,
@@ -92,12 +92,18 @@ impl FilePanel {
                     .children(self.render_answers(cx))
                     // One row, whatever is in it: the files below need the room.
                     .children(note.map(|(note, icon)| {
+                        let which = Runs::Request(number, request.head.clone());
                         div()
                             .id("checks")
                             .test_support()
                             .text_color(color)
+                            .cursor_pointer()
                             .child(Icon::new(icon).small())
                             .tooltip(move |window, cx| Tooltip::new(note).build(window, cx))
+                            // To the job that failed, with what it has printed.
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(Box::new(ShowRunsOf(which.clone())), cx);
+                            })
                     })),
             )
     }

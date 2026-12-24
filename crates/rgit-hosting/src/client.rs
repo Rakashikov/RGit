@@ -1,9 +1,12 @@
-use std::time::Duration;
+use std::{
+    io::Read,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{Value, json};
 use ureq::{
-    Agent,
-    http::{Method, Request as HttpRequest},
+    Agent, Body,
+    http::{Method, Request as HttpRequest, Response, StatusCode},
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
@@ -24,6 +27,12 @@ pub enum Error {
     /// The service answered and refused. `said` is meant for the user.
     #[error("{said}")]
     Refused { said: String },
+    /// Like [`Self::Refused`], because the account or its token lacks a right.
+    #[error("{said}")]
+    Forbidden { said: String },
+    /// It was asked too often, and wants to be left alone for so many seconds.
+    #[error("{host} was asked too often. It answers again in {}", minutes(*wait))]
+    TooOften { host: String, wait: u64 },
     #[error("{host} answered something unexpected")]
     Unexpected { host: String },
 }
@@ -350,16 +359,43 @@ impl Client {
         Ok(())
     }
 
+    /// Reads what is no JSON. `None` when there is no such thing.
+    ///
+    /// The service may send us on to another server. Our sign-in does not go along: `ureq` leaves
+    /// it out, and a test watches that.
+    pub(crate) fn download(&self, path: &str) -> Result<Option<impl Read + use<>>> {
+        let unreachable = |source: ureq::Error| self.unreachable(source);
+        let request = HttpRequest::builder()
+            .uri(format!("{}{path}", self.base))
+            .header("Authorization", &self.sign_in)
+            .header("Accept", "*/*")
+            .body(String::new())
+            .map_err(|error| unreachable(error.into()))?;
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(Duration::from_secs(120)))
+            .build();
+        let mut response = self.agent.run(request).map_err(unreachable)?;
+        if response.status().is_success() {
+            return Ok(Some(response.into_body().into_reader()));
+        }
+        // GitHub calls a log it has deleted gone.
+        if matches!(response.status().as_u16(), 404 | 410) {
+            return Ok(None);
+        }
+        let (status, wait) = (response.status(), patience(&response));
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        Err(self.refusal(status, wait, serde_json::from_str(&text).ok().as_ref()))
+    }
+
     pub(crate) fn delete(&self, path: &str) -> Result<()> {
         self.call(Method::DELETE, &format!("{}{path}", self.base), None)?;
         Ok(())
     }
 
     fn call(&self, method: Method, address: &str, body: Option<&Value>) -> Result<Value> {
-        let unreachable = |source: ureq::Error| Error::Unreachable {
-            host: self.host.clone(),
-            source: Box::new(source),
-        };
+        let unreachable = |source: ureq::Error| self.unreachable(source);
         let request = HttpRequest::builder()
             .method(method)
             .uri(address)
@@ -369,7 +405,7 @@ impl Client {
             .body(body.map(Value::to_string).unwrap_or_default())
             .map_err(|error| unreachable(error.into()))?;
         let mut response = self.agent.run(request).map_err(unreachable)?;
-        let status = response.status();
+        let (status, wait) = (response.status(), patience(&response));
         let text = response.body_mut().read_to_string().map_err(unreachable)?;
         // Azure shows its page to sign in instead, and calls that a success.
         let is_page = self.service == Service::Azure && text.trim_start().starts_with('<');
@@ -382,12 +418,35 @@ impl Client {
                 .or_else(|| text.trim().is_empty().then_some(Value::Null))
                 .ok_or_else(|| self.unexpected());
         }
-        Err(Error::Refused {
-            said: answer
-                .as_ref()
-                .and_then(complaint)
-                .unwrap_or_else(|| format!("{} answered: {status}", self.host)),
-        })
+        Err(self.refusal(status, wait, answer.as_ref()))
+    }
+
+    fn refusal(&self, status: StatusCode, wait: Option<u64>, answer: Option<&Value>) -> Error {
+        let said = || {
+            let said = answer.and_then(complaint);
+            said.unwrap_or_else(|| format!("{} answered: {status}", self.host))
+        };
+        match (status.as_u16(), wait) {
+            (401, _) => self.not_signed_in(),
+            (403 | 429, Some(wait)) => self.too_often(wait),
+            (429, None) => self.too_often(60),
+            (403, None) => Error::Forbidden { said: said() },
+            _ => Error::Refused { said: said() },
+        }
+    }
+
+    fn too_often(&self, wait: u64) -> Error {
+        Error::TooOften {
+            host: self.host.clone(),
+            wait,
+        }
+    }
+
+    fn unreachable(&self, source: ureq::Error) -> Error {
+        Error::Unreachable {
+            host: self.host.clone(),
+            source: Box::new(source),
+        }
     }
 
     pub(crate) fn not_signed_in(&self) -> Error {
@@ -400,6 +459,30 @@ impl Client {
         Error::Unexpected {
             host: self.host.clone(),
         }
+    }
+}
+
+/// How many seconds the service wants to be left alone, if it does.
+fn patience(response: &Response<Body>) -> Option<u64> {
+    let number = |name: &str| {
+        let value = response.headers().get(name)?.to_str().ok()?;
+        value.trim().parse::<u64>().ok()
+    };
+    if let Some(wait) = number("retry-after") {
+        return Some(wait);
+    }
+    // GitHub tells when it counts from the beginning again.
+    if number("x-ratelimit-remaining") != Some(0) {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(number("x-ratelimit-reset")?.saturating_sub(now).max(1))
+}
+
+fn minutes(wait: u64) -> String {
+    match wait.div_ceil(60) {
+        0 | 1 => "a minute".into(),
+        count => format!("{count} minutes"),
     }
 }
 

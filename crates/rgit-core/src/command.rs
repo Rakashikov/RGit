@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fmt,
     io::{Read as _, Write as _},
     path::Path,
@@ -84,6 +85,26 @@ fn without_window(command: &mut Command) {
     }
     #[cfg(not(windows))]
     let _ = command;
+}
+
+/// Starts a program of the user and leaves it alone.
+pub(crate) fn launch(program: &Path, args: &[OsString], dir: &Path) -> std::io::Result<()> {
+    tracing::debug!(program = %program.display(), "launch");
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        // Left behind by an editor that has started RGit from its terminal. With it others built
+        // like that one take a file for a script and run it.
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    without_window(&mut command);
+    let mut child = command.spawn()?;
+    // Some systems keep a process that has ended until somebody asks about it.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// How a typed command has ended.

@@ -156,6 +156,11 @@ pub enum Operation {
         index: usize,
         id: ObjectId,
     },
+    /// Puts a stash that was deleted back on the list.
+    StoreStash {
+        id: ObjectId,
+        message: String,
+    },
     Fetch,
     Pull {
         rebase: bool,
@@ -366,6 +371,7 @@ impl Operation {
             Self::ApplyStash { drop: false, .. } => "Apply stash".into(),
             Self::ApplyStash { drop: true, .. } => "Pop stash".into(),
             Self::DropStash { .. } => "Delete stash".into(),
+            Self::StoreStash { .. } => "Bring back stash".into(),
             Self::Fetch => "Fetch".into(),
             Self::Pull { .. } => "Pull".into(),
             Self::Push {
@@ -580,6 +586,9 @@ impl Operation {
             Self::DropStash { index, .. } => {
                 GitCommand::new(["stash", "drop"]).arg(format!("stash@{{{index}}}"))
             }
+            Self::StoreStash { id, message } => GitCommand::new(["stash", "store"])
+                .arg(format!("--message={message}"))
+                .arg(id.to_string()),
             Self::Fetch => GitCommand::new(["fetch", "--all", "--prune"]),
             Self::Pull { rebase } => {
                 let how = if *rebase { "--rebase" } else { "--no-rebase" };
@@ -666,6 +675,7 @@ impl Operation {
             | Self::DeleteTag { .. }
             | Self::Commit { .. }
             | Self::DropStash { .. }
+            | Self::StoreStash { .. }
             | Self::Fetch
             | Self::Push { .. }
             | Self::PushTag { .. }

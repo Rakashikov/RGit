@@ -21,10 +21,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rgit_core::{
-    Branch, Choice, Comparison, Error, FileStatus, Head, ObjectId, Operation, Planned,
+    Branch, Choice, Comparison, Editor, Error, FileStatus, Head, ObjectId, Operation, Planned,
     PlannedAction, Side, Step,
 };
-use rgit_hosting::Request;
+use rgit_hosting::{Request, RunState, Runs};
 
 use crate::{
     actions::{
@@ -39,6 +39,7 @@ use crate::{
     dialogs::{self, Answers, Field, Questions},
     diff::{DiffEvent, DiffView, FileView, Target},
     discussion::{About, Discussion},
+    doubts,
     effects::{self, Cue},
     explorer::{Explorer, ExplorerEvent},
     files::{FilePanel, FilesEvent, Showing},
@@ -51,8 +52,10 @@ use crate::{
     push,
     rail::{Screen, rail},
     repository::{Repository, RepositoryEvent},
+    runs::{RunsEvent, RunsView, watch::Watch},
     search::{self, Mode, Search},
-    services, session,
+    services,
+    session::{self, EditorChoice},
     sidebar::{Sidebar, SidebarEvent},
     stage::{Stage, StageEvent},
     state::ProjectState,
@@ -85,6 +88,9 @@ pub struct Project {
     shows_summary: bool,
     explorer: Entity<Explorer>,
     shows_explorer: bool,
+    watch: Entity<Watch>,
+    runs: Entity<RunsView>,
+    shows_runs: bool,
     trail: Trail,
     /// A commit in the explorer that has no row in the history, such as one of a hidden branch, and
     /// the commit that was selected then. Another selection ends it.
@@ -118,9 +124,19 @@ impl Project {
         let state = state.unwrap_or_default();
         let scope = state.scope.clone();
         let repository = cx.new(|cx| Repository::new(path, scope, cx));
-        let history = cx.new(|cx| HistoryList::new(repository.clone(), window, cx));
         let requests = cx.new(|cx| Requests::new(repository.clone(), cx));
-        let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), requests.clone(), window, cx));
+        let watch = cx.new(|cx| Watch::new(requests.clone(), cx));
+        let runs = cx.new(|cx| RunsView::new(repository.clone(), watch.clone(), window, cx));
+        let history = cx.new(|cx| HistoryList::new(repository.clone(), watch.clone(), window, cx));
+        let sidebar = cx.new(|cx| {
+            Sidebar::new(
+                repository.clone(),
+                requests.clone(),
+                watch.clone(),
+                window,
+                cx,
+            )
+        });
         let discussion = cx.new(|_| Discussion::default());
         let files = cx.new(|cx| FilePanel::new(repository.clone(), discussion.clone(), window, cx));
         let diff = cx.new(|cx| {
@@ -143,6 +159,7 @@ impl Project {
         };
         files.update(cx, |files, cx| files.restore(&state, showing, window, cx));
         let (shows_summary, shows_explorer) = (state.shows_summary, state.shows_explorer);
+        let shows_runs = state.shows_runs;
         let explorer = cx.new(|cx| Explorer::new(repository.clone(), &state, window, cx));
         merge.update(cx, |merge, _| merge.restore(state));
         let subscriptions = vec![
@@ -195,6 +212,19 @@ impl Project {
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
             }),
+            cx.observe(&watch, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&runs, window, |this, _, event, window, cx| match event {
+                RunsEvent::Reveal(id) => this.reveal(*id, window, cx),
+                // Back leads to the log again.
+                RunsEvent::Go { commit, path, line } => {
+                    this.jump(*commit, path, *line, 1, window, cx);
+                }
+                RunsEvent::Edit { path, line } => this.edit(path, Some(*line), window, cx),
+                RunsEvent::Failed(problem) => {
+                    fail("The service refused", problem.clone(), window, cx);
+                }
+                RunsEvent::Close => this.close_page(window, cx),
+            }),
             cx.subscribe_in(&requests, window, |_, _, event, window, cx| {
                 let RequestsEvent::Failed(problem) = event;
                 window.push_notification(Notification::warning(problem.clone()), cx);
@@ -215,6 +245,10 @@ impl Project {
                     this.diff.update(cx, |diff, cx| diff.look_at(thread, cx));
                 }
                 FilesEvent::Push => this.push(false, window, cx),
+                FilesEvent::Commit(operation) => {
+                    this.perform(&Perform(operation.clone()), window, cx);
+                }
+                FilesEvent::Doubt(doubts) => doubts::open(doubts.clone(), window, cx),
             }),
             cx.subscribe_in(&diff, window, |this, _, event, window, cx| match event {
                 DiffEvent::Reveal(id) => this.reveal(*id, window, cx),
@@ -250,6 +284,12 @@ impl Project {
                     if window.is_window_active() {
                         this.look_around(cx);
                     }
+                    // Somebody may watch a run while they work in another window.
+                    if window.is_visible() && this.is_on_screen {
+                        let is_open = this.shows_runs;
+                        this.watch.update(cx, |watch, cx| watch.tick(is_open, cx));
+                        this.runs.update(cx, RunsView::tick);
+                    }
                 });
                 if looked.is_err() {
                     return;
@@ -273,6 +313,9 @@ impl Project {
             shows_summary: false,
             explorer,
             shows_explorer: false,
+            watch,
+            runs,
+            shows_runs: false,
             trail: Trail::default(),
             apart: None,
             has_appeared: false,
@@ -293,6 +336,8 @@ impl Project {
             this.toggle_summary(window, cx);
         } else if shows_explorer {
             this.toggle_explorer(window, cx);
+        } else if shows_runs {
+            this.open_runs(window, cx);
         }
         this
     }
@@ -310,6 +355,7 @@ impl Project {
             is_on_changes,
             shows_summary: self.shows_summary,
             shows_explorer: self.shows_explorer,
+            shows_runs: self.shows_runs,
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
@@ -1617,6 +1663,17 @@ impl Project {
         })
     }
 
+    /// Goes to a line among the uncommitted changes.
+    pub fn show_change(&mut self, path: &str, line: Option<u32>, cx: &mut Context<Self>) {
+        self.files
+            .update(cx, |files, cx| files.select_path(path, cx));
+        if let Some(line) = line {
+            self.diff.update(cx, |diff, cx| {
+                diff.land_in_changes(path.to_owned(), line, cx);
+            });
+        }
+    }
+
     pub fn show_file(&mut self, show: &ShowFile, _: &mut Window, cx: &mut Context<Self>) {
         self.files
             .update(cx, |files, cx| files.select_path(&show.path, cx));
@@ -1632,9 +1689,61 @@ impl Project {
             .fold(root.to_owned(), |root, part| root.join(part))
     }
 
-    pub fn open_file(&mut self, open: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+    /// Opens what is on the screen where it can be changed, at the line somebody is at.
+    pub fn open_in_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.viewer(cx).read(cx).place();
+        if let Some((path, line)) = place {
+            let open = OpenFile::new(path, OpenHow::Editor { line });
+            self.open_file(&open, window, cx);
+        }
+    }
+
+    /// The file as it is now: an editor cannot change what an old commit has.
+    fn edit(&self, path: &str, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self.full_path(path, cx);
+        let root = self.repository.read(cx).path().to_owned();
+        let choice = session::settings(cx).editor.clone();
+        let name = path.to_owned();
+        let opened = cx.background_spawn({
+            let file = file.clone();
+            async move {
+                if !file.exists() {
+                    return Err(format!("{name} is not in the folder any more."));
+                }
+                let editor = match choice {
+                    EditorChoice::Automatic => Editor::installed().into_iter().next(),
+                    EditorChoice::System => None,
+                    EditorChoice::Own(editor) => Some(editor),
+                };
+                let Some(editor) = editor else {
+                    return Ok(false);
+                };
+                editor.open(&root, &file, line).map_err(|error| {
+                    format!(
+                        "{} could not be started: {error}. Choose the editor in the settings.",
+                        editor.name
+                    )
+                })?;
+                Ok(true)
+            }
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let opened = opened.await;
+            let _ = cx.update(|window, cx| match opened {
+                Ok(true) => {}
+                Ok(false) => cx.open_with_system(&file),
+                Err(problem) => {
+                    window.push_notification(Notification::error(problem), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_file(&mut self, open: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.full_path(&open.path, cx);
         match open.how {
+            OpenHow::Editor { line } => self.edit(&open.path, line, window, cx),
             OpenHow::Default => cx.open_with_system(&path),
             OpenHow::Reveal => cx.reveal_path(&path),
         }
@@ -1746,6 +1855,8 @@ impl Project {
             Screen::Summary
         } else if self.shows_explorer {
             Screen::Files
+        } else if self.shows_runs {
+            Screen::Runs
         } else {
             Screen::Git
         }
@@ -1757,7 +1868,33 @@ impl Project {
             Screen::Git => self.close_page(window, cx),
             Screen::Files => self.toggle_explorer(window, cx),
             Screen::Summary => self.toggle_summary(window, cx),
+            Screen::Runs => self.open_runs(window, cx),
         }
+    }
+
+    pub fn runs(&self) -> &Entity<RunsView> {
+        &self.runs
+    }
+
+    pub fn watch(&self) -> &Entity<Watch> {
+        &self.watch
+    }
+
+    fn open_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overview(cx) {
+            self.toggle_overview(&ToggleOverview, window, cx);
+        }
+        self.close_page(window, cx);
+        self.shows_runs = true;
+        self.runs.update(cx, |runs, cx| runs.set_open(true, cx));
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// The runs of a branch, a commit or a pull request.
+    pub fn show_runs(&mut self, which: Runs, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_screen(Screen::Runs, window, cx);
+        self.runs.update(cx, |runs, cx| runs.show(which, cx));
     }
 
     /// Back to the graph from the summary or the explorer. Does nothing on another page.
@@ -1772,8 +1909,13 @@ impl Project {
         }
     }
 
-    /// Closes the summary. The explorer stays: it goes along to another commit.
+    /// Closes the summary and the runs. The explorer stays: it goes along to another commit.
     pub fn close_statistics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.shows_runs) {
+            self.runs.update(cx, |runs, cx| runs.set_open(false, cx));
+            self.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
         if !std::mem::take(&mut self.shows_summary) {
             return;
         }
@@ -1859,6 +2001,7 @@ impl Project {
                 path: explorer.path().to_owned(),
                 line: line.unwrap_or_else(|| explorer.viewer().read(cx).line()),
             },
+            None if self.shows_runs => Place::Runs,
             None => Place::Git,
         }
     }
@@ -1879,6 +2022,7 @@ impl Project {
     fn go_to(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         match place {
             Place::Git => self.show_screen(Screen::Git, window, cx),
+            Place::Runs => self.show_screen(Screen::Runs, window, cx),
             Place::File { commit, path, line } => {
                 let viewer = self.explorer.read(cx).viewer().clone();
                 viewer.update(cx, |viewer, cx| {
@@ -2242,7 +2386,7 @@ fn fail(title: &'static str, problem: SharedString, window: &mut Window, cx: &mu
 }
 
 /// Spaces become dashes: that is what everybody means.
-fn branch_name(answers: &Answers) -> Result<String, SharedString> {
+pub fn branch_name(answers: &Answers) -> Result<String, SharedString> {
     let name = answers.required(0, "Enter a name.")?;
     Ok(name.replace(' ', "-"))
 }
@@ -2294,6 +2438,7 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::Discard { .. } => "Changes discarded".into(),
         Operation::Stash { .. } => "Changes stashed".into(),
         Operation::DropStash { .. } => "Stash deleted".into(),
+        Operation::StoreStash { .. } => "The stash is back on the list".into(),
         Operation::Abort(_) => operation.title(),
         Operation::AddRemote { name, .. } => format!("Added remote {name}"),
         Operation::RemoveRemote { name } => format!("Removed remote {name}"),
@@ -2308,6 +2453,9 @@ impl Focusable for Project {
         }
         if self.shows_explorer {
             return self.explorer.focus_handle(cx);
+        }
+        if self.shows_runs {
+            return self.runs.focus_handle(cx);
         }
         match &self.overview {
             // One that folds away has nothing more to say.
@@ -2347,6 +2495,8 @@ impl Render for Project {
             summary.into_any_element()
         } else if self.shows_explorer {
             self.explorer.clone().into_any_element()
+        } else if self.shows_runs {
+            self.runs.clone().into_any_element()
         } else {
             let panels = if is_on_changes {
                 self.render_changes(window, cx)
@@ -2417,9 +2567,16 @@ impl Render for Project {
             })
             .child(div().flex_1().min_h_0().child(above));
         let changes = self.repository.read(cx).status().files.len();
+        let head = self
+            .repository
+            .read(cx)
+            .refs()
+            .and_then(|refs| refs.head.id());
+        let state = head.and_then(|head| self.watch.read(cx).state(head));
+        let is_broken = state == Some(RunState::Failed);
         let whole = h_flex()
             .size_full()
-            .child(rail(screen, changes, &self.slider, cx));
+            .child(rail(screen, changes, is_broken, &self.slider, cx));
         let shows_terminal = session::settings(cx).shows_terminal;
         self.terminal_entrance.update(shows_terminal, window, cx);
         let place = div().flex_1().min_h_0();

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, SharedString, base::GlobalState};
 use rgit_core::{ObjectId, Operation, WorktreeFrom};
-use rgit_hosting::Place;
+use rgit_hosting::{Place, Runs};
 
 use crate::diff::FileView;
 
@@ -169,6 +169,10 @@ pub struct OpenFile {
 pub enum OpenHow {
     Default,
     Reveal,
+    /// At this line, when one is known.
+    Editor {
+        line: Option<u32>,
+    },
 }
 
 impl OpenFile {
@@ -187,6 +191,11 @@ pub struct Browse {
     pub commit: Option<ObjectId>,
     pub path: String,
 }
+
+/// What the service has built and tested, for a branch, a commit or a pull request.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct ShowRunsOf(pub Runs);
 
 /// Opens a page of the service that hosts the repository.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -312,10 +321,11 @@ gpui_kit::actions!(
         NextOfAuthor,
         PreviousOfAuthor,
         ToggleOverview,
-        /// The three screens of a repository.
+        /// The four screens of a repository.
         ShowGit,
         ShowFiles,
         ShowSummary,
+        ShowRuns,
         /// These lead back to the graph, too.
         ToggleSummary,
         /// All files of the selected commit.
@@ -343,6 +353,8 @@ gpui_kit::actions!(
         ToggleSeparateChanges,
         /// Changed files in their folders, or one below the other.
         ToggleFolders,
+        /// The file on the screen, at the marked line.
+        OpenInEditor,
         /// To the definition of the word under the mouse. Ctrl and a click do the same.
         GoToDefinition,
         FindUsages,
@@ -355,6 +367,8 @@ gpui_kit::actions!(
         ShowBlame,
         ShowHistory,
         ShowLog,
+        /// Commits that nothing leads to any more.
+        FindLost,
         ShowSettings,
         ShowShortcuts,
         ShowAbout,
@@ -405,6 +419,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-g", ShowGit, everywhere),
         KeyBinding::new("ctrl-shift-e", ShowFiles, everywhere),
         KeyBinding::new("ctrl-shift-m", ShowSummary, everywhere),
+        KeyBinding::new("ctrl-shift-u", ShowRuns, everywhere),
         KeyBinding::new("ctrl-alt-left", GoBack, everywhere),
         KeyBinding::new("ctrl-alt-right", GoForward, everywhere),
         KeyBinding::new("f12", GoToDefinition, everywhere),
@@ -459,6 +474,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("s", ToggleSplit, list),
         KeyBinding::new("w", ToggleSpaces, list),
         KeyBinding::new("t", ToggleFolders, list),
+        KeyBinding::new("o", OpenInEditor, list),
         KeyBinding::new("right", UnfoldItem, list),
         KeyBinding::new("left", FoldItem, list),
         KeyBinding::new("1", TakeOurs, Some("Merge && !Input")),
@@ -488,6 +504,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("h", ShowHistory, files),
         KeyBinding::new("s", ToggleSplit, files),
         KeyBinding::new("w", ToggleSpaces, files),
+        KeyBinding::new("o", OpenInEditor, files),
         KeyBinding::new("e", ToggleExplorer, files),
         KeyBinding::new("g", ToggleOverview, files),
         KeyBinding::new("m", ToggleSummary, files),
@@ -495,6 +512,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, found),
         KeyBinding::new("enter", OpenSelected, found),
         KeyBinding::new("escape", Dismiss, found),
+    ]);
+    let runs = Some("Runs && !Input");
+    cx.bind_keys([
+        KeyBinding::new("down", SelectNext, runs),
+        KeyBinding::new("up", SelectPrevious, runs),
+        KeyBinding::new("right", UnfoldItem, runs),
+        KeyBinding::new("left", FoldItem, runs),
+        KeyBinding::new("j", NextChange, runs),
+        KeyBinding::new("k", PreviousChange, runs),
+        KeyBinding::new("enter", OpenSelected, runs),
+        KeyBinding::new("ctrl-c", CopySelection, runs),
+        KeyBinding::new("escape", Dismiss, Some("Runs > Input")),
     ]);
     // The dialog is not inside the workspace.
     for place in [everywhere, Some("Search")] {
@@ -512,9 +541,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", OpenSelected, search),
         KeyBinding::new("tab", NextMode, search),
         KeyBinding::new("shift-tab", PreviousMode, search),
+        KeyBinding::new("alt-enter", OpenInEditor, search),
         KeyBinding::new("alt-c", ToggleCase, search),
         KeyBinding::new("alt-w", ToggleWord, search),
         KeyBinding::new("alt-x", TogglePattern, search),
+    ]);
+    let lost = Some("Lost > Input");
+    cx.bind_keys([
+        KeyBinding::new("down", SelectNext, lost),
+        KeyBinding::new("up", SelectPrevious, lost),
+        KeyBinding::new("enter", OpenSelected, lost),
     ]);
     let numbers = [
         "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
@@ -570,6 +606,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Git", Box::new(ShowGit), all),
         ("Files", Box::new(ShowFiles), all),
         ("Summary", Box::new(ShowSummary), all),
+        ("Pipelines", Box::new(ShowRuns), all),
         ("Overview", Box::new(ToggleOverview), list),
         ("Summary and back", Box::new(ToggleSummary), list),
         ("Files and back", Box::new(ToggleExplorer), list),
@@ -600,6 +637,7 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("One or two columns", Box::new(ToggleSplit), list),
         ("Changes of spaces", Box::new(ToggleSpaces), list),
         ("Changed files in folders", Box::new(ToggleFolders), list),
+        ("Open in the editor", Box::new(OpenInEditor), list),
         ("Close the folder", Box::new(FoldItem), list),
         ("Open the folder", Box::new(UnfoldItem), list),
         ("Open repository", Box::new(OpenRepository), all),
@@ -643,6 +681,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Git", ShowGit),
             MenuItem::action("Files", ShowFiles),
             MenuItem::action("Summary", ShowSummary),
+            MenuItem::action("Pipelines", ShowRuns),
             line(),
             MenuItem::action("Overview", ToggleOverview),
             MenuItem::action("Terminal", ToggleTerminal),
@@ -658,6 +697,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Show Changes", ShowDiff),
             MenuItem::action("Show Blame", ShowBlame),
             MenuItem::action("Show File History", ShowHistory),
+            MenuItem::action("Open in Editor", OpenInEditor),
             line(),
             MenuItem::action("Highlight the Author", HighlightAuthor),
             line(),
@@ -676,6 +716,7 @@ fn menus() -> [Menu; 7] {
             line(),
             MenuItem::action("Stash Changes…", StashAll),
             MenuItem::action("Add Remote…", AddRemote),
+            MenuItem::action("Find Lost Commits…", FindLost),
             MenuItem::action("Open in Browser", OpenOnline),
             line(),
             MenuItem::action(

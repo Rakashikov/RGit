@@ -157,6 +157,29 @@ files always stay in sight.
 resolved. "Reply" and "Resolve" stand at its end. A thread whose line is not among the changes comes after the last of them and
 names its line. Over a line number a sign for a new remark appears, and nothing moves.
 
+## Pipelines
+
+- The map is the picture of the screen: from the commit, jobs that run side by side fork off and come together again, with the
+  lines of the branch graph. A solid outline has begun, a dashed one has not. The way is green as far as it was free, and a
+  cross ends it behind the job that failed.
+- GitLab has stages, and they are the columns. GitHub does not tell what waits for what, so there a job stands behind those that had
+  ended when it began. At most four rows, and what failed keeps its place.
+- The bars above the list are the last runs, the newest on the right: height is time, colour is how it went. The line below a run that
+  goes on is how far it should be, going by the ones before. It never reaches the end by itself.
+- The map draws itself once, a light in front. A light runs to a job that runs, and through it. A job whose state changes sends out
+  its outline once. Steps, new lines of a log and opened parts come in one after another, and the line somebody was led to glows.
+- A failed job opens at its first error. What is guessed from the text of a log is tinted, never hidden.
+- Stopping and starting name the project, the branch and the job, and ask first: they happen for everybody.
+
+## Before a commit
+
+Only what was added is looked at. No findings, no window. "Back" has the focus, and a secret is never shown in full.
+
+## Lost commits
+
+The quick look reads what Git remembers of every name. "Look deeper" goes through everything and can be stopped. The window
+says that Git throws such things away in the end.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output
@@ -235,7 +258,7 @@ in, put back or paused, gone or failed.
 
 ## Window
 
-A narrow bar at the left edge has three screens: Git, Files and Summary. Each one replaces everything beside the bar,
+A narrow bar at the left edge has four screens: Git, Files, Summary and Pipelines. Each one replaces everything beside the bar,
 the toolbar and the branches included. Only the terminal and the status bar stay. The number on Git is what waits for a
 commit. Pressing the screen that is shown does nothing, Escape leads back to Git.
 

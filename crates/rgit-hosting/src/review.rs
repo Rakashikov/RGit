@@ -332,7 +332,7 @@ impl Client {
         if !review.threads.is_empty() {
             match self.github_threads(project, request, &mut review.threads) {
                 // Not every token may ask for it, and the remarks are good without it.
-                Ok(()) | Err(Error::Refused { .. }) => {}
+                Ok(()) | Err(Error::Refused { .. } | Error::Forbidden { .. }) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -442,7 +442,7 @@ impl Client {
                     .filter_map(|one| text(one, "/user/username"))
                     .collect();
             }
-            Err(Error::Refused { .. }) => {}
+            Err(Error::Refused { .. } | Error::Forbidden { .. }) => {}
             Err(error) => return Err(error),
         }
         Ok(review)
@@ -564,7 +564,7 @@ pub(crate) fn line(value: &Value, path: &str) -> Option<u32> {
 }
 
 /// Reads a moment such as `2026-03-01T12:30:05.120+02:00`.
-pub(crate) fn seconds(moment: &str) -> Option<i64> {
+pub fn seconds(moment: &str) -> Option<i64> {
     let part = |range: std::ops::Range<usize>| moment.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
     let (hour, minute, second) = (part(11..13)?, part(14..16)?, part(17..19)?);

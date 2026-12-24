@@ -36,8 +36,8 @@ use rgit_core::{
 
 use crate::{
     actions::{
-        Copy, Dismiss, FoldItem, GoBack, GoForward, NewerCommit, OlderCommit, OpenSelected,
-        Perform, SearchText, SelectNext, SelectPrevious, ToggleTimeline, UnfoldItem,
+        Copy, Dismiss, FoldItem, GoBack, GoForward, NewerCommit, OlderCommit, OpenFile, OpenHow,
+        OpenSelected, Perform, SearchText, SelectNext, SelectPrevious, ToggleTimeline, UnfoldItem,
     },
     controls,
     diff::{DiffEvent, DiffView, FileView, Target},
@@ -1009,19 +1009,22 @@ impl Explorer {
         .context_menu(move |menu, _, _| {
             let menu = if is_file {
                 let (saved, view) = (path.clone(), view.clone());
-                menu.item(PopupMenuItem::new("Save This Version As…").on_click(
-                    move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| this.save(saved.clone(), window, cx));
-                    },
-                ))
-                .menu(
-                    "Restore This Version…",
-                    Box::new(Perform(Operation::RestoreFile {
-                        path: path.clone(),
-                        commit,
-                    })),
-                )
-                .separator()
+                let editor = OpenHow::Editor { line: None };
+                menu.menu("Open in Editor", Box::new(OpenFile::new(&path, editor)))
+                    .item(PopupMenuItem::new("Save This Version As…").on_click(
+                        move |_, window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.save(saved.clone(), window, cx));
+                        },
+                    ))
+                    .menu(
+                        "Restore This Version…",
+                        Box::new(Perform(Operation::RestoreFile {
+                            path: path.clone(),
+                            commit,
+                        })),
+                    )
+                    .separator()
             } else {
                 menu
             };

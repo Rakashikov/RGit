@@ -571,28 +571,28 @@ pub(crate) fn parse_diff(patch: &[u8]) -> FileDiff {
     Patch::parse(patch).into_diff()
 }
 
-struct Patch<'a> {
-    hunks: Vec<RawHunk<'a>>,
+pub(crate) struct Patch<'a> {
+    pub(crate) hunks: Vec<RawHunk<'a>>,
     is_binary: bool,
 }
 
-struct RawHunk<'a> {
+pub(crate) struct RawHunk<'a> {
     old_start: u32,
     old_count: u32,
     place: &'a [u8],
-    lines: Vec<RawLine<'a>>,
+    pub(crate) lines: Vec<RawLine<'a>>,
 }
 
-struct RawLine<'a> {
-    kind: LineKind,
+pub(crate) struct RawLine<'a> {
+    pub(crate) kind: LineKind,
     old: Option<u32>,
-    new: Option<u32>,
-    text: &'a [u8],
+    pub(crate) new: Option<u32>,
+    pub(crate) text: &'a [u8],
     has_newline: bool,
 }
 
 impl<'a> Patch<'a> {
-    fn parse(patch: &'a [u8]) -> Self {
+    pub(crate) fn parse(patch: &'a [u8]) -> Self {
         let mut this = Patch {
             hunks: Vec::new(),
             is_binary: false,

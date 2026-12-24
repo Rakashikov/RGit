@@ -37,10 +37,10 @@ use crate::{
         PreviousChange, PreviousOfAuthor, PreviousTab, Pull, Push, PushOptions, PushWithTags,
         Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout, ShowBlame,
         ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette,
-        ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer,
-        ToggleFolders, ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar,
-        ToggleSpaces, ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder,
-        Undo, UndoSteps,
+        ShowRuns, ShowRunsOf, ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll,
+        ToggleExplorer, ToggleFolders, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
+        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline,
+        TrustFolder, Undo, UndoSteps,
     },
     command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
@@ -48,7 +48,7 @@ use crate::{
     effects::{self, Effects},
     hosting,
     logo::logo,
-    motion, palette,
+    lost, motion, palette,
     project::Project,
     rail::Screen,
     repository::{self, folder_name},
@@ -1071,6 +1071,10 @@ impl Render for Workspace {
             actions::Compare => |project, action, window, cx| project.compare(action, window, cx),
             actions::ShowFile => |project, action, window, cx| project.show_file(action, window, cx),
             actions::OpenFile => |project, action, window, cx| project.open_file(action, window, cx),
+            actions::FindLost => |project, _, window, cx| {
+                lost::open(project.repository().clone(), window, cx);
+            },
+            actions::OpenInEditor => |project, _, window, cx| project.open_in_editor(window, cx),
             OnRequest => |project, action, window, cx| project.on_request(action, window, cx),
             actions::Say => |project, action, window, cx| project.say(action, window, cx),
             OpenPage => |project, action, window, cx| project.open_page(action, window, cx),
@@ -1170,6 +1174,10 @@ impl Render for Workspace {
             ShowSummary => |project, _, window, cx| {
                 project.show_screen(Screen::Summary, window, cx);
             },
+            ShowRuns => |project, _, window, cx| project.show_screen(Screen::Runs, window, cx),
+            ShowRunsOf => |project, ShowRunsOf(which), window, cx| {
+                project.show_runs(which.clone(), window, cx);
+            },
             ToggleSummary => |project, _, window, cx| project.toggle_summary(window, cx),
             ToggleExplorer => |project, _, window, cx| project.toggle_explorer(window, cx),
             Browse => |project, browse, window, cx| project.browse(browse, window, cx),
@@ -1183,7 +1191,7 @@ impl Render for Workspace {
             Dismiss => |project, _, window, cx| {
                 if project.has_overview(cx) {
                     project.toggle_overview(&ToggleOverview, window, cx);
-                } else if project.shows_summary() || project.shows_explorer() {
+                } else if project.screen() != Screen::Git {
                     project.close_page(window, cx);
                 } else {
                     if project.is_wide(cx) {

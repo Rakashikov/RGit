@@ -11,6 +11,7 @@ use std::sync::{
 };
 
 use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
+use rgit_core::{Editor, Rules};
 use rgit_hosting::Service;
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +110,24 @@ pub struct Settings {
     /// How far back the summary of a project goes.
     #[serde(deserialize_with = "state::lenient")]
     pub summary_period: Period,
+    /// Look for accidents before a commit, and for which.
+    pub inspects: bool,
+    #[serde(deserialize_with = "state::lenient")]
+    pub rules: Rules,
+    /// What opens a file to change it.
+    #[serde(deserialize_with = "state::lenient")]
+    pub editor: EditorChoice,
     pub look: Look,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditorChoice {
+    /// The first one that is installed.
+    #[default]
+    Automatic,
+    /// Whatever the system opens the file with. It does not know about lines.
+    System,
+    Own(Editor),
 }
 
 impl Default for Settings {
@@ -129,6 +147,9 @@ impl Default for Settings {
             shows_timeline: true,
             updates: true,
             summary_period: Period::default(),
+            inspects: true,
+            rules: Rules::default(),
+            editor: EditorChoice::default(),
             look: Look::default(),
         }
     }

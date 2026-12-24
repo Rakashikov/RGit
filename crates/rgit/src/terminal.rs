@@ -1212,7 +1212,7 @@ fn light() -> impl IntoElement {
 }
 
 /// How wide one letter of the output is.
-fn letter_width(window: &Window, cx: &App) -> Pixels {
+pub fn letter_width(window: &Window, cx: &App) -> Pixels {
     let theme = cx.theme();
     let font = gpui_kit::font(theme.mono_font_family.clone());
     let text = window.text_system();
@@ -1221,7 +1221,7 @@ fn letter_width(window: &Window, cx: &App) -> Pixels {
     width.unwrap_or(theme.mono_font_size * 0.6)
 }
 
-fn look(style: Style, cx: &App) -> HighlightStyle {
+pub fn look(style: Style, cx: &App) -> HighlightStyle {
     let colors = cx.theme();
     let mut color = style.ink.map(theme::ink);
     if style.is_dim {
@@ -1315,7 +1315,7 @@ fn width(text: &str) -> usize {
 }
 
 /// The parts of a line that fit into so many columns. At least one, which may be empty.
-fn wrapped(text: &str, columns: usize) -> Vec<Range<usize>> {
+pub fn wrapped(text: &str, columns: usize) -> Vec<Range<usize>> {
     let mut parts = Vec::new();
     let (mut start, mut used) = (0, 0);
     for (ix, c) in text.char_indices() {
