@@ -8,7 +8,9 @@
 mod common;
 
 use common::Fixture;
-use rgit_core::{Error, GitCommand, Journal, Operation, Outcome, ResetMode, Risk};
+use rgit_core::{
+    Error, GitCommand, Journal, Operation, Outcome, ResetMode, Risk, Verdict, WorktreeFrom,
+};
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
     match f.repo().perform(operation).unwrap() {
@@ -32,6 +34,7 @@ fn forked() -> Fixture {
 fn every_change_of_names_can_be_undone_and_redone() {
     let f = forked();
     let (base, main, side) = (f.id("main~1"), f.id("main"), f.id("side"));
+    let beside = tempfile::tempdir().unwrap();
     there_and_back(
         &f,
         &[
@@ -56,6 +59,11 @@ fn every_change_of_names_can_be_undone_and_redone() {
                 name: "v1".into(),
                 at: base,
                 message: Some("first".into()),
+            },
+            Operation::AddWorktree {
+                path: beside.path().join("there").to_string_lossy().into_owned(),
+                branch: "elsewhere".into(),
+                from: WorktreeFrom::New(base),
             },
             Operation::DeleteTag { name: "v1".into() },
             Operation::DeleteBranch {
@@ -104,6 +112,34 @@ fn every_move_of_the_branch_can_be_undone_and_redone() {
                 to: base,
                 mode: ResetMode::Mixed,
             },
+        ],
+    );
+}
+
+#[test]
+fn a_search_for_a_broken_commit_can_be_undone_and_redone() {
+    let f = forked();
+    f.git(["switch", "main"]);
+    for name in ["c1", "c2", "c3", "c4", "c5"] {
+        f.write(name, name);
+        f.git(["add", "."]);
+        f.git(["commit", "-m", name]);
+    }
+    f.write("notes.log", "mine");
+    let (working, broken) = (f.id("main~5"), f.id("main"));
+    let middle = f.id("main~2");
+    there_and_back(
+        &f,
+        &[
+            Operation::Ignore {
+                patterns: vec!["*.log".into()],
+            },
+            Operation::StartBisect { working, broken },
+            Operation::Judge {
+                commit: middle,
+                verdict: Verdict::Working,
+            },
+            Operation::EndBisect,
         ],
     );
 }

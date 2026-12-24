@@ -200,7 +200,7 @@ impl Repo {
         if Language::of(&look.path).is_none() {
             return Ok(None);
         }
-        let lines = self.lines_of(look)?;
+        let lines = self.lines_of(&look.path, look.version)?;
         let ix = (look.line as usize).checked_sub(1);
         // The file may have changed since the line was read.
         let is_there = ix.and_then(|ix| lines.get(ix)) == Some(&look.text);
@@ -331,8 +331,8 @@ impl Repo {
     }
 
     /// The file on the screen, as it is shown.
-    fn lines_of(&self, look: &Look) -> Result<Vec<Box<str>>> {
-        let commit = match look.version {
+    pub(crate) fn lines_of(&self, path: &str, version: Version) -> Result<Vec<Box<str>>> {
+        let commit = match version {
             Version::Commit(id) => Some(id),
             Version::Before(id) => {
                 let repo = self.gix();
@@ -340,7 +340,7 @@ impl Repo {
                 commit.parent_ids().next().map(gix::Id::detach)
             }
             Version::Working => {
-                let path = self.root().join(&look.path);
+                let path = self.root().join(path);
                 if std::fs::metadata(&path).is_ok_and(|file| file.len() > MAX_FILE) {
                     return Ok(Vec::new());
                 }
@@ -352,7 +352,7 @@ impl Repo {
         let Some(commit) = commit else {
             return Ok(Vec::new());
         };
-        Ok(match self.file(&look.path, commit, false)?.body {
+        Ok(match self.file(path, commit, false)?.body {
             FileBody::Text(lines) => lines,
             _ => Vec::new(),
         })

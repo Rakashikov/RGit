@@ -13,9 +13,9 @@ use std::{
 use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
-    Commit, Content, Divergence, Error, FileDiff, GitCommand, Head, Index, Journal, Look, Meaning,
-    ObjectId, Operation, Outcome, PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Search, Stash,
-    Status, Step, Stop, Target, Typed,
+    Bisect, Commit, Content, Divergence, Error, FileDiff, FileStatus, GitCommand, Head, Index,
+    Journal, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS, Page,
+    Progress, Refs, Repo, Risk, Search, Stash, Status, Step, Stop, Target, Typed,
 };
 
 use crate::{
@@ -99,6 +99,18 @@ pub struct Repository {
     uncommitted: Uncommitted,
     names: Names,
     outlook: Outlook,
+    others: Others,
+}
+
+/// What others are doing to the files that are not committed here.
+#[derive(Default)]
+struct Others {
+    known: HashMap<String, Vec<Overlap>>,
+    /// What the answer is for: names, branches and files as they were.
+    mark: Option<u64>,
+    looking: Option<Task<()>>,
+    /// Something has changed meanwhile.
+    is_outdated: bool,
 }
 
 /// Which branches would clash with the current one.
@@ -198,6 +210,8 @@ impl Ahead {
 struct Side {
     remotes: Vec<(String, String)>,
     progress: Option<Progress>,
+    bisect: Option<Bisect>,
+    modules: Vec<Module>,
     /// Ahead and behind for every branch with an upstream.
     divergence: HashMap<String, Divergence>,
 }
@@ -216,6 +230,8 @@ pub enum RepositoryEvent {
         operation: Box<Operation>,
         undoable: bool,
     },
+    /// These worktrees went with a step that was taken back.
+    FoldersGone(Vec<PathBuf>),
     /// Git waits for the user, usually with conflicts.
     Paused {
         title: SharedString,
@@ -398,6 +414,7 @@ impl Repository {
             uncommitted: Uncommitted::default(),
             names: Names::default(),
             outlook: Outlook::default(),
+            others: Others::default(),
         };
         cx.on_release(|this, cx| {
             this.names.stop.store(true, Ordering::Relaxed);
@@ -509,6 +526,77 @@ impl Repository {
         }));
     }
 
+    /// Who else has changed this file, on a branch that is not here yet.
+    pub fn overlaps(&self, path: &str) -> &[Overlap] {
+        self.others.known.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Looks for the changed files on the branches of others. Costs next to nothing while neither
+    /// have changed.
+    fn look_at_others(&mut self, cx: &mut Context<Self>) {
+        let Some(refs) = self.refs.clone() else {
+            return;
+        };
+        if self.others.looking.is_some() {
+            self.others.is_outdated = true;
+            return;
+        }
+        let paths: Vec<_> = self.status.files.iter().map(FileStatus::name).collect();
+        let before = self.others.mark;
+        let read = self.read(
+            move |repo| {
+                let mark = repo.overlap_mark(&refs, &paths);
+                if before == Some(mark) {
+                    return Ok(None);
+                }
+                // Nobody has asked, so nobody is told when it goes wrong.
+                let found = repo.overlaps(&refs, &paths).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not look at other branches");
+                    Vec::new()
+                });
+                Ok(Some((mark, found)))
+            },
+            cx,
+        );
+        self.others.looking = Some(cx.spawn(async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.others.looking = None;
+                if let Ok(Some((mark, found))) = found {
+                    this.others.mark = Some(mark);
+                    let mut known: HashMap<_, Vec<_>> = HashMap::new();
+                    for overlap in found {
+                        known.entry(overlap.path.clone()).or_default().push(overlap);
+                    }
+                    if this.others.known != known {
+                        this.others.known = known;
+                        cx.notify();
+                    }
+                }
+                if std::mem::take(&mut this.others.is_outdated) {
+                    this.look_at_others(cx);
+                }
+            });
+        }));
+    }
+
+    /// The files of a commit that would be made now. `None` when it is what is staged.
+    pub fn next_files(&self) -> Option<Vec<String>> {
+        let files = &self.status.files;
+        if files.iter().any(|file| file.staged.is_some()) {
+            return None;
+        }
+        Some(files.iter().flat_map(FileStatus::paths).collect())
+    }
+
+    /// Whether there are changes that could go into an earlier commit.
+    pub fn can_add(&self) -> bool {
+        let files = &self.status.files;
+        self.progress().is_none()
+            && !files.is_empty()
+            && !files.iter().any(FileStatus::is_conflicted)
+    }
+
     pub fn scope(&self) -> &Scope {
         &self.scope
     }
@@ -541,6 +629,15 @@ impl Repository {
     /// What Git has begun and not finished.
     pub fn progress(&self) -> Option<Progress> {
         self.side.progress
+    }
+
+    pub fn modules(&self) -> &[Module] {
+        &self.side.modules
+    }
+
+    /// The search for a broken commit, while it goes on.
+    pub fn bisect(&self) -> Option<&Bisect> {
+        self.side.bisect.as_ref()
     }
 
     pub fn unfinished_title(&self) -> Option<&str> {
@@ -869,6 +966,7 @@ impl Repository {
                         self.try_merges(cx);
                     }
                     self.shown = shown;
+                    self.look_at_others(cx);
                 }
                 Update::Status(status) => {
                     self.status = status;
@@ -877,6 +975,7 @@ impl Repository {
                     }
                     self.distrusted = None;
                     self.read_uncommitted(cx);
+                    self.look_at_others(cx);
                     cx.emit(RepositoryEvent::StatusRead);
                 }
                 Update::Side(side) => {
@@ -1130,6 +1229,11 @@ impl Repository {
                 Ok((steps.len(), None))
             },
             move |this, title, (done, error), cx| {
+                let gone = all.iter().take(done).filter(|step| !stays(step));
+                let gone: Vec<_> = gone.flat_map(Step::leaves).collect();
+                if !gone.is_empty() {
+                    cx.emit(RepositoryEvent::FoldersGone(gone));
+                }
                 for step in all.iter().take(done) {
                     if stays(step) {
                         this.journal.forget_next();
@@ -1316,6 +1420,15 @@ fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_
     let _ = sender.send_blocking(Update::Side(Side {
         remotes: repo.remotes()?,
         progress: repo.progress(),
+        // The rest is worth showing without them.
+        bisect: repo.bisect().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the search for a broken commit");
+            None
+        }),
+        modules: repo.modules().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the submodules");
+            Vec::new()
+        }),
         divergence,
     }));
     Ok(())

@@ -1,6 +1,6 @@
 use gix::ObjectId;
 
-use crate::{Choice, Error, GitCommand, Result, Seen, Side};
+use crate::{Choice, Error, GitCommand, Result, Seen, Side, Verdict};
 
 /// A change the user can ask for, as plain data.
 ///
@@ -53,6 +53,33 @@ pub enum Operation {
     Discard {
         paths: Vec<String>,
     },
+    /// Lines for the `.gitignore` at the root.
+    Ignore {
+        patterns: Vec<String>,
+    },
+    /// Files like these go into Git LFS from now on.
+    TrackLarge {
+        pattern: String,
+        /// Exactly the file with this path, whatever letters are in it.
+        is_file: bool,
+    },
+    /// Downloads the files that Git LFS keeps for this commit.
+    PullLarge,
+    /// Brings submodules to the commits they should be at. All of them without a path.
+    UpdateModules {
+        paths: Vec<String>,
+    },
+    /// Looks for the commit between these two that has broken something.
+    StartBisect {
+        working: ObjectId,
+        broken: ObjectId,
+    },
+    Judge {
+        commit: ObjectId,
+        verdict: Verdict,
+    },
+    /// Back to where the search was begun.
+    EndBisect,
     /// One file as it was in `commit`.
     RestoreFile {
         path: String,
@@ -74,6 +101,14 @@ pub enum Operation {
     Rearrange {
         base: Option<ObjectId>,
         plan: Vec<Planned>,
+    },
+    /// Makes changes a part of an earlier commit of the current branch.
+    AddTo {
+        commit: ObjectId,
+        /// The parent of `commit`, if it has one.
+        base: Option<ObjectId>,
+        /// These files, staged or not. `None` for what is staged.
+        paths: Option<Vec<String>>,
     },
     CherryPick {
         commit: ObjectId,
@@ -142,6 +177,16 @@ pub enum Operation {
         remote: String,
         branch: String,
     },
+    /// A second folder for the same repository, on another branch.
+    AddWorktree {
+        path: String,
+        branch: String,
+        from: WorktreeFrom,
+    },
+    /// Deletes the folder. The branch stays.
+    RemoveWorktree {
+        path: String,
+    },
     AddRemote {
         name: String,
         url: String,
@@ -181,6 +226,17 @@ pub enum PlannedAction {
     /// Becomes a part of the commit before it. Its message is dropped.
     Fixup,
     Drop,
+}
+
+/// Where the branch of a new worktree comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeFrom {
+    /// It is there already.
+    Existing,
+    /// It is new, and begins here.
+    New(ObjectId),
+    /// It is new, and follows this one, like `origin/topic`.
+    Remote(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +323,23 @@ impl Operation {
                 }
             }
             Self::Discard { paths } => format!("Discard {}", files(paths)),
+            Self::Ignore { patterns } => match &patterns[..] {
+                [pattern] => format!("Ignore {}", pattern.trim_start_matches('/')),
+                patterns => format!("Ignore {} patterns", patterns.len()),
+            },
+            Self::TrackLarge { pattern, .. } => format!("Keep {pattern} in Git LFS"),
+            Self::PullLarge => "Download large files".into(),
+            Self::UpdateModules { paths } => match &paths[..] {
+                [path] => format!("Update {path}"),
+                _ => "Update submodules".into(),
+            },
+            Self::StartBisect { .. } => "Start bisect".into(),
+            Self::Judge { commit, verdict } => match verdict {
+                Verdict::Working => format!("Mark {} as working", short(commit)),
+                Verdict::Broken => format!("Mark {} as broken", short(commit)),
+                Verdict::Unknown => format!("Skip {}", short(commit)),
+            },
+            Self::EndBisect => "End bisect".into(),
             Self::RestoreFile { path, commit } => {
                 let name = files(std::slice::from_ref(path));
                 format!("Restore {name} from {}", short(commit))
@@ -276,6 +349,7 @@ impl Operation {
             Self::Merge { branch } => format!("Merge {branch}"),
             Self::Rebase { onto } => format!("Rebase onto {onto}"),
             Self::Rearrange { .. } => "Rearrange commits".into(),
+            Self::AddTo { commit, .. } => format!("Add to {}", short(commit)),
             Self::CherryPick { commit, .. } => format!("Cherry-pick {}", short(commit)),
             Self::Revert { commit, .. } => format!("Revert {}", short(commit)),
             Self::Reset { to, .. } => format!("Reset to {}", short(to)),
@@ -306,6 +380,11 @@ impl Operation {
             }
             Self::PushTag { name, .. } => format!("Push tag {name}"),
             Self::DeleteRemoteBranch { remote, branch } => format!("Delete {remote}/{branch}"),
+            Self::AddWorktree { branch, .. } => format!("Add worktree for {branch}"),
+            Self::RemoveWorktree { path } => {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                format!("Remove worktree {name}")
+            }
             Self::AddRemote { name, .. } => format!("Add remote {name}"),
             Self::RemoveRemote { name } => format!("Remove remote {name}"),
         }
@@ -313,6 +392,9 @@ impl Operation {
 
     /// What runs, as it would be typed. For the command history.
     pub fn describe(&self) -> String {
+        if let Self::Ignore { patterns } = self {
+            return format!("# {} in .gitignore", patterns.join(", "));
+        }
         match self.commands() {
             Ok(commands) => {
                 let commands: Vec<_> = commands.iter().map(ToString::to_string).collect();
@@ -383,6 +465,34 @@ impl Operation {
                     restore("HEAD", paths),
                 ]);
             }
+            // Git has no command for it.
+            Self::Ignore { .. } => return Ok(Vec::new()),
+            Self::TrackLarge { pattern, is_file } => {
+                let command = GitCommand::new(["lfs", "track"]);
+                let command = if *is_file {
+                    command.arg("--filename")
+                } else {
+                    command
+                };
+                command.arg("--").arg(pattern)
+            }
+            Self::PullLarge => GitCommand::new(["lfs", "pull"]),
+            Self::UpdateModules { paths } => {
+                GitCommand::literal(["submodule", "update", "--init", "--recursive", "--"])
+                    .args(paths.iter().cloned())
+            }
+            Self::StartBisect { working, broken } => {
+                GitCommand::new(["bisect", "start"]).args([broken.to_string(), working.to_string()])
+            }
+            Self::Judge { commit, verdict } => {
+                let word = match verdict {
+                    Verdict::Working => "good",
+                    Verdict::Broken => "bad",
+                    Verdict::Unknown => "skip",
+                };
+                GitCommand::new(["bisect", word]).arg(commit.to_string())
+            }
+            Self::EndBisect => GitCommand::new(["bisect", "reset"]),
             Self::RestoreFile { path, commit } => {
                 restore(&commit.to_string(), std::slice::from_ref(path))
             }
@@ -404,16 +514,22 @@ impl Operation {
             }
             Self::Merge { branch } => GitCommand::new(["merge", "--no-edit", name(branch)?]),
             Self::Rebase { onto } => GitCommand::new(["rebase", "--autostash", name(onto)?]),
-            Self::Rearrange { base, .. } => {
-                let command = GitCommand::new(["-c", TAKE_PLAN, "rebase", "--interactive"]).args([
-                    "--autostash",
-                    "--no-autosquash",
-                    "--keep-empty",
-                ]);
-                match base {
-                    Some(base) => command.arg(base.to_string()),
-                    None => command.arg("--root"),
-                }
+            Self::Rearrange { base, .. } => by_plan(*base),
+            Self::AddTo {
+                commit,
+                base,
+                paths,
+            } => {
+                let fixup = format!("--fixup={commit}");
+                let mut commands = match paths {
+                    Some(paths) => vec![
+                        GitCommand::literal(["add", "--all"]).paths(paths),
+                        GitCommand::literal(["commit", "--quiet", "--only", &fixup]).paths(paths),
+                    ],
+                    None => vec![GitCommand::new(["commit", "--quiet", &fixup])],
+                };
+                commands.push(by_plan(*base));
+                return Ok(commands);
             }
             Self::CherryPick { commit, is_merge } => {
                 let command = GitCommand::new(["cherry-pick"]);
@@ -511,6 +627,22 @@ impl Operation {
                 name(remote)?,
                 name(branch)?,
             ]),
+            Self::AddWorktree { path, branch, from } => {
+                let command = GitCommand::new(["worktree", "add"]);
+                match from {
+                    WorktreeFrom::Existing => command.arg(name(path)?).arg(name(branch)?),
+                    WorktreeFrom::New(at) => command
+                        .args(["--no-track", "-b", name(branch)?, name(path)?])
+                        .arg(at.to_string()),
+                    WorktreeFrom::Remote(remote) => {
+                        command.args(["--track", "-b", name(branch)?, name(path)?, name(remote)?])
+                    }
+                }
+            }
+            // What is not committed there was already asked about through `Repo::risks`.
+            Self::RemoveWorktree { path } => {
+                GitCommand::new(["worktree", "remove", "--force", name(path)?])
+            }
             Self::AddRemote { name: remote, url } => {
                 GitCommand::new(["remote", "add", "-f", name(remote)?, name(url)?])
             }
@@ -538,6 +670,8 @@ impl Operation {
             | Self::Push { .. }
             | Self::PushTag { .. }
             | Self::DeleteRemoteBranch { .. }
+            | Self::AddWorktree { .. }
+            | Self::RemoveWorktree { .. }
             | Self::AddRemote { .. }
             | Self::RemoveRemote { .. } => false,
             Self::Stage { .. }
@@ -545,9 +679,17 @@ impl Operation {
             | Self::StageLines(_)
             | Self::Discard { .. }
             | Self::RestoreFile { .. }
+            | Self::Ignore { .. }
+            | Self::TrackLarge { .. }
+            | Self::PullLarge
+            | Self::UpdateModules { .. }
+            | Self::StartBisect { .. }
+            | Self::Judge { .. }
+            | Self::EndBisect
             | Self::Merge { .. }
             | Self::Rebase { .. }
             | Self::Rearrange { .. }
+            | Self::AddTo { .. }
             | Self::CherryPick { .. }
             | Self::Revert { .. }
             | Self::Reset { .. }
@@ -577,6 +719,18 @@ impl Operation {
         )
     }
 
+    /// It changes nothing that belongs to this repository, so there is nothing to undo.
+    pub(crate) fn only_fetches(&self) -> bool {
+        matches!(
+            self,
+            Self::Fetch | Self::PullLarge | Self::UpdateModules { .. }
+        )
+    }
+
+    pub(crate) fn is_about_worktrees(&self) -> bool {
+        matches!(self, Self::AddWorktree { .. } | Self::RemoveWorktree { .. })
+    }
+
     /// Changes only what the next commit contains, or files. No name moves.
     pub(crate) fn is_about_files(&self) -> bool {
         matches!(
@@ -585,8 +739,23 @@ impl Operation {
                 | Self::Unstage { .. }
                 | Self::StageLines(_)
                 | Self::Discard { .. }
+                | Self::Ignore { .. }
+                | Self::TrackLarge { .. }
                 | Self::RestoreFile { .. }
         )
+    }
+}
+
+/// Rewrites the commits after `base` the way the plan says.
+fn by_plan(base: Option<ObjectId>) -> GitCommand {
+    let command = GitCommand::new(["-c", TAKE_PLAN, "rebase", "--interactive"]).args([
+        "--autostash",
+        "--no-autosquash",
+        "--keep-empty",
+    ]);
+    match base {
+        Some(base) => command.arg(base.to_string()),
+        None => command.arg("--root"),
     }
 }
 

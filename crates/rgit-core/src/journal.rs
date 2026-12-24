@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
 };
 
 use gix::ObjectId;
@@ -61,6 +62,9 @@ pub struct Step {
     #[serde(default)]
     pointers: Vec<Moved<Pointer>>,
     pub(crate) stashes: Option<Pair<Vec<Stash>>>,
+    /// Folders that came or went.
+    #[serde(default)]
+    pub(crate) worktrees: Vec<Moved<Place>>,
     /// The settings file of the repository: remotes, and which branch follows which.
     pub(crate) config: Option<Pair<Vec<u8>>>,
     rewind: Rewind,
@@ -133,6 +137,28 @@ pub(crate) struct Pointer {
     pub target: String,
 }
 
+/// A worktree, with what is needed to make it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Place {
+    pub path: String,
+    pub head: Head,
+    /// What was not committed in it when it was removed.
+    pub state: Option<State>,
+}
+
+impl Place {
+    fn all(refs: &Refs, state: Option<State>) -> Vec<Self> {
+        // The main one is only on the list while there are others.
+        let others = refs.worktrees.iter().filter(|one| !one.is_main);
+        let all = others.map(|one| Self {
+            path: one.path.to_string_lossy().into_owned(),
+            head: one.head.clone(),
+            state,
+        });
+        all.collect()
+    }
+}
+
 /// The place of all local branches: where `HEAD` is, and a number that stands for the rest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Names {
@@ -144,9 +170,12 @@ impl Names {
     /// Upstreams do not count: a fetch must not make the last commit irreversible.
     pub fn of(refs: &Refs) -> Self {
         let mut hasher = DefaultHasher::new();
+        // Those that are checked out elsewhere move there, which is no reason to forget what can be
+        // undone here.
         let mut branches: Vec<_> = refs
             .branches
             .iter()
+            .filter(|branch| refs.elsewhere(&branch.name).is_none())
             .map(|branch| (&branch.name, branch.id))
             .collect();
         branches.sort();
@@ -162,12 +191,12 @@ impl Names {
 
 /// A name that is new, gone, or somewhere else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Moved<T> {
-    before: Option<T>,
-    after: Option<T>,
+pub(crate) struct Moved<T> {
+    pub before: Option<T>,
+    pub after: Option<T>,
 }
 
-trait Named: Clone {
+pub(crate) trait Named: Clone {
     type Place: PartialEq;
 
     fn name(&self) -> &str;
@@ -207,6 +236,18 @@ impl Named for Tag {
 
     fn place(&self) -> ObjectId {
         self.object
+    }
+}
+
+impl Named for Place {
+    type Place = String;
+
+    fn name(&self) -> &str {
+        &self.path
+    }
+
+    fn place(&self) -> String {
+        self.path.clone()
     }
 }
 
@@ -326,6 +367,9 @@ pub(crate) struct Kind {
     pub has_remotes: bool,
     pub finishes: bool,
     pub server: Vec<ServerMove>,
+    pub has_worktrees: bool,
+    /// What was not committed in a worktree that goes.
+    pub kept: Option<State>,
 }
 
 impl Default for Kind {
@@ -336,6 +380,8 @@ impl Default for Kind {
             has_remotes: false,
             finishes: false,
             server: Vec::new(),
+            has_worktrees: false,
+            kept: None,
         }
     }
 }
@@ -378,6 +424,12 @@ impl Step {
             } else {
                 Vec::new()
             },
+            worktrees: if kind.has_worktrees {
+                let after = Place::all(&after.refs, None);
+                Moved::between(&Place::all(&before.refs, kind.kept), &after)
+            } else {
+                Vec::new()
+            },
             stashes: Pair::changed(before.refs.stashes, after.refs.stashes),
             config: Pair::changed(before.config, after.config),
             rewind: kind.rewind,
@@ -404,6 +456,7 @@ impl Step {
             && self.tags.is_empty()
             && self.remotes.is_empty()
             && self.pointers.is_empty()
+            && self.worktrees.is_empty()
             && self.stashes.is_none()
             && self.config.is_none()
             && self.server.is_empty()
@@ -437,6 +490,7 @@ impl Step {
             tags: Vec::new(),
             remotes: Vec::new(),
             pointers: Vec::new(),
+            worktrees: Vec::new(),
             stashes: None,
             config: None,
             rewind: Rewind::Files,
@@ -486,11 +540,23 @@ impl Step {
         moves.collect()
     }
 
+    /// The worktrees whose folders go when this step is taken back.
+    pub fn leaves(&self) -> Vec<PathBuf> {
+        let gone = self.worktrees.iter().filter(|one| one.before.is_none());
+        gone.filter_map(|one| Some(PathBuf::from(&one.after.as_ref()?.path)))
+            .collect()
+    }
+
     /// Everything that has to exist for the way back.
     pub(crate) fn needed(&self) -> Vec<ObjectId> {
         let state = self.state.map(|state| state.before);
+        let places = self
+            .worktrees
+            .iter()
+            .filter_map(|moved| moved.before.as_ref());
         let state = state
             .into_iter()
+            .chain(places.filter_map(|place| place.state))
             .flat_map(|state| [state.index, Some(state.tree), Some(state.notes)]);
         let branches = self.branches.iter().filter_map(|moved| {
             let before = moved.before.as_ref()?;
@@ -522,6 +588,7 @@ impl Step {
             tags: Moved::reversed(self.tags),
             remotes: Moved::reversed(self.remotes),
             pointers: Moved::reversed(self.pointers),
+            worktrees: Moved::reversed(self.worktrees),
             stashes: self.stashes.map(Pair::reversed),
             config: self.config.map(Pair::reversed),
             state: self.state.map(Pair::reversed),
@@ -560,6 +627,7 @@ impl Step {
             tags: Moved::and(self.tags, next.tags),
             remotes: Moved::and(self.remotes, next.remotes),
             pointers: Moved::and(self.pointers, next.pointers),
+            worktrees: Moved::and(self.worktrees, next.worktrees),
             stashes: Pair::and(self.stashes, next.stashes),
             config: Pair::and(self.config, next.config),
             rewind: Rewind::Files,
@@ -591,7 +659,12 @@ impl Step {
             .stashes
             .as_ref()
             .is_none_or(|stashes| ids(&stashes.after) == ids(&now.stashes));
-        self.names.after == Names::of(now) && has_tags && has_stashes
+        // Also those that are checked out elsewhere, which the names do not tell about.
+        let has_branches = self.branches.iter().all(|moved| {
+            let now = now.branch(moved.name()).map(|branch| branch.id);
+            now == moved.after.as_ref().map(|branch| branch.id)
+        });
+        self.names.after == Names::of(now) && has_branches && has_tags && has_stashes
     }
 
     /// Puts the remote branches back that went with their remote, or came with it.

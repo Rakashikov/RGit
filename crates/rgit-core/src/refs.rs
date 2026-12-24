@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use gix::ObjectId;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,29 @@ pub struct Refs {
     pub tags: Vec<Tag>,
     /// Newest first.
     pub stashes: Vec<Stash>,
+    /// All folders of this repository, the main one first. Empty when there is only this one.
+    pub worktrees: Vec<Worktree>,
+}
+
+/// A folder with files of the repository, on a branch of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: Head,
+    /// The one that was opened.
+    pub is_current: bool,
+    /// The one the others were made from. It cannot be removed.
+    pub is_main: bool,
+    /// Its folder was deleted or moved without telling Git.
+    pub is_missing: bool,
+}
+
+impl Worktree {
+    /// The name of its folder.
+    pub fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +110,12 @@ pub struct Tag {
 impl Refs {
     pub fn branch(&self, name: &str) -> Option<&Branch> {
         self.branches.iter().find(|branch| branch.name == name)
+    }
+
+    /// The other folder that has this branch checked out. Git lets nobody else change it then.
+    pub fn elsewhere(&self, branch: &str) -> Option<&Worktree> {
+        let mut others = self.worktrees.iter().filter(|one| !one.is_current);
+        others.find(|one| one.head.branch() == Some(branch))
     }
 
     pub fn current(&self) -> Option<&Branch> {

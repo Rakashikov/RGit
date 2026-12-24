@@ -46,7 +46,7 @@ fn serve(status: &str, body: &'static str) -> (String, JoinHandle<(String, Strin
 }
 
 fn client(service: Service, base: String) -> Client {
-    Client::at(service, "test", base, "secret".into())
+    Client::at(service, "test", base, "secret")
 }
 
 fn project(service: Service) -> Project {

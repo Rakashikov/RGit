@@ -17,8 +17,8 @@ use gpui_kit::{
     assets::IconName,
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
-        h_flex,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+        WindowExt as _, h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         notification::Notification,
@@ -37,16 +37,21 @@ use rgit_core::{
 use crate::{
     actions::{
         Copy, Dismiss, FoldItem, GoBack, GoForward, NewerCommit, OlderCommit, OpenSelected,
-        Perform, SearchText, SelectNext, SelectPrevious, UnfoldItem,
+        Perform, SearchText, SelectNext, SelectPrevious, ToggleTimeline, UnfoldItem,
     },
     controls,
     diff::{DiffEvent, DiffView, FileView, Target},
     files::{self, header, selected},
     motion,
     repository::Repository,
+    session,
     state::ProjectState,
     theme, time,
 };
+
+mod timeline;
+
+use timeline::{Shift, Timeline};
 
 /// Its keys work here, also in the code of a file. Those for staging do not.
 pub const KEYS: &str = "Explorer";
@@ -83,6 +88,9 @@ pub struct Explorer {
     /// A folder that was just opened: its rows are on their way.
     opened: Option<(String, Instant)>,
     entrance: motion::Entrance<String>,
+    timeline: Timeline,
+    /// Another commit has come: its rows are on their way.
+    shift: Option<Shift>,
     problem: Option<SharedString>,
     /// Behind another page it does not read.
     is_open: bool,
@@ -185,6 +193,8 @@ impl Explorer {
             listing: Listing::default(),
             opened: None,
             entrance: motion::Entrance::default(),
+            timeline: Timeline::default(),
+            shift: None,
             problem: None,
             is_open: false,
             ways: (false, false),
@@ -242,6 +252,8 @@ impl Explorer {
         self.is_open = is_open;
         if is_open {
             self.read(cx);
+        } else {
+            self.timeline.stop();
         }
         cx.notify();
     }
@@ -249,6 +261,8 @@ impl Explorer {
     /// Shows the files of another commit. The chosen file stays the same.
     pub fn show(&mut self, commit: Option<ObjectId>, cx: &mut Context<Self>) {
         if self.commit != commit {
+            // Somebody has gone elsewhere. The journey ends here.
+            self.timeline.stop();
             self.commit = commit;
             self.reading = None;
             self.problem = None;
@@ -281,6 +295,10 @@ impl Explorer {
                         cx.notify();
                     }
                 }
+                // On a journey the next stop may have been reached meanwhile.
+                if this.problem.is_none() && this.commit() != this.commit {
+                    this.read(cx);
+                }
             });
         }));
     }
@@ -296,7 +314,9 @@ impl Explorer {
         self.changes_of = None;
         self.changes.clear();
         self.changed_folders.clear();
+        let moves = !is_first && !self.is_filtered && motion::is_on(cx);
         if let Some(tree) = tree {
+            self.shift = moves.then(|| self.begin_shift());
             self.tree = Arc::new(tree);
             // Positions in the old tree mean nothing in this one.
             self.rows = Rc::default();
@@ -773,6 +793,15 @@ impl Explorer {
                 header.child(div().flex_1())
             })
             .child(
+                controls::icon("time machine")
+                    .icon(IconName::ClockFading)
+                    .selected(session::settings(cx).shows_timeline)
+                    .tooltip("Go through time: the graph below the files")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleTimeline), cx);
+                    }),
+            )
+            .child(
                 controls::icon("search files")
                     .icon(IconName::Search)
                     .tooltip_with_action("Search in all files", &SearchText, Some(KEYS))
@@ -852,6 +881,7 @@ impl Explorer {
                 let is_folder = node.kind == NodeKind::Folder;
                 let is_unfolded =
                     is_folder && !self.is_filtered && self.unfolded.contains(&*node.path);
+                let moving = self.moving(ix, &node.path, node.id, cx);
                 let light = self.entry(ix, &node.path);
                 let depth = if self.is_filtered { 0 } else { node.depth };
                 let guides = (0..depth).map(|_| {
@@ -877,6 +907,13 @@ impl Explorer {
                     .relative()
                     .left(theme::ENTRY * (light - 1.))
                     .opacity(light)
+                    .when_some(moving, |row, moving| {
+                        row.top(theme::file_row_height() * moving.offset)
+                            .opacity(moving.presence)
+                            .children(moving.light.map(|light| {
+                                div().absolute().top_0().left_0().size_full().bg(light)
+                            }))
+                    })
                     .w_full()
                     .h(theme::file_row_height())
                     .pl_1p5()
@@ -1303,7 +1340,16 @@ impl Render for Explorer {
             Some((_, since)) if since.elapsed() < length => window.request_animation_frame(),
             _ => self.opened = None,
         }
+        match &self.shift {
+            Some(shift) if !shift.is_over() => window.request_animation_frame(),
+            _ => self.shift = None,
+        }
         self.entrance.update(self.path.clone(), window, cx);
+        let timeline = if self.details.is_some() {
+            self.render_timeline(window, cx)
+        } else {
+            None
+        };
         let is_unborn = self.commit.is_none() && self.repository.read(cx).history().is_complete();
         let note = match &self.problem {
             Some(problem) => Some(problem.clone()),
@@ -1362,6 +1408,7 @@ impl Render for Explorer {
             }))
             .child(self.render_header(cx))
             .child(content)
+            .children(timeline)
     }
 }
 

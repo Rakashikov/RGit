@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Range,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -24,13 +25,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     uniform_list,
 };
-use rgit_core::{Divergence, ObjectId, Operation};
+use rgit_core::{Divergence, ObjectId, Operation, Worktree, WorktreeFrom};
 use rgit_hosting::{Checks, Service};
 
 use crate::{
     actions::{
-        Ask, Browse, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, Page, Perform,
-        Question, RequestStep, Scope, SearchIn, ShowClashes, ShowOnly,
+        Ask, Browse, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, OpenPath,
+        Page, Perform, Question, RequestStep, RevealFolder, Scope, SearchIn, ShowClashes, ShowOnly,
     },
     clashes, controls,
     files::{header, selected},
@@ -39,7 +40,7 @@ use crate::{
     repository::Repository,
     session,
     state::ProjectState,
-    theme,
+    theme, worktrees,
 };
 
 /// Files with conflicts that a hint names.
@@ -82,6 +83,8 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
     Branches,
+    Worktrees,
+    Modules,
     Requests,
     Remotes,
     Stashes,
@@ -89,8 +92,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Branches,
+        Self::Worktrees,
+        Self::Modules,
         Self::Requests,
         Self::Remotes,
         Self::Stashes,
@@ -100,6 +105,8 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Self::Branches => "Branches",
+            Self::Worktrees => "Worktrees",
+            Self::Modules => "Submodules",
             Self::Requests => "Pull requests",
             Self::Remotes => "Remote only",
             Self::Stashes => "Stashes",
@@ -110,6 +117,8 @@ impl Section {
     fn icon(self) -> IconName {
         match self {
             Self::Branches => IconName::GitBranch,
+            Self::Worktrees => IconName::FolderGit2,
+            Self::Modules => IconName::Package,
             Self::Requests => IconName::GitPullRequest,
             Self::Remotes => IconName::Cloud,
             Self::Stashes => IconName::Archive,
@@ -151,6 +160,19 @@ struct Name {
     upstream: Upstream,
     /// The files a merge into the current branch would stop at.
     clashes: usize,
+    /// The folder this is, or the other one that has the branch.
+    folder: Option<Folder>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Folder {
+    path: PathBuf,
+    /// The branch in there, or the commit of a submodule.
+    about: SharedString,
+    /// For a submodule: whether its files are there.
+    is_main: bool,
+    /// For a submodule: whether it should be updated.
+    is_missing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -323,7 +345,10 @@ impl Sidebar {
             if is_closed {
                 continue;
             }
-            if matches!(section, Section::Stashes | Section::Requests) {
+            if matches!(
+                section,
+                Section::Stashes | Section::Requests | Section::Worktrees | Section::Modules
+            ) {
                 items.extend(names.into_iter().map(Item::Name));
                 continue;
             }
@@ -386,6 +411,7 @@ impl Sidebar {
                     upstream: Upstream::Same,
                     // It goes into a branch of its own, not into the current one.
                     clashes: 0,
+                    folder: None,
                 })
             })
             .collect()
@@ -476,6 +502,8 @@ impl Sidebar {
                             };
                             row.context_menu(move |menu, _, _| match context.name.section {
                                 Section::Branches => context.branch(menu),
+                                Section::Worktrees => context.worktree(menu),
+                                Section::Modules => context.module(menu),
                                 Section::Requests => context.request(menu),
                                 Section::Remotes => context.remote(menu),
                                 Section::Stashes => stash_menu(
@@ -617,6 +645,10 @@ impl Sidebar {
         let (is_current, id, request) = (name.is_current, name.id, name.request);
         let clicked = name.name.clone();
         let onto = name.name.clone();
+        let folder = name.folder.clone();
+        let there = folder.as_ref();
+        let there = there.filter(|folder| section != Section::Modules || folder.is_main);
+        let there = there.map(|folder| folder.path.clone());
         let dragged = Dragged {
             name: name.name.clone(),
             is_current,
@@ -636,7 +668,13 @@ impl Sidebar {
                 match (name.stash, name.request) {
                     (Some(ix), _) => ix.to_string(),
                     (_, Some((number, _))) => number.to_string(),
-                    _ => String::new(),
+                    // Two folders may have the same name, but never the same branch.
+                    _ => match &name.folder {
+                        Some(folder) if section == Section::Worktrees => {
+                            format!(" {}", folder.about)
+                        }
+                        _ => String::new(),
+                    },
                 }
             )))
             .test_support()
@@ -650,7 +688,9 @@ impl Sidebar {
             .hover(|row| row.bg(colors.list_hover))
             .when(is_current, |row| row.font_semibold())
             .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
-                if event.click_count() == 2 {
+                if let (2, Some(path), false) = (event.click_count(), &there, is_current) {
+                    window.dispatch_action(Box::new(OpenPath(path.clone())), cx);
+                } else if event.click_count() == 2 {
                     let operation = match section {
                         Section::Branches if !is_current => Operation::Switch {
                             branch: clicked.to_string(),
@@ -664,6 +704,8 @@ impl Sidebar {
                 } else if let Some((number, _)) = request {
                     let show = OnRequest(number, RequestStep::Show);
                     window.dispatch_action(Box::new(show), cx);
+                } else if section == Section::Modules {
+                    // Its commit is in another repository.
                 } else if section == Section::Stashes {
                     cx.emit(SidebarEvent::ShowStash(id));
                 } else {
@@ -718,6 +760,37 @@ impl Sidebar {
                         .child(format!("#{number}")),
                 )
             })
+            .when_some(folder, |row, folder| {
+                if !matches!(section, Section::Worktrees | Section::Modules) {
+                    // Where the branch is, and why one cannot simply switch to it.
+                    let hint = format!("Open in {}", folder.path.display());
+                    return row.child(
+                        div()
+                            .id(SharedString::from(format!("elsewhere {}", name.name)))
+                            .test_support()
+                            .flex_none()
+                            .text_color(colors.muted_foreground)
+                            .child(Icon::new(IconName::FolderGit2).xsmall())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(hint.clone()).build(window, cx)
+                            }),
+                    );
+                }
+                row.child(
+                    div()
+                        .max_w_1_2()
+                        .truncate()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(if folder.is_missing && section == Section::Modules {
+                            colors.warning
+                        } else if folder.is_missing {
+                            colors.danger
+                        } else {
+                            colors.muted_foreground
+                        })
+                        .child(folder.about),
+                )
+            })
             .map(|row| match name.upstream {
                 Upstream::Same => row,
                 Upstream::None => row.child(note("not on remote".into())),
@@ -746,6 +819,13 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
         request: None,
         upstream: Upstream::Same,
         clashes: repository.clashes(id).len(),
+        folder: None,
+    };
+    let folder = |one: &Worktree| Folder {
+        path: one.path.clone(),
+        about: worktrees::about(one),
+        is_main: one.is_main,
+        is_missing: one.is_missing,
     };
     match section {
         Section::Branches => {
@@ -760,10 +840,41 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
                     None if has_remotes => Upstream::None,
                     None => Upstream::Same,
                 },
+                folder: refs.elsewhere(&branch.name).map(folder),
                 ..new(&branch.name, branch.id)
             });
             branches.collect()
         }
+        Section::Worktrees => refs
+            .worktrees
+            .iter()
+            .filter_map(|one| {
+                Some(Name {
+                    is_current: one.is_current,
+                    folder: Some(folder(one)),
+                    clashes: 0,
+                    ..new(&one.name(), one.head.id()?)
+                })
+            })
+            .collect(),
+        Section::Modules => repository
+            .modules()
+            .iter()
+            .map(|module| Name {
+                folder: Some(Folder {
+                    path: module.folder.clone(),
+                    about: match module.there {
+                        None => "not loaded".into(),
+                        Some(_) if module.is_moved() => "other commit".into(),
+                        Some(there) => there.to_hex_with_len(7).to_string().into(),
+                    },
+                    is_main: module.is_loaded(),
+                    is_missing: !module.is_loaded() || module.is_moved(),
+                }),
+                clashes: 0,
+                ..new(&module.path, module.wanted)
+            })
+            .collect(),
         // They come from the service and not from the repository.
         Section::Requests => Vec::new(),
         Section::Remotes => {
@@ -889,17 +1000,85 @@ impl MenuContext {
             Box::new(Ask(Question::NewBranch { at })),
         )
         .menu("New Tag Here…", Box::new(Ask(Question::NewTag { at })))
+        .menu(
+            "New Worktree Here…",
+            Box::new(Ask(Question::NewWorktree {
+                branch: None,
+                from: WorktreeFrom::New(at),
+            })),
+        )
+    }
+
+    fn worktree(&self, menu: Menu) -> Menu {
+        let Some(folder) = &self.name.folder else {
+            return menu;
+        };
+        let path = folder.path.clone();
+        let text = path.display().to_string();
+        let can_open = !self.name.is_current && !folder.is_missing;
+        menu.menu_with_enable("Open", Box::new(OpenPath(path.clone())), can_open)
+            .menu_with_enable(
+                "Show in Folder",
+                Box::new(RevealFolder(path.clone())),
+                !folder.is_missing,
+            )
+            .menu("Copy Path", Box::new(Copy::new(text)))
+            .separator()
+            .menu_with_enable(
+                "Remove…",
+                Box::new(Perform(Operation::RemoveWorktree {
+                    path: path.to_string_lossy().into_owned(),
+                })),
+                !self.name.is_current && !folder.is_main,
+            )
+    }
+
+    fn module(&self, menu: Menu) -> Menu {
+        let Some(folder) = &self.name.folder else {
+            return menu;
+        };
+        let (path, is_loaded) = (folder.path.clone(), folder.is_main);
+        let update = |paths| Box::new(Perform(Operation::UpdateModules { paths }));
+        let name = self.name.name.to_string();
+        menu.menu_with_enable("Open", Box::new(OpenPath(path.clone())), is_loaded)
+            .menu_with_enable("Show in Folder", Box::new(RevealFolder(path)), is_loaded)
+            .menu("Copy Path", Box::new(Copy::new(name.clone())))
+            .separator()
+            .menu(
+                if is_loaded {
+                    "Go to the Recorded Commit"
+                } else {
+                    "Load"
+                },
+                update(vec![name]),
+            )
+            .menu("Update All Submodules", update(Vec::new()))
     }
 
     fn branch(&self, menu: Menu) -> Menu {
         let name = self.name.name.to_string();
-        let menu = menu.menu_with_enable(
-            format!("Switch to {name}"),
-            Box::new(Perform(Operation::Switch {
-                branch: name.clone(),
-            })),
-            !self.name.is_current,
-        );
+        let menu = match &self.name.folder {
+            Some(folder) => menu.menu(
+                format!("Open Worktree of {name}"),
+                Box::new(OpenPath(folder.path.clone())),
+            ),
+            None => menu
+                .menu_with_enable(
+                    format!("Switch to {name}"),
+                    Box::new(Perform(Operation::Switch {
+                        branch: name.clone(),
+                    })),
+                    !self.name.is_current,
+                )
+                .menu_with_enable(
+                    "Open in a New Worktree…",
+                    Box::new(Ask(Question::NewWorktree {
+                        branch: Some(name.clone()),
+                        from: WorktreeFrom::Existing,
+                    })),
+                    !self.name.is_current,
+                ),
+        };
         let menu = browse_menu(menu, self.name.id).separator();
         let menu = self.merge_and_rebase(menu).separator();
         let menu = match &self.remote {
@@ -928,7 +1107,7 @@ impl MenuContext {
             .menu_with_enable(
                 "Delete…",
                 Box::new(Perform(Operation::DeleteBranch { name })),
-                !self.name.is_current,
+                !self.name.is_current && self.name.folder.is_none(),
             )
     }
 
@@ -940,6 +1119,16 @@ impl MenuContext {
                 remote_branch: name.clone(),
             })),
         );
+        let menu = match name.split_once('/') {
+            Some((_, branch)) => menu.menu(
+                "Open in a New Worktree…",
+                Box::new(Ask(Question::NewWorktree {
+                    branch: Some(branch.to_owned()),
+                    from: WorktreeFrom::Remote(name.clone()),
+                })),
+            ),
+            None => menu,
+        };
         let menu = browse_menu(menu, self.name.id).separator();
         let menu = self.merge_and_rebase(menu).separator();
         let menu = self.new_here(menu).separator();

@@ -92,18 +92,20 @@ impl Repo {
         .arg(at.map_or_else(|| "HEAD".into(), |at| at.to_string()));
         let output = command.arg("--").arg(path).run(&self.root())?;
         let output = String::from_utf8_lossy(&output);
-        let versions = output.split('\u{1}').filter_map(|record| {
-            let mut fields = record.split('\u{2}');
-            Some(FileVersion {
-                id: fields.next()?.parse().ok()?,
-                author: fields.next()?.to_owned(),
-                time: fields.next()?.parse().ok()?,
-                summary: fields.next()?.to_owned(),
-                path: fields.next()?.trim_matches(['\0', '\n']).to_owned(),
-            })
-        });
-        Ok(versions.collect())
+        Ok(output.split('\u{1}').filter_map(version).collect())
     }
+}
+
+/// Reads `%H%x02%an%x02%at%x02%s%x02` and the name of the file after it.
+pub(crate) fn version(record: &str) -> Option<FileVersion> {
+    let mut fields = record.split('\u{2}');
+    Some(FileVersion {
+        id: fields.next()?.parse().ok()?,
+        author: fields.next()?.to_owned(),
+        time: fields.next()?.parse().ok()?,
+        summary: fields.next()?.to_owned(),
+        path: fields.next()?.trim_matches(['\0', '\n']).to_owned(),
+    })
 }
 
 fn parse_blame(output: &[u8]) -> Vec<BlameLine> {

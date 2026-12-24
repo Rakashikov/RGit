@@ -8,9 +8,9 @@ use crate::{Error, GitCommand, Result};
 /// The password or token for `host`, or `None` when there is none.
 ///
 /// With `ask` the helper may open its own window or the browser to sign in. Without it the
-/// answer comes at once.
-pub fn credential(host: &str, ask: bool) -> Result<Option<String>> {
-    if !is_one_line(&[host]) {
+/// answer comes at once. `user` narrows it down where one server knows us by several names.
+pub fn credential(host: &str, user: Option<&str>, ask: bool) -> Result<Option<String>> {
+    if !is_one_line(&[host]) || user.is_some_and(|user| !is_one_line(&[user])) {
         return Ok(None);
     }
     let command = if ask {
@@ -25,7 +25,8 @@ pub fn credential(host: &str, ask: bool) -> Result<Option<String>> {
             "fill",
         ])
     };
-    let command = command.input(format!("protocol=https\nhost={host}\n\n"));
+    let user = user.map_or_else(String::new, |user| format!("username={user}\n"));
+    let command = command.input(format!("protocol=https\nhost={host}\n{user}\n"));
     match command.run(&std::env::temp_dir()) {
         Ok(answer) => Ok(password(&String::from_utf8_lossy(&answer))),
         // Git fails when nobody could answer. That is an answer too.
@@ -114,7 +115,9 @@ mod tests {
     #[test]
     fn a_host_cannot_bring_lines_of_its_own() {
         let host = "example.com\npath=other";
-        assert!(matches!(credential(host, false), Ok(None)));
+        assert!(matches!(credential(host, None, false), Ok(None)));
+        let user = Some("ada\nhost=b");
+        assert!(matches!(credential("example.com", user, false), Ok(None)));
         assert!(matches!(token(host), Ok(None)));
         assert!(matches!(keep_token(host, "ada", "secret"), Ok(false)));
         assert!(matches!(

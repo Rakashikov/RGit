@@ -26,6 +26,7 @@ use crate::{
     effects::{self, Cue},
     graph::{self, Drift, Uncommitted},
     motion::{self, Motion},
+    services,
     session::{self, Settings},
     syntax::Token,
     theme::{self, Accent, Look, TextSize, Tone},
@@ -512,6 +513,16 @@ impl SettingsView {
             .iter()
             .map(|account| {
                 let host = account.host.clone();
+                let name = services::name(account.service, &host);
+                let whose = match &account.organisation {
+                    Some(organisation) => format!("{} in {organisation} on {host}", account.name),
+                    None => format!("{} on {host}", account.name),
+                };
+                let way = if account.has_token {
+                    "Access token"
+                } else {
+                    "Git's sign-in"
+                };
                 h_flex()
                     .flex_none()
                     .min_h(theme::SETTING_HEIGHT)
@@ -519,17 +530,31 @@ impl SettingsView {
                     .text_sm()
                     .border_b_1()
                     .border_color(colors.border)
+                    .child(services::sign(
+                        Some(account.service),
+                        &host,
+                        theme::SERVICE_ICON,
+                        colors.foreground,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().font_medium().child(account.name.clone()))
+                            .child(div().font_medium().child(name))
                             .child(
                                 div()
                                     .text_size(theme::SMALL_TEXT)
                                     .text_color(colors.muted_foreground)
-                                    .child(account.host.clone()),
+                                    .truncate()
+                                    .child(whose),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::SMALL_TEXT)
+                            .text_color(colors.muted_foreground)
+                            .child(way),
                     )
                     .child(
                         controls::text(SharedString::from(format!("disconnect {host}")), true, cx)
@@ -548,14 +573,16 @@ impl SettingsView {
                     .text_sm()
                     .text_color(colors.muted_foreground)
                     .child(
-                        "Connect GitHub, GitLab or Gitea to see pull requests and to clone your \
-                         repositories. Everything else works without an account.",
+                        "Connect GitHub, GitLab, Bitbucket, Azure DevOps, Codeberg or a server of \
+                         your own to see pull requests and to clone your repositories. Everything \
+                         else works without an account.",
                     )
                     .into_any_element(),
             );
         }
         let connect = controls::action("connect")
-            .label("Connect account")
+            .icon(IconName::Plus)
+            .label("Connect an account")
             .on_click(|_, window, cx| {
                 window.close_dialog(cx);
                 window.dispatch_action(Box::new(ConnectAccount), cx);

@@ -1,6 +1,6 @@
 [package]
 name = "rgit-hosting"
-description = "Talks to GitHub, GitLab, Gitea and finds pages on other services"
+description = "Talks to GitHub, GitLab, Bitbucket, Azure DevOps, Gitea and Forgejo"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

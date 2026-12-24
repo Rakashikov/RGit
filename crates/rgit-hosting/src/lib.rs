@@ -2,8 +2,12 @@
 //!
 //! No UI, no Git and no secrets of its own: a token comes in, and is never stored or shown.
 
+mod azure;
+mod bitbucket;
 mod client;
 mod project;
+mod review;
 
-pub use client::{Checks, Client, Error, Listed, Request, Result};
-pub use project::{Project, Service};
+pub use client::{Checks, Client, Error, Listed, Request, Result, detect, detect_at};
+pub use project::{Project, Service, host_of};
+pub use review::{Place, Remark, Review, Thread};

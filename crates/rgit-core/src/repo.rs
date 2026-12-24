@@ -7,7 +7,7 @@ use gix::{ObjectId, bstr::ByteSlice as _, remote::Direction};
 
 use crate::{
     Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch, Result,
-    Status, Step, Tag, Upstream,
+    Status, Step, Tag, Upstream, Worktree,
     diff::count_untracked,
     error::read,
     journal::{Kind, Moment, Pair, Rewind, ServerMove},
@@ -69,6 +69,13 @@ impl Repo {
         repo.workdir().unwrap_or_else(|| repo.git_dir()).to_owned()
     }
 
+    /// The folder that all worktrees were made from.
+    pub fn main_root(&self) -> Result<PathBuf> {
+        let main = self.gix().main_repo().map_err(read)?;
+        let root = main.workdir().unwrap_or_else(|| main.git_dir());
+        std::path::absolute(root).map_err(read)
+    }
+
     /// `None` before the first commit.
     pub(crate) fn head_id(&self) -> Option<ObjectId> {
         self.gix().head_id().ok().map(gix::Id::detach)
@@ -76,29 +83,13 @@ impl Repo {
 
     pub fn refs(&self) -> Result<Refs> {
         let repo = self.gix();
-        let head = repo.head().map_err(read)?;
-        let name = head
-            .referent_name()
-            .map(|name| name.shorten().to_str_lossy().into_owned());
-        let id = if head.is_unborn() {
-            None
-        } else {
-            Some(repo.head_id().map_err(read)?.detach())
-        };
-        let head = match (name, id) {
-            (Some(name), Some(id)) => Head::Branch { name, id },
-            (None, Some(id)) => Head::Detached { id },
-            (name, None) => Head::Unborn {
-                name: name.unwrap_or_default(),
-            },
-        };
-
         let mut refs = Refs {
-            head,
+            head: head(&repo)?,
             branches: Vec::new(),
             remotes: Vec::new(),
             tags: Vec::new(),
             stashes: self.stashes()?,
+            worktrees: worktrees(&repo),
         };
         let platform = repo.references().map_err(read)?;
         for reference in platform.local_branches().map_err(read)? {
@@ -233,8 +224,7 @@ impl Repo {
 
     /// Runs `operation`. Ask [`Repo::risks`] first, and never run two at the same time.
     pub fn perform(&self, operation: &Operation) -> Result<Outcome> {
-        // It moves no name of the user, only those of the server.
-        if *operation == Operation::Fetch {
+        if operation.only_fetches() {
             for command in operation.commands()? {
                 command.run(&self.root())?;
             }
@@ -256,9 +246,43 @@ impl Repo {
                 true,
             )?));
         }
-        let commands = operation.commands()?;
+        let commands = match operation {
+            Operation::Judge { commit, verdict } => vec![self.judge(*commit, *verdict)],
+            operation => operation.commands()?,
+        };
+        if was_paused && matches!(operation, Operation::AddTo { .. }) {
+            // The commit made on the way would end the merge.
+            return Err(Error::Unfinished);
+        }
         let before = self.moment(was_paused || operation.touches_files())?;
+        let mut line = Vec::new();
+        let mut kept = None;
         match operation {
+            Operation::AddTo { commit, base, .. } => {
+                line = self.line_from(*commit)?;
+                let repo = self.gix();
+                let commit = repo.find_commit(*commit).map_err(read)?;
+                let parents: Vec<_> = commit.parent_ids().map(gix::Id::detach).collect();
+                if parents.len() > 1 {
+                    return Err(Error::HasMerges);
+                }
+                if parents.first() != base.as_ref() {
+                    return Err(Error::Outdated);
+                }
+            }
+            Operation::RemoveWorktree { path } => {
+                let mut known = before.refs.worktrees.iter();
+                let known = known.find(|one| one.path.to_string_lossy() == *path);
+                let Some(known) = known else {
+                    return Err(Error::Outdated);
+                };
+                if known.is_current {
+                    return Err(Error::InsideWorktree);
+                }
+                if !known.is_missing {
+                    kept = Self::discover(&known.path)?.moment(true)?.state;
+                }
+            }
             Operation::Rearrange { plan, .. } => self.write_plan(plan)?,
             Operation::Settle {
                 path,
@@ -288,15 +312,30 @@ impl Repo {
             ),
             finishes: goes_on || matches!(operation, Operation::Commit { .. }),
             server: Vec::new(),
+            has_worktrees: operation.is_about_worktrees(),
+            kept,
         };
+        if let (Operation::StartBisect { .. }, true) = (operation, self.bisect()?.is_some()) {
+            return Err(Error::Unfinished);
+        }
         let is_deep = was_paused || !operation.only_commits();
         // Staging comes first here. Without the commit it was not asked for.
         let staged = match operation {
-            Operation::Commit { all: true, .. } => self.index_tree()?,
+            Operation::Commit { all: true, .. } | Operation::AddTo { .. } => self.index_tree()?,
             _ => None,
         };
+        let last = commands.len().saturating_sub(1);
         for (ix, command) in commands.into_iter().enumerate() {
-            let mut result = command.run(&self.root());
+            if let (true, Operation::AddTo { .. }) = (ix == last, operation) {
+                self.plan_addition(&line)?;
+            }
+            let mut result = match operation {
+                // Files that are staged as deleted are nothing `git add` can find.
+                Operation::AddTo {
+                    paths: Some(paths), ..
+                } if ix == 0 => self.add_all(paths, "--all").map(|()| Vec::new()),
+                _ => command.run(&self.root()),
+            };
             // What was staged does not fit into this index any more. The files still may.
             if let (Err(Error::Command { .. }), Operation::ApplyStash { index, drop, .. }) =
                 (&result, operation)
@@ -314,7 +353,16 @@ impl Repo {
                             .extend(self.pushed(remote, &said, &before.refs.remotes));
                     }
                 }
+                // Git complains when nothing is left that could be tried, but it has listened.
+                Err(Error::Command { .. })
+                    if matches!(operation, Operation::Judge { .. })
+                        && self.bisect()?.is_some_and(|bisect| bisect.is_stuck()) => {}
                 Err(Error::Command { said, command }) => {
+                    if matches!(operation, Operation::StartBisect { .. })
+                        && self.bisect()?.is_some()
+                    {
+                        GitCommand::new(["bisect", "reset"]).run(&self.root())?;
+                    }
                     let is_waiting = self.progress().is_some()
                         && (!was_paused || goes_on && self.has_conflicts()?);
                     // A stash that does not fit leaves conflicts without a state of its own.
@@ -326,8 +374,18 @@ impl Repo {
                     }
                     let error = Error::Command { said, command };
                     if let Some(staged) = staged {
+                        if let Some(head) = before.refs.head.id()
+                            && self.head_id() != Some(head)
+                        {
+                            GitCommand::new(["reset", "--quiet", "--soft"])
+                                .arg(head.to_string())
+                                .run(&self.root())?;
+                        }
                         self.read_tree(staged)?;
-                    } else if ix > 0
+                    } else if (ix > 0
+                        || operation.is_about_worktrees()
+                        // The answer counts, even when the next commit cannot be checked out.
+                        || matches!(operation, Operation::Judge { .. }))
                         && let Some(step) = self.step(operation.title(), kind, before, is_deep)?
                     {
                         return Ok(Outcome::Failed { error, step });
@@ -336,6 +394,9 @@ impl Repo {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if *operation == Operation::Abort(Progress::Rebase) {
+            self.take_addition_back()?;
         }
         let step = self.step(operation.title(), kind, before, is_deep)?;
         Ok(Outcome::Done(step))
@@ -457,6 +518,14 @@ impl Repo {
         Ok(base.map(gix::Id::detach))
     }
 
+    /// The commit with this name, which may be shortened. `None` when it is not here.
+    pub fn commit_named(&self, name: &str) -> Option<ObjectId> {
+        let is_name = name.len() >= 7 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let repo = self.gix();
+        let id = is_name.then(|| repo.rev_parse_single(name).ok())??;
+        Some(id.object().ok()?.try_into_commit().ok()?.id)
+    }
+
     /// Names and addresses of the servers. One with several addresses is known by its first.
     pub fn remotes(&self) -> Result<Vec<(String, String)>> {
         let command = GitCommand::new(["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
@@ -511,5 +580,57 @@ impl Repo {
             .arg(into.to_string_lossy())
             .run(parent)?;
         Self::discover(into)
+    }
+}
+
+fn head(repo: &gix::Repository) -> Result<Head> {
+    let head = repo.head().map_err(read)?;
+    let name = head
+        .referent_name()
+        .map(|name| name.shorten().to_str_lossy().into_owned());
+    let id = if head.is_unborn() {
+        None
+    } else {
+        Some(repo.head_id().map_err(read)?.detach())
+    };
+    Ok(match (name, id) {
+        (Some(name), Some(id)) => Head::Branch { name, id },
+        (None, Some(id)) => Head::Detached { id },
+        (name, None) => Head::Unborn {
+            name: name.unwrap_or_default(),
+        },
+    })
+}
+
+/// One that cannot be read is left out: it must not keep the others from being used.
+fn worktrees(repo: &gix::Repository) -> Vec<Worktree> {
+    if !repo.common_dir().join("worktrees").is_dir() {
+        return Vec::new();
+    }
+    let Ok(all) = repo.worktrees_including_main() else {
+        return Vec::new();
+    };
+    let here = std::path::absolute(repo.git_dir()).ok();
+    let all: Vec<_> = all
+        .enumerate()
+        .filter_map(|(ix, one)| {
+            let one = one.ok()?;
+            // A bare repository has no files of its own.
+            let path = one.workdir()?;
+            // With the slashes of this computer.
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            Some(Worktree {
+                is_current: std::path::absolute(one.git_dir()).ok() == here,
+                is_main: ix == 0,
+                is_missing: !path.is_dir(),
+                head: head(&one).ok()?,
+                path,
+            })
+        })
+        .collect();
+    if all.len() > 1 || all.iter().any(|one| !one.is_current) {
+        all
+    } else {
+        Vec::new()
     }
 }

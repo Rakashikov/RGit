@@ -27,6 +27,7 @@ use rgit::{
     },
     commands::{self, End},
     diff::FileView,
+    discussion::About,
     files::{Part, Showing},
     history::Selection,
     motion::Motion,
@@ -34,13 +35,16 @@ use rgit::{
     rail::Screen,
     repository::{LabelKind, Repository},
     search::Mode,
-    session,
+    session::{self, Account},
     summary::Period,
     theme,
     update::{self, State},
     workspace::Workspace,
 };
-use rgit_core::{Change, Choice, GitCommand, Operation, ResetMode, Side};
+use rgit_core::{
+    Change, Choice, Comparison, GitCommand, ObjectId, Operation, ResetMode, Side, WorktreeFrom,
+};
+use rgit_hosting::{Checks, Place, Remark, Request, Review, Service, Thread};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -2272,4 +2276,586 @@ async fn a_conflict_is_foretold(cx: &mut TestAppContext) {
     );
     assert_eq!(clashes("main", cx), ["first"]);
     assert_eq!(clashes("side", cx), [""; 0]);
+}
+
+/// A server that Grace has pushed a change of the first file to.
+fn with_a_colleague() -> tempfile::TempDir {
+    let dir = repository();
+    git(dir.path(), ["switch", "--detach", "HEAD"]);
+    std::fs::write(dir.path().join("first"), "theirs").unwrap();
+    git(
+        dir.path(),
+        [
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@example.com",
+            "commit",
+            "-am",
+            "better first",
+        ],
+    );
+    git(
+        dir.path(),
+        ["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    git(dir.path(), ["switch", "main"]);
+    std::fs::write(dir.path().join("first"), "ours").unwrap();
+    std::fs::write(dir.path().join("second"), "ours, too").unwrap();
+    dir
+}
+
+#[gpui_kit::test]
+async fn the_work_of_a_colleague_is_told_before_the_commit(cx: &mut TestAppContext) {
+    let f = Fixture::open(with_a_colleague(), cx).await;
+    f.dispatch(GoToChanges, cx);
+    let theirs = f.git(["rev-parse", "origin/topic"]);
+    let theirs: rgit_core::ObjectId = theirs.parse().unwrap();
+    cx.update(|cx| {
+        let repository = f.repository(cx);
+        let [overlap] = repository.overlaps("first") else {
+            panic!("{:?}", repository.overlaps("first"));
+        };
+        assert_eq!(overlap.branch, "origin/topic");
+        assert_eq!(overlap.touch.author, "Grace");
+        assert!(overlap.is_same_lines);
+        assert!(repository.overlaps("second").is_empty());
+    });
+    let mark = |file: &str, window: &Window| {
+        let ids =
+            ["others ", "others unstaged"].map(|list| SharedString::from(format!("{list}{file}")));
+        ids.into_iter()
+            .find(|id| window.try_find(id.clone()).is_some())
+    };
+    f.in_window(cx, |window, cx| {
+        assert_eq!(mark("second", window), None);
+        window.click(mark("first", window).unwrap(), cx);
+    });
+    cx.update(|cx| {
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(
+            matches!(selected, Some(Selection::Commit { id, .. }) if id == theirs),
+            "{selected:?}"
+        );
+    });
+
+    // Taken over: there is nothing to say any more.
+    f.git(["restore", "--source=origin/topic", "first"]);
+    f.dispatch(actions::Refresh, cx);
+    cx.update(|cx| assert!(f.repository(cx).overlaps("first").is_empty()));
+}
+
+#[gpui_kit::test]
+async fn files_are_dropped_on_an_earlier_commit(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("first"), "first, corrected").unwrap();
+    std::fs::write(dir.path().join("second"), "not yet").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.separate_changes = false));
+    f.dispatch(GoToChanges, cx);
+    let first = f.git(["rev-parse", "HEAD~1"]);
+    f.in_window(cx, |window, cx| {
+        let from = window.find("first").bounds().center();
+        let to = window.find(SharedString::from(first)).bounds().center();
+        window.drag(from, to, cx);
+    });
+    assert_eq!(f.git(["show", "HEAD~1:first"]), "first, corrected");
+    assert_eq!(f.git(["log", "--format=%s"]), "second\nfirst");
+    assert_eq!(f.git(["status", "--porcelain"]), "M second");
+    f.dispatch(Undo, cx);
+    assert_eq!(f.git(["show", "HEAD~1:first"]), "first");
+    assert_eq!(f.git(["diff", "--name-only"]), "first\nsecond");
+}
+
+#[gpui_kit::test]
+async fn the_commit_for_a_change_is_chosen_from_a_list(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("first"), "first, corrected").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::Ask(actions::Question::AddTo { paths: None }), cx);
+    // The one that has changed the file comes first.
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.press("enter", cx);
+    });
+    assert_eq!(f.git(["show", "HEAD~1:first"]), "first, corrected");
+    assert_eq!(f.git(["status", "--porcelain"]), "");
+    // Without changes there is nothing to ask.
+    f.dispatch(actions::Ask(actions::Question::AddTo { paths: None }), cx);
+    f.in_window(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
+async fn a_branch_opens_in_a_worktree_of_its_own(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let beside = tempfile::tempdir().unwrap();
+    let place = beside.path().join("there");
+    f.dispatch(
+        actions::Ask(actions::Question::NewWorktree {
+            branch: Some("side".into()),
+            from: WorktreeFrom::Existing,
+        }),
+        cx,
+    );
+    f.in_window(cx, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input(&place.to_string_lossy(), cx);
+        window.press("enter", cx);
+    });
+    let tabs = |cx: &mut TestAppContext| cx.update(|cx| f.view.read(cx).len());
+    assert_eq!(tabs(cx), 2);
+    let branch = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let refs = f.repository(cx).refs().unwrap();
+            refs.head.branch().unwrap().to_owned()
+        })
+    };
+    assert_eq!(branch(cx), "side");
+    f.dispatch(actions::PreviousTab, cx);
+    f.dispatch(actions::Refresh, cx);
+    assert_eq!(branch(cx), "main");
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("elsewhere side").is_some());
+        assert!(window.try_find("Worktrees:there side").is_some());
+    });
+
+    let path = cx.update(|cx| {
+        let refs = f.repository(cx).refs().unwrap();
+        refs.elsewhere("side").unwrap().path.clone()
+    });
+    f.dispatch(
+        Perform(Operation::RemoveWorktree {
+            path: path.to_string_lossy().into_owned(),
+        }),
+        cx,
+    );
+    assert!(!place.exists());
+    assert_eq!(tabs(cx), 1);
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("elsewhere side").is_none());
+    });
+    f.dispatch(Undo, cx);
+    assert!(place.join("first").exists());
+
+    // Taking back the way it came closes its tab, too.
+    f.dispatch(actions::OpenPath(place.clone()), cx);
+    assert_eq!(tabs(cx), 2);
+    f.dispatch(actions::PreviousTab, cx);
+    f.dispatch(Undo, cx);
+    assert!(!place.exists());
+    assert_eq!(tabs(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn the_palette_runs_what_was_chosen(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(actions::ShowPalette, cx);
+    f.in_window(cx, |window, cx| window.input("Summary of", cx));
+    f.in_window(cx, |window, cx| window.press("enter", cx));
+    f.in_window(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(f.project(cx).screen(), Screen::Summary);
+    });
+}
+
+#[gpui_kit::test]
+async fn a_broken_commit_is_searched_for_in_the_graph(cx: &mut TestAppContext) {
+    let dir = repository();
+    for number in 0..6 {
+        let name = format!("c{number}");
+        std::fs::write(dir.path().join(&name), &name).unwrap();
+        git(dir.path(), ["add", "."]);
+        git(dir.path(), ["commit", "-m", &name]);
+    }
+    let f = Fixture::open(dir, cx).await;
+    let id = |name: &str| -> rgit_core::ObjectId { f.git(["rev-parse", name]).parse().unwrap() };
+    let (working, broken, guilty) = (id("main~6"), id("main"), id("main~3"));
+    f.dispatch(Perform(Operation::StartBisect { working, broken }), cx);
+    for _ in 0..4 {
+        let is_found = cx.update(|cx| f.repository(cx).bisect().unwrap().found().is_some());
+        if is_found {
+            break;
+        }
+        // The commit that is asked about is the one on the screen.
+        let head = f.git(["rev-parse", "HEAD"]);
+        cx.update(|cx| {
+            let selected = f.project(cx).history().read(cx).selected();
+            assert!(
+                matches!(selected, Some(Selection::Commit { id, .. }) if *id.to_string() == *head),
+                "{selected:?}"
+            );
+        });
+        let is_broken = f.git(["ls-files", "c2"]) == "c2";
+        f.in_window(cx, |window, cx| {
+            window.click(if is_broken { "broken" } else { "works" }, cx);
+        });
+    }
+    cx.update(|cx| {
+        assert_eq!(f.repository(cx).bisect().unwrap().found(), Some(guilty));
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(matches!(selected, Some(Selection::Commit { id, .. }) if id == guilty));
+    });
+    f.in_window(cx, |window, cx| window.click("end bisect", cx));
+    assert_eq!(f.git(["branch", "--show-current"]), "main");
+    cx.update(|cx| assert!(f.repository(cx).bisect().is_none()));
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("bisect").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_search_goes_on_once_the_changes_are_out_of_the_way(cx: &mut TestAppContext) {
+    let dir = repository();
+    for number in 0..6 {
+        let name = format!("c{number}");
+        std::fs::write(dir.path().join(&name), &name).unwrap();
+        git(dir.path(), ["add", "."]);
+        git(dir.path(), ["commit", "-m", &name]);
+    }
+    let f = Fixture::open(dir, cx).await;
+    let id = |name: &str| -> rgit_core::ObjectId { f.git(["rev-parse", name]).parse().unwrap() };
+    let (working, broken) = (id("main~6"), id("main"));
+    f.dispatch(Perform(Operation::StartBisect { working, broken }), cx);
+    let head = f.git(["rev-parse", "HEAD"]);
+    let newest = f.git(["log", "-1", "--format=%s"]);
+    std::fs::write(f.dir.path().join(newest), "changed").unwrap();
+    f.in_window(cx, |window, cx| window.click("broken", cx));
+    assert_eq!(f.git(["rev-parse", "HEAD"]), head);
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("broken").is_none());
+        assert!(window.try_find("stash for bisect").is_some());
+    });
+    f.git(["stash"]);
+    f.dispatch(actions::Refresh, cx);
+    f.in_window(cx, |window, cx| window.click("go on", cx));
+    assert_ne!(f.git(["rev-parse", "HEAD"]), head);
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("broken").is_some());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_function_tells_how_it_has_changed(cx: &mut TestAppContext) {
+    let dir = repository();
+    for (text, name) in [
+        ("fn one() {\n    1\n}\n\nfn two() {\n    2\n}\n", "both"),
+        ("fn one() {\n    1\n}\n\nfn two() {\n    3\n}\n", "only two"),
+        ("fn one() {\n    4\n}\n\nfn two() {\n    3\n}\n", "only one"),
+    ] {
+        std::fs::write(dir.path().join("a.rs"), text).unwrap();
+        git(dir.path(), ["add", "."]);
+        git(dir.path(), ["commit", "-m", name]);
+    }
+    let f = Fixture::open(dir, cx).await;
+    let head = f.git(["rev-parse", "HEAD"]);
+    f.dispatch(
+        Browse {
+            commit: Some(head.parse().unwrap()),
+            path: "a.rs".into(),
+        },
+        cx,
+    );
+    let viewer = cx.update(|cx| f.project(cx).explorer().read(cx).viewer().clone());
+    cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.tell(6..=6, cx)));
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(viewer.read(cx).told(), Some((Some("two"), 2))));
+    // A click leads to the file in that commit.
+    let then = f.git(["rev-parse", "HEAD~1"]);
+    f.in_window(cx, |window, cx| {
+        window.click(SharedString::from(format!("told {then}")), cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(viewer.read(cx).told(), None);
+        assert_eq!(viewer.read(cx).view(), FileView::Content);
+        let commit = f.project(cx).explorer().read(cx).commit().unwrap();
+        assert_eq!(commit.to_string(), then);
+    });
+}
+
+#[gpui_kit::test]
+async fn submodules_open_in_a_tab_and_are_updated(cx: &mut TestAppContext) {
+    let library = repository();
+    let dir = repository();
+    let from = library.path().to_string_lossy().into_owned();
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "--"];
+    let add = GitCommand::new(add).arg(from).arg("lib");
+    add.run(dir.path()).unwrap();
+    git(dir.path(), ["commit", "-m", "library"]);
+    git(&dir.path().join("lib"), ["checkout", "HEAD~1"]);
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| assert!(f.repository(cx).modules()[0].is_moved()));
+    let update = Operation::UpdateModules {
+        paths: vec!["lib".into()],
+    };
+    f.dispatch(Perform(update), cx);
+    cx.update(|cx| assert!(!f.repository(cx).modules()[0].is_moved()));
+    f.in_window(cx, |window, cx| window.double_click("Submodules:lib", cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(f.repository(cx).name(), "lib"));
+}
+
+#[gpui_kit::test]
+async fn the_files_follow_the_mouse_through_time(cx: &mut TestAppContext) {
+    let dir = repository();
+    for number in 0..6 {
+        let name = format!("c{number}");
+        std::fs::write(dir.path().join(&name), &name).unwrap();
+        git(dir.path(), ["add", "."]);
+        git(dir.path(), ["commit", "-m", &name]);
+    }
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(ToggleExplorer, cx);
+    let (first, last) = (f.git(["rev-parse", "main~7"]), f.git(["rev-parse", "main"]));
+    let shown = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let explorer = f.project(cx).explorer().read(cx);
+            let rows = explorer.rows().len();
+            (explorer.commit().unwrap().to_string(), rows)
+        })
+    };
+    assert_eq!(shown(cx), (last.clone(), 8));
+    f.in_window(cx, |window, cx| {
+        let strip = window.find("timeline").bounds();
+        let y = strip.center().y;
+        let from = point(strip.right() - px(2.), y);
+        window.drag(from, point(strip.left() + px(2.), y), cx);
+    });
+    assert_eq!(shown(cx), (first.clone(), 1));
+    // The graph on the other page has come along.
+    cx.update(|cx| {
+        let selected = f.project(cx).history().read(cx).selected();
+        assert!(
+            matches!(selected, Some(Selection::Commit { row: 7, .. })),
+            "{selected:?}"
+        );
+    });
+    f.in_window(cx, |window, cx| window.click("play history", cx));
+    cx.update(|cx| assert!(f.project(cx).explorer().read(cx).is_playing()));
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+    assert_eq!(shown(cx), (last, 8));
+    cx.update(|cx| assert!(!f.project(cx).explorer().read(cx).is_playing()));
+}
+
+#[gpui_kit::test]
+async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
+    let dir = repository();
+    let write = |text: &str| std::fs::write(dir.path().join("a.txt"), text).unwrap();
+    let id = || git(dir.path(), ["rev-parse", "HEAD"]).parse::<ObjectId>();
+    write("one\ntwo\nthree\n");
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "before"]);
+    let base = id().unwrap();
+    write("one\n2\nthree\n");
+    git(dir.path(), ["commit", "-am", "after"]);
+    let head = id().unwrap();
+    let f = Fixture::open(dir, cx).await;
+
+    let request = Request {
+        number: 7,
+        title: "Digits".into(),
+        author: "bob".into(),
+        from: "digits".into(),
+        into: "main".into(),
+        head: head.to_string(),
+        page: String::new(),
+        is_draft: false,
+    };
+    let place = |old, new| Place {
+        path: "a.txt".into(),
+        from: None,
+        old,
+        new,
+    };
+    let thread = |id: &str, place: Option<Place>, texts: &[&str]| Thread {
+        id: id.into(),
+        place,
+        is_resolved: false,
+        key: Some(format!("key {id}")),
+        can_reply: true,
+        remarks: texts
+            .iter()
+            .map(|text| Remark {
+                author: "ada".into(),
+                text: (*text).into(),
+                time: 0,
+            })
+            .collect(),
+    };
+    let about = About {
+        project: rgit_hosting::Project {
+            service: Service::GitHub,
+            host: "test".into(),
+            path: "ada/engine".into(),
+        },
+        account: Account {
+            service: Service::GitHub,
+            host: "test".into(),
+            organisation: None,
+            name: "eve".into(),
+            has_token: false,
+        },
+        request: request.clone(),
+        comparison: Comparison::Between(base, head),
+    };
+    let discussion = cx.update(|cx| f.project(cx).discussion().clone());
+    let files = cx.update(|cx| f.project(cx).files().clone());
+    cx.update(|cx| {
+        discussion.update(cx, |discussion, cx| discussion.begin(about, cx));
+        let showing = Showing::Request {
+            request: Box::new(request),
+            checks: Checks::None,
+            base,
+            head,
+            words: ("pull request", "GitHub"),
+        };
+        files.update(cx, |files, cx| files.show(showing, cx));
+    });
+    cx.run_until_parked();
+    let talk = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).diff().read(cx).talk());
+    assert!(talk(cx).is_empty());
+
+    let review = Review {
+        threads: vec![
+            thread(
+                "1",
+                Some(place(Some(2), None)),
+                &["Why?", "Because\nof that"],
+            ),
+            thread("2", Some(place(None, Some(2))), &["Better"]),
+            thread("3", Some(place(None, None)), &["Gone"]),
+            thread("4", None, &["Nice"]),
+            // Its line is not among the changes.
+            thread("5", Some(place(None, Some(900))), &["Far away"]),
+        ],
+        approved_by: vec!["eve".into()],
+        refused_by: Vec::new(),
+    };
+    cx.update(|cx| {
+        discussion.update(cx, |discussion, cx| discussion.arrived(Ok(review), cx));
+    });
+    cx.run_until_parked();
+    let all = ["Why?", "Because", "of that", "Better", "Far away"];
+    assert_eq!(talk(cx), all);
+    // Side by side they are the same.
+    cx.update(|cx| session::update(cx, |session| session.settings.split_diff = true));
+    cx.run_until_parked();
+    assert_eq!(talk(cx), all);
+
+    // Every way to say something leads to a form, and nothing is sent without words.
+    let answer = actions::Say(actions::Saying::Answer("4".into()));
+    for button in [
+        Some("comment"),
+        Some("request changes"),
+        Some("reply 1"),
+        None,
+    ] {
+        match button {
+            Some(button) => f.in_window(cx, |window, cx| window.click(button, cx)),
+            None => f.dispatch(answer.clone(), cx),
+        }
+        cx.run_until_parked();
+        f.in_window(cx, |window, cx| {
+            assert!(window.has_active_dialog(cx), "{button:?}");
+            window.click("submit", cx);
+            assert!(window.has_active_dialog(cx), "{button:?}");
+            window.click("cancel", cx);
+        });
+        cx.run_until_parked();
+    }
+
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("settle 1").is_some());
+    });
+
+    // Another commit has no remarks, and nobody can add any.
+    cx.update(|cx| files.update(cx, |files, cx| files.show(Showing::Commit(head), cx)));
+    cx.run_until_parked();
+    assert!(talk(cx).is_empty());
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("comment").is_none())
+    });
+}
+
+#[gpui_kit::test]
+async fn an_account_is_connected_in_two_steps(cx: &mut TestAppContext) {
+    let dir = repository();
+    git(
+        dir.path(),
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://127.0.0.1:1/ada/engine.git",
+        ],
+    );
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::ConnectAccount, cx);
+    // The server of the open repository is offered first, and its address is filled in.
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("submit").is_none());
+        window.click("where it lives", cx);
+    });
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("submit").is_some());
+        assert!(window.try_find("create token").is_none());
+        window.click("submit", cx);
+    });
+    // Nobody answers there: it is said in the dialog, which stays as it is.
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("connect note").is_some());
+        window.click("back", cx);
+    });
+
+    // Without what the service needs nothing is asked, and the dialog says what is missing.
+    for (card, takes_token) in [
+        ("GitHub", false),
+        ("GitLab", true),
+        ("Bitbucket", true),
+        ("Azure DevOps", false),
+        ("Codeberg", true),
+        ("Forgejo", true),
+        ("Another server", false),
+    ] {
+        f.in_window(cx, |window, cx| window.click(card, cx));
+        f.in_window(cx, |window, cx| {
+            assert_eq!(
+                window.try_find("create token").is_some(),
+                takes_token,
+                "{card}"
+            );
+            assert!(window.try_find("connect note").is_none(), "{card}");
+            // This one is ready as it is, and would ask Git.
+            if card != "GitHub" {
+                window.click("submit", cx);
+            }
+        });
+        f.in_window(cx, |window, cx| {
+            let says = window.try_find("connect note").is_some();
+            assert_eq!(says, card != "GitHub", "{card}");
+            assert!(window.has_active_dialog(cx));
+            window.click("back", cx);
+        });
+    }
+
+    // Once there is an account for the server, it is not offered any more.
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.accounts.push(Account {
+                service: Service::Forgejo,
+                host: "127.0.0.1:1".into(),
+                organisation: None,
+                name: "ada".into(),
+                has_token: true,
+            });
+        });
+    });
+    f.in_window(cx, |window, cx| window.click("cancel", cx));
+    f.dispatch(actions::ConnectAccount, cx);
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("GitHub").is_some());
+        assert!(window.try_find("where it lives").is_none());
+    });
 }

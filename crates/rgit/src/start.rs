@@ -30,6 +30,7 @@ use crate::{
     hosting, motion,
     panorama::{self, Look, Mode, View},
     repository::{self, Repository, Summary, folder_name},
+    services,
     session::{self, Account, Recent},
     theme, time,
 };
@@ -149,10 +150,17 @@ impl Start {
     fn render_sources(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let tab = |label: SharedString, source: Option<Account>| {
             let is_active = self.source == source;
+            let color = cx.theme().foreground;
+            let sign = source.as_ref().map(|account| {
+                let service = Some(account.service);
+                services::sign(service, &account.host, theme::SMALL_SIGN, color)
+            });
             controls::tool(SharedString::from(format!("source {label}")))
                 .h(theme::ICON_BUTTON)
                 .when(is_active, |button| button.bg(cx.theme().list_active))
-                .label(label)
+                .accessibility_label(label.clone())
+                .children(sign)
+                .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.show_source(source.clone(), cx);
                 }))
@@ -162,13 +170,11 @@ impl Start {
             .flex_wrap()
             .gap_1()
             .child(tab("On this computer".into(), None))
-            .children(
-                accounts.map(|account| tab(account.host.clone().into(), Some(account.clone()))),
-            )
+            .children(accounts.map(|account| tab(services::label(account), Some(account.clone()))))
             .child(
                 controls::icon("connect")
                     .icon(IconName::Plus)
-                    .tooltip("Connect GitHub, GitLab or Gitea")
+                    .tooltip("Connect GitHub, GitLab or another service")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(ConnectAccount), cx);
                     }),

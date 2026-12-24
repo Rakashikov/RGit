@@ -12,7 +12,7 @@ rgit-core    Repo, Operation, Risk, Step, Journal  what can be done to a reposit
 rgit-graph   Layout, Rows                          where commits and lines are
 rgit-symbols Symbols, Outline                      what a name in the code stands for
 
-rgit-hosting Service, Client                       GitHub, GitLab and others; only rgit uses it
+rgit-hosting Service, Client, Review               GitHub, GitLab and others; only rgit uses it
 rgit-update  Updater, Note, Ready                  new versions of RGit itself; only rgit uses it
 ```
 
@@ -150,6 +150,45 @@ does not grow. `Repository` tries the tips of all branches with the current one,
 there. An answer belongs to two commits and stays right as long as both are the same: another commit on the current branch
 drops all of them. It needs Git 2.40. An older one means no marks and no message.
 
+## Colleagues at the same place
+
+`Repo::overlaps` compares the uncommitted files with what other branches have done since they left the current one. It sees
+only what was fetched, commits of the last 90 days, and no renames. `Repository` asks again when a branch or a file has
+moved, never while the user waits.
+
+## Changes for an older commit
+
+`Operation::AddTo` takes files out of the working tree into any commit of the current branch and builds the commits after it
+anew. The files on the disk do not change. When a later commit changes the same lines, nothing happens at all.
+
+## The search for a broken commit
+
+`Repo::bisect` reads the notes of `git bisect`, so a search that was begun in a terminal goes on in RGit. The notes and
+`refs/bisect` belong to a `Moment`: every answer is a step that can be undone, also one after which Git could not check out
+the next commit. The words of the search may be others than `good` and `bad`; `Repo::judge` uses those it was begun with.
+
+## A function through time
+
+`Repo::story` finds the function around a line with `rgit-symbols` and asks `git log -L` for its lines. The view gets whole
+versions with their diffs, one list, and nothing is read while it scrolls.
+
+## Submodules and large files
+
+A submodule is a repository of its own and opens in a tab. The outer one knows only its commit. Undo does not reach into it,
+so commits that would be left behind there are a `Risk`. For Git LFS the engine reads the pointers: a diff tells two sizes
+instead of three lines nobody understands.
+
+## A pull request, from the service to the lines
+
+`Client::review` gives threads that look the same for all services: a `Place`, and remarks. A place without a line belongs to
+an older version. `Discussion` holds them for the request on the screen and reads them again every minute. `DiffView` weaves
+them into its rows, a row for every line of a remark, because all rows of the list are equally high. When remarks arrive, the
+scroll position moves by the rows above it, so the code stays where it is. Whether a thread is resolved GitHub only tells
+through GraphQL. A token that may not use it still gets the remarks.
+
+`Say` is the only way to write. A remark and an approval belong to the commit that was looked at: what was pushed since is
+not approved unseen. A text that was refused comes back into its form.
+
 ## A conflict, from Git to the result
 
 `Repo::conflicts` reads the file Git left on disk as parts: agreed lines, and conflicts with the
@@ -181,7 +220,7 @@ Decisions of a file wait while another one is on the screen, for as long as the 
 | Something to read | A method of `Repo` that returns plain data, and a test on a real repository |
 | A command without a change | An action in `rgit/src/actions.rs`, with shortcut and menu entry |
 | A panel | A module in `rgit` that observes `Repository`. It keeps only view state: selection, scroll, collapsed sections |
-| A service such as GitHub | `rgit-hosting`. It must not be needed to open a repository |
+| A service such as GitHub | `rgit-hosting`, in a file of its own when it speaks its own language, like `azure.rs`. Its card is in `connect.rs`, its sign in `services.rs`. It must not be needed to open a repository |
 | Motion | The curves and clocks in `rgit/src/motion.rs`. A view stops asking for frames when nothing moves |
 | A light for something that was done | A `Cue` in `rgit/src/effects.rs`, played where the event arrives |
 | A button, a field, a tab | `rgit/src/controls.rs`, so that sizes agree everywhere |

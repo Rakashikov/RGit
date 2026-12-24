@@ -8,12 +8,16 @@ use crate::{
     Error, GitCommand, Operation, Planned, PlannedAction, Repo, Result, StageLines, Step,
     diff::Working,
     error::read,
+    ignore,
     journal::{Files, Trees},
+    large,
     operation::{PLAN, restore},
 };
 
 /// A file with nothing in it: what a new file is compared with.
 const NO_MODE: &str = "100644";
+/// Where the commit of [`Operation::AddTo`] is noted while it finds its place.
+const ADDED: &str = "rgit/added";
 
 impl Repo {
     /// The index as a tree. `None` while it has conflicts: then there is no such tree.
@@ -43,9 +47,7 @@ impl Repo {
                     _ => return Ok(None),
                 };
                 let root = self.root();
-                GitCommand::literal(["add", "--all"])
-                    .paths(&self.existing(&paths)?)
-                    .run(&root)?;
+                self.add_all(&paths, "--all")?;
                 let saved = self.index_tree()?;
                 // `restore` wants every path to exist on one of the two sides. A file that was
                 // staged as new and then deleted is on neither, and is already gone.
@@ -79,6 +81,39 @@ impl Repo {
                     trees: Trees { before, after },
                 });
             }
+            Operation::Ignore { .. } | Operation::TrackLarge { .. } => {
+                let paths = vec![match operation {
+                    Operation::Ignore { .. } => ignore::FILE.to_owned(),
+                    _ => large::ATTRIBUTES.to_owned(),
+                }];
+                // Through the index the undo gets to know both versions. It stays as it was.
+                let saved = if before.is_some() {
+                    self.add_all(&paths, "--force")?;
+                    self.index_tree()?
+                } else {
+                    None
+                };
+                let written = match operation {
+                    Operation::Ignore { patterns } => self.ignore(patterns),
+                    operation => operation.commands().and_then(|commands| {
+                        commands
+                            .iter()
+                            .try_for_each(|command| command.run(&self.root()).map(drop))
+                    }),
+                };
+                if let Some(before) = before {
+                    if written.is_ok() {
+                        self.add_all(&paths, "--force")?;
+                    }
+                    files = saved.zip(self.index_tree()?).map(|(before, after)| Files {
+                        paths: paths.clone(),
+                        found: paths,
+                        trees: Trees { before, after },
+                    });
+                    self.read_tree(before)?;
+                }
+                written?;
+            }
             operation => {
                 for command in operation.commands()? {
                     command.run(&self.root())?;
@@ -96,6 +131,7 @@ impl Repo {
         if self.index_tree()? != Some(trees.after) {
             return Err(Error::Outdated);
         }
+        let index = trees.after;
         let root = self.root();
         if let Some(Files {
             paths,
@@ -104,11 +140,9 @@ impl Repo {
         }) = files
         {
             // Includes what was edited since, so the comparison below notices it.
-            GitCommand::literal(["add", "--all", "--ignore-errors"])
-                .paths(&self.existing(paths)?)
-                .run(&root)?;
+            self.add_all(paths, "--ignore-errors")?;
             if self.index_tree()? != Some(trees.after) {
-                self.read_tree(trees.after)?;
+                self.read_tree(index)?;
                 return Err(Error::Outdated);
             }
             if !found.is_empty() {
@@ -132,6 +166,18 @@ impl Repo {
     fn is_in_tree(&self, tree: &str, path: &str) -> Result<bool> {
         let command = GitCommand::literal(["ls-tree", "-z", tree, "--", path]);
         Ok(!command.run(&self.root())?.is_empty())
+    }
+
+    /// Writes these files as they are on disk into the index.
+    pub(crate) fn add_all(&self, paths: &[String], option: &str) -> Result<()> {
+        let existing = self.existing(paths)?;
+        // Without any path Git would take all files.
+        if !existing.is_empty() {
+            GitCommand::literal(["add", "--all", option])
+                .paths(&existing)
+                .run(&self.root())?;
+        }
+        Ok(())
     }
 
     /// A file that is deleted on disk and in the index is nothing `git add` can find.
@@ -217,6 +263,40 @@ impl Repo {
         GitCommand::new(["update-index", "--add", "-z", "--index-info"])
             .input(format!("{mode} {blob}\t{path}\0"))
             .run(&root)?;
+        Ok(())
+    }
+
+    /// The commit just made goes behind the first one of `line`, as a part of it.
+    pub(crate) fn plan_addition(&self, line: &[(ObjectId, String)]) -> Result<()> {
+        let Some(added) = self.head_id() else {
+            return Err(Error::Outdated);
+        };
+        let keep = |id: &ObjectId| Planned {
+            commit: *id,
+            action: PlannedAction::Keep,
+        };
+        let mut plan: Vec<_> = line.iter().map(|(id, _)| keep(id)).collect();
+        plan.insert(
+            plan.len().min(1),
+            Planned {
+                commit: added,
+                action: PlannedAction::Fixup,
+            },
+        );
+        self.write_plan(&plan)?;
+        std::fs::write(self.gix().git_dir().join(ADDED), added.to_string()).map_err(read)
+    }
+
+    /// After an abort the commit made for the addition is left. Its changes are staged again.
+    pub(crate) fn take_addition_back(&self) -> Result<()> {
+        let note = self.gix().git_dir().join(ADDED);
+        let Ok(added) = std::fs::read(&note) else {
+            return Ok(());
+        };
+        if self.head_id().is_some() && self.head_id() == id(&added) {
+            GitCommand::new(["reset", "--quiet", "--soft", "HEAD~1"]).run(&self.root())?;
+        }
+        let _ = std::fs::remove_file(note);
         Ok(())
     }
 

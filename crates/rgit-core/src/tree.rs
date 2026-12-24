@@ -6,6 +6,7 @@ use crate::{
     FileVersion, GitCommand, Repo, Result,
     diff::{MAX_FILE, display, is_binary},
     error::read,
+    large::Pointer,
 };
 
 /// Bigger pictures are not shown.
@@ -152,6 +153,8 @@ impl Tree {
 pub struct FileContent {
     /// In bytes.
     pub size: u64,
+    /// Git LFS keeps it.
+    pub is_large: bool,
     pub body: FileBody,
 }
 
@@ -163,6 +166,8 @@ pub enum FileBody {
     TooBig,
     Link(String),
     Module(ObjectId),
+    /// It is in Git LFS and was not downloaded.
+    NotHere,
     /// There is no such file.
     Missing,
 }
@@ -190,12 +195,14 @@ impl Repo {
         let Some((id, kind)) = find(&repo, path, at)? else {
             return Ok(FileContent {
                 size: 0,
+                is_large: false,
                 body: FileBody::Missing,
             });
         };
         if kind == NodeKind::Module {
             return Ok(FileContent {
                 size: 0,
+                is_large: false,
                 body: FileBody::Module(id),
             });
         }
@@ -203,11 +210,33 @@ impl Repo {
         if size > if is_picture { MAX_PICTURE } else { MAX_FILE } {
             return Ok(FileContent {
                 size,
+                is_large: false,
                 body: FileBody::TooBig,
             });
         }
         let mut object = repo.find_object(id).map_err(read)?;
-        let data = std::mem::take(&mut object.data);
+        let mut data = std::mem::take(&mut object.data);
+        let pointer = Pointer::may_be(size)
+            .then(|| Pointer::parse(&data))
+            .flatten();
+        let size = pointer.as_ref().map_or(size, |pointer| pointer.size);
+        if let Some(pointer) = &pointer {
+            let limit = if is_picture { MAX_PICTURE } else { MAX_FILE };
+            match self.large_file(pointer, limit) {
+                Some(content) => data = content,
+                None => {
+                    return Ok(FileContent {
+                        size,
+                        is_large: true,
+                        body: if size > limit {
+                            FileBody::TooBig
+                        } else {
+                            FileBody::NotHere
+                        },
+                    });
+                }
+            }
+        }
         let body = if kind == NodeKind::Link {
             FileBody::Link(data.to_str_lossy().into_owned())
         } else if is_binary(&data) {
@@ -218,15 +247,23 @@ impl Repo {
             let lines = lines.map(|line| display(line.strip_suffix(b"\n").unwrap_or(line)));
             FileBody::Text(lines.collect())
         };
-        Ok(FileContent { size, body })
+        Ok(FileContent {
+            size,
+            is_large: pointer.is_some(),
+            body,
+        })
     }
 
     /// How big files are, in bytes.
     pub fn file_sizes(&self, files: &[ObjectId]) -> HashMap<ObjectId, u64> {
         let repo = self.gix();
         let sizes = files.iter().filter_map(|id| {
-            let header = repo.find_header(*id).ok()?;
-            Some((*id, header.size()))
+            let size = repo.find_header(*id).ok()?.size();
+            // Files in Git LFS are as big as they are, not as what stands for them.
+            let pointer = Pointer::may_be(size)
+                .then(|| Pointer::parse(&repo.find_object(*id).ok()?.data))
+                .flatten();
+            Some((*id, pointer.map_or(size, |pointer| pointer.size)))
         });
         sizes.collect()
     }
@@ -307,6 +344,17 @@ fn find(repo: &gix::Repository, path: &str, at: ObjectId) -> Result<Option<(Obje
     Ok(entry
         .map(|entry| (entry.object_id(), kind_of(entry.mode().kind())))
         .filter(|(_, kind)| *kind != NodeKind::Folder))
+}
+
+/// The content of a file in a commit. `None` when there is none, or it is no file.
+pub(crate) fn blob_at(repo: &gix::Repository, at: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
+    match find(repo, path, at)? {
+        Some((id, NodeKind::File)) => {
+            let mut blob = repo.find_blob(id).map_err(read)?;
+            Ok(Some(blob.take_data()))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn kind_of(kind: EntryKind) -> NodeKind {

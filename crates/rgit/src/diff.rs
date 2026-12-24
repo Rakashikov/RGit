@@ -3,7 +3,7 @@
 use std::{
     cell::Cell as Shared,
     collections::HashSet,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -20,7 +20,7 @@ use gpui_kit::{
     assets::IconName,
     combine_highlights,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         checkbox::Checkbox,
         h_flex,
         menu::ContextMenuExt as _,
@@ -43,6 +43,7 @@ use crate::{
         SelectNext, SelectPrevious, ToggleFile, ToggleSpaces,
     },
     controls::{self, OnPick},
+    discussion::Discussion,
     explorer,
     files::{header, render_counts, selected},
     graph,
@@ -61,8 +62,12 @@ const FLASH: Duration = Duration::from_millis(620);
 const ENTERING: usize = 34;
 
 mod links;
+mod story;
+mod talk;
 
 use links::{Code, Links};
+use story::Story;
+use talk::{Talk, Threads};
 
 pub struct DiffView {
     repository: Entity<Repository>,
@@ -76,6 +81,8 @@ pub struct DiffView {
     /// The file whose lines are on the screen: the next one may still be on its way.
     drawn: Option<String>,
     view: FileView,
+    /// Lines whose function is told about, instead of the whole file.
+    passage: Option<RangeInclusive<u32>>,
     /// The view comes from the file before, nobody has asked for it here.
     is_carried: bool,
     content: Content,
@@ -98,6 +105,10 @@ pub struct DiffView {
     /// Lines of the whole file that its commit has written.
     added: Rc<HashSet<u32>>,
     links: Links,
+    discussion: Option<Entity<Discussion>>,
+    discussing: Option<Subscription>,
+    /// A thread to go to once its file is there.
+    wanted: Option<String>,
     _subscription: Subscription,
 }
 
@@ -150,6 +161,7 @@ enum Content {
     Diff(Rc<Prepared>),
     Blame(Rc<Vec<BlameLine>>),
     History(Rc<Vec<FileVersion>>),
+    Story(Rc<Story>),
 }
 
 /// A whole file.
@@ -157,6 +169,8 @@ struct Text {
     lines: Vec<Box<str>>,
     widest: usize,
     size: u64,
+    /// Git LFS keeps it.
+    is_large: bool,
     language: Option<Language>,
 }
 
@@ -227,6 +241,8 @@ impl ScrollbarHandle for Aside {
 /// A diff as a flat list of rows.
 struct Prepared {
     diff: FileDiff,
+    /// What is said about the file. Some of it may have no line here.
+    threads: Threads,
     rows: Vec<Row>,
     /// The row with the longest text, which decides how far one can scroll to the side.
     widest: usize,
@@ -241,6 +257,7 @@ enum Row {
     Hunk(usize),
     One(Cell),
     Two(Option<Cell>, Option<Cell>),
+    Talk(Talk),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +285,7 @@ impl Marked {
 }
 
 impl Prepared {
-    fn new(diff: FileDiff, path: &str, is_split: bool) -> Self {
+    fn new(diff: FileDiff, path: &str, is_split: bool, threads: Threads) -> Self {
         let mut rows = Vec::new();
         for (hunk, lines) in diff.hunks.iter().map(|hunk| &hunk.lines).enumerate() {
             rows.push(Row::Hunk(hunk));
@@ -331,7 +348,11 @@ impl Prepared {
                 at = added.end;
             }
         }
+        let rows = talk::weave(rows, &threads, |cell| {
+            diff.hunks.get(cell.hunk)?.lines.get(cell.line).cloned()
+        });
         let mut this = Self {
+            threads,
             language: Language::of(path),
             widest: 0,
             is_split,
@@ -420,7 +441,7 @@ impl DiffView {
                 && old.is_split != is_split
             {
                 let path = this.drawn.as_deref().unwrap_or_default();
-                let prepared = Prepared::new(old.diff.clone(), path, is_split);
+                let prepared = Prepared::new(old.diff.clone(), path, is_split, old.threads.clone());
                 this.content = Content::Diff(Rc::new(prepared));
                 this.to_line_start();
                 // The rows are others now.
@@ -440,6 +461,7 @@ impl DiffView {
             target: None,
             drawn: None,
             view: FileView::Diff,
+            passage: None,
             shown: None,
             starts_over: false,
             is_alone: false,
@@ -458,6 +480,9 @@ impl DiffView {
             hides_spaces: session::settings(cx).hides_spaces,
             added: Rc::default(),
             links: Links::default(),
+            discussion: None,
+            discussing: None,
+            wanted: None,
             _subscription: subscription,
         }
     }
@@ -563,6 +588,9 @@ impl DiffView {
         self.is_new |= !self.is_browsing && comparison(&self.target) != comparison(&target);
         self.target = target;
         if !is_same {
+            if self.passage.take().is_some() && self.is_browsing {
+                self.view = FileView::Content;
+            }
             self.marked = None;
         }
         self.read(cx);
@@ -581,7 +609,8 @@ impl DiffView {
         if !self.is_browsing {
             session::update(cx, |session| session.settings.file_view = view);
         }
-        if self.view != view {
+        let was_told = self.passage.take().is_some();
+        if self.view != view || was_told {
             self.view = view;
             self.is_carried = false;
             self.starts_over = true;
@@ -599,7 +628,7 @@ impl DiffView {
             cx.notify();
             return;
         };
-        let view = self.view;
+        let (view, passage) = (self.view, self.passage.clone());
         let at = match target.comparison {
             Comparison::Working => None,
             Comparison::Commit(id) | Comparison::Between(_, id) => Some(id),
@@ -648,7 +677,10 @@ impl DiffView {
                         CONTEXT_LINES,
                     )?),
                     FileView::Blame => Read::Blame(repo.blame(&target.path, at)?),
-                    FileView::History => Read::History(repo.file_history(&target.path, at)?),
+                    FileView::History => match passage {
+                        Some(lines) => Read::Story(repo.story(&target.path, at, lines)?),
+                        None => Read::History(repo.file_history(&target.path, at)?),
+                    },
                 })
             },
             cx,
@@ -739,14 +771,17 @@ impl DiffView {
         if std::mem::take(&mut self.is_new) && motion::is_on(cx) {
             self.appeared = Some(Instant::now());
         }
+        let threads = self.threads(self.target.as_ref(), cx);
         // The same lines: what is marked in them stays marked, and an open list stays open.
         if let Ok(Read::Diff(diff)) = &result
             && self.drawn.as_deref() == Some(path)
             && self.diff() == Some(diff)
+            && matches!(&self.content, Content::Diff(old) if old.threads == threads)
         {
             if !is_same {
                 self.forget_links();
             }
+            self.look_at_wanted();
             return cx.notify();
         }
         self.forget_links();
@@ -755,7 +790,7 @@ impl DiffView {
                 self.marked = None;
                 self.drawn = Some(path.to_owned());
                 let is_split = session::settings(cx).split_diff;
-                Content::Diff(Rc::new(Prepared::new(diff, path, is_split)))
+                Content::Diff(Rc::new(Prepared::new(diff, path, is_split, threads)))
             }
             Ok(Read::Content(content)) => {
                 self.marked = None;
@@ -764,6 +799,7 @@ impl DiffView {
             }
             Ok(Read::Blame(lines)) => Content::Blame(Rc::new(lines)),
             Ok(Read::History(versions)) => Content::History(Rc::new(versions)),
+            Ok(Read::Story(story)) => Content::Story(Rc::new(Story::new(story))),
             Err(error) => {
                 self.failure = Some(error.to_string().into());
                 Content::Empty
@@ -772,6 +808,7 @@ impl DiffView {
         if self.is_browsing {
             self.find_added(cx);
         }
+        self.look_at_wanted();
         self.arrive(cx);
         cx.notify();
     }
@@ -938,7 +975,11 @@ impl DiffView {
                 Content::Text(text) => {
                     let lines = text.lines.len();
                     let word = if lines == 1 { "line" } else { "lines" };
-                    Some(format!("{lines} {word}, {}", explorer::bytes(text.size)))
+                    let place = if text.is_large { ", Git LFS" } else { "" };
+                    Some(format!(
+                        "{lines} {word}, {}{place}",
+                        explorer::bytes(text.size)
+                    ))
                 }
                 Content::Picture(_, size) => Some(explorer::bytes(*size)),
                 Content::Note(_, size) if *size > 0 => Some(explorer::bytes(*size)),
@@ -1070,6 +1111,7 @@ impl DiffView {
                     Row::Hunk(hunk) => {
                         return Some(self.render_hunk(prepared, ix, *hunk, cx).into_any_element());
                     }
+                    Row::Talk(talk) => return self.render_talk(prepared, ix, talk, cx),
                     Row::One(cell) => h_flex()
                         .child(self.render_gutter(prepared, ix, [Some(cell), Some(cell)], cx))
                         .child(self.render_code(prepared, ix, Some(cell), None, cx)),
@@ -1116,6 +1158,7 @@ impl DiffView {
                     }
                 };
                 let (is_working, view) = (self.is_working(), cx.entity());
+                let remark = self.remark_on_row(ix, cx);
                 let (light, aside) = self.entry(ix);
                 let element = element
                     .relative()
@@ -1148,7 +1191,11 @@ impl DiffView {
                         this.drag(ix, event, cx);
                     }))
                     .context_menu(move |menu, _, cx| {
-                        Self::with_links(&view, menu, cx)
+                        Self::with_story(&view, Self::with_links(&view, menu, cx), cx)
+                            .when_some(remark.clone(), |menu, remark| {
+                                menu.menu("Comment on This Line…", Box::new(remark))
+                                    .separator()
+                            })
                             .when(is_working, |menu| {
                                 menu.menu("Include or Exclude Lines", Box::new(ToggleFile))
                                     .separator()
@@ -1292,8 +1339,10 @@ impl DiffView {
                 .children(number.map(|number| number.to_string()))
         };
         let id = if is_split_new { "new" } else { "old" };
+        let id = SharedString::from(format!("gutter {id} {ix}"));
+        let remark = self.remark_on(line, cx);
         h_flex()
-            .id(SharedString::from(format!("gutter {id} {ix}")))
+            .id(id.clone())
             .test_support()
             .flex_none()
             .h_full()
@@ -1308,6 +1357,25 @@ impl DiffView {
             })
             .when(is_changed, |gutter| {
                 gutter.bg(theme::changed(kind == LineKind::Added, false))
+            })
+            .when_some(remark, |gutter, remark| {
+                gutter
+                    .relative()
+                    .group(id.clone())
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_1()
+                            .text_color(colors.link)
+                            .invisible()
+                            .group_hover(id, |sign| sign.visible())
+                            .child(Icon::new(IconName::MessageSquarePlus).small()),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(remark.clone()), cx);
+                    })
             })
             .when(self.can_stage() && is_changed, |gutter| {
                 gutter
@@ -1479,7 +1547,7 @@ impl DiffView {
                     )
                     .children(self.landing_light(ix, cx))
                     .context_menu(move |menu, _, cx| {
-                        Self::with_links(&view, menu, cx)
+                        Self::with_story(&view, Self::with_links(&view, menu, cx), cx)
                             .menu("Copy Lines", Box::new(CopySelection))
                     });
                 Some(row.into_any_element())
@@ -1673,6 +1741,24 @@ impl DiffView {
                 .into_any_element()
             }
             Content::Empty => note("Select a file to see its changes".into()),
+            Content::Diff(prepared) if prepared.diff.large().is_some() => {
+                let bytes = explorer::bytes;
+                note(
+                    match prepared.diff.large() {
+                        Some((Some(old), Some(new))) => {
+                            format!(
+                                "Git LFS keeps this file. It was {} and is now {}",
+                                bytes(old),
+                                bytes(new)
+                            )
+                        }
+                        Some((None, Some(new))) => format!("New in Git LFS, {}", bytes(new)),
+                        Some((Some(old), None)) => format!("Deleted from Git LFS, {}", bytes(old)),
+                        _ => String::new(),
+                    }
+                    .into(),
+                )
+            }
             Content::Diff(prepared) if prepared.diff.is_binary => {
                 note("This file is not text, so there are no lines to compare".into())
             }
@@ -1723,6 +1809,7 @@ impl DiffView {
                 .size_full()
                 .into_any_element()
             }
+            Content::Story(story) => self.render_story(&story.clone(), cx).into_any_element(),
             Content::History(versions) => {
                 let versions = versions.clone();
                 uniform_list(
@@ -1745,6 +1832,7 @@ enum Read {
     Diff(FileDiff),
     Blame(Vec<BlameLine>),
     History(Vec<FileVersion>),
+    Story(rgit_core::Story),
 }
 
 fn whole(content: FileContent, path: &str) -> Content {
@@ -1757,12 +1845,16 @@ fn whole(content: FileContent, path: &str) -> Content {
                 .unwrap_or(0),
             lines,
             size,
+            is_large: content.is_large,
             language: Language::of(path),
         })),
         FileBody::Binary(bytes) => match picture_format(path) {
             Some(format) => Content::Picture(Arc::new(Image::from_bytes(format, bytes)), size),
             None => note("This file is not text. Save it to open it in another program"),
         },
+        FileBody::NotHere => note(
+            "Git LFS keeps this file and it was not downloaded. Repository, Download Large Files gets it",
+        ),
         FileBody::TooBig => {
             note("This file is too big to be shown. Save it to open it in another program")
         }

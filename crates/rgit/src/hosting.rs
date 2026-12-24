@@ -1,4 +1,4 @@
-//! Accounts on GitHub, GitLab and Gitea, and the pull requests of a repository.
+//! Accounts on GitHub, GitLab and the other services, and the pull requests of a repository.
 //!
 //! Nothing here runs until the user has connected an account. Tokens come from Git's credential
 //! helper for every call and are never in a file of RGit.
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task,
 };
-use rgit_hosting::{Checks, Client, Error, Listed, Project, Request};
+use rgit_hosting::{Checks, Client, Error, Listed, Project, Request, Service};
 
 use crate::{
     repository::Repository,
@@ -37,17 +37,74 @@ pub fn project_of(repository: &Repository, cx: &App) -> Option<Project> {
         .find_map(|(_, url)| Project::of_known_remote(url, known))
 }
 
+/// Where the open repository lives, when no account is connected for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    /// `None` when the address does not tell.
+    pub service: Option<Service>,
+    pub host: String,
+    pub organisation: Option<String>,
+}
+
+/// `None` also when RGit could not talk to it anyway.
+pub fn home_of(repository: &Repository, cx: &App) -> Option<Home> {
+    let home = match project_of(repository, cx) {
+        Some(project) => Home {
+            service: Some(project.service),
+            organisation: project.organisation().map(str::to_owned),
+            host: project.host.to_ascii_lowercase(),
+        },
+        None => {
+            let remotes = repository.remotes().iter();
+            let mut hosts = remotes.filter_map(|(_, url)| rgit_hosting::host_of(url));
+            Home {
+                service: None,
+                // Without a dot it is a name that only SSH on this computer understands.
+                host: hosts.find(|host| host.contains('.'))?.to_ascii_lowercase(),
+                organisation: None,
+            }
+        }
+    };
+    let accounts = &session::session(cx).accounts;
+    let is_connected = accounts.iter().any(|account| {
+        let same = |one: &Option<String>, other: &Option<String>| {
+            one.as_ref().map(|name| name.to_lowercase())
+                == other.as_ref().map(|name| name.to_lowercase())
+        };
+        account.host.eq_ignore_ascii_case(&home.host)
+            && same(&account.organisation, &home.organisation)
+    });
+    let speaks = home
+        .service
+        .is_none_or(|service| service.has_api(&home.host));
+    (speaks && !is_connected).then_some(home)
+}
+
+/// What somebody has filled in to connect an account.
+pub struct SignIn {
+    pub service: Service,
+    pub host: String,
+    pub organisation: Option<String>,
+    /// `None` takes the sign-in of Git. For Bitbucket it is `email:token`.
+    pub token: Option<String>,
+}
+
 fn client(account: &Account) -> Result<Client, SharedString> {
     let host = &account.host;
     let token = if account.has_token {
         rgit_core::token(host)
     } else {
-        rgit_core::credential(host, false)
+        rgit_core::credential(host, account.organisation.as_deref(), false)
     };
     let token = token.map_err(|error| error.to_string())?;
     let token = token.ok_or_else(|| format!("Sign in to {host} again: connect the account"))?;
-    Client::new(account.service, host, token)
-        .ok_or_else(|| format!("RGit cannot talk to {} yet", account.service.name()).into())
+    Client::new(
+        account.service,
+        host,
+        account.organisation.as_deref(),
+        &token,
+    )
+    .ok_or_else(|| format!("RGit cannot talk to {} yet", account.service.name()).into())
 }
 
 /// Runs `job` for an account in the background.
@@ -62,27 +119,43 @@ pub fn call<T: Send + 'static>(
     })
 }
 
-/// Signs in with `token`, or without one with the sign-in of Git. That may open a window of the
-/// credential helper.
-pub fn connect(
-    service: rgit_hosting::Service,
-    host: String,
-    token: Option<String>,
-    cx: &App,
-) -> Task<Result<Account, SharedString>> {
+/// Tries a sign-in and keeps its token. The sign-in of Git may open a window of the credential
+/// helper.
+pub fn connect(sign_in: SignIn, cx: &App) -> Task<Result<Account, SharedString>> {
     cx.background_spawn(async move {
+        let SignIn {
+            service,
+            host,
+            organisation,
+            token,
+        } = sign_in;
+        let within = organisation.as_deref();
         let has_token = token.is_some();
         let secret = match token {
             Some(token) => token,
-            None => rgit_core::credential(&host, true)
+            None => rgit_core::credential(&host, within, true)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| {
                     format!("Git has no sign-in for {host}. Paste an access token instead.")
                 })?,
         };
-        let client = Client::new(service, &host, secret.clone())
+        let client = Client::new(service, &host, within, &secret)
             .ok_or_else(|| format!("RGit cannot talk to {} yet", service.name()))?;
         let name = client.account().map_err(|error| match error {
+            Error::NotSignedIn { .. } | Error::Refused { .. }
+                if has_token && service == Service::Azure =>
+            {
+                format!(
+                    "{host} does not take this token for the organisation {}. Check both, and that \
+                     the token is not expired.",
+                    within.unwrap_or_default()
+                )
+            }
+            Error::NotSignedIn { .. } if has_token && service == Service::Bitbucket => {
+                "Bitbucket does not know this email with this token. Take the email of your \
+                 Atlassian account, and a token made with rights."
+                    .to_owned()
+            }
             Error::NotSignedIn { .. } if has_token => {
                 format!("{host} does not know this token. It may be expired, or not fully copied.")
             }
@@ -98,7 +171,11 @@ pub fn connect(
             error => error.to_string(),
         })?;
         if has_token {
-            let kept = rgit_core::keep_token(&host, &name, &secret);
+            let kept = {
+                // It keeps no name with a space, and does not need the right one.
+                let user = name.split_whitespace().collect::<Vec<_>>().join(".");
+                rgit_core::keep_token(&host, &user, &secret)
+            };
             if !kept.map_err(|error| error.to_string())? {
                 return Err(
                     "Git has no credential helper that keeps the token. Install Git \
@@ -110,6 +187,7 @@ pub fn connect(
         Ok(Account {
             service,
             host,
+            organisation,
             name,
             has_token,
         })
@@ -202,7 +280,15 @@ impl Requests {
         let project = self.project.as_ref()?;
         let mut accounts = session::session(cx).accounts.iter();
         accounts
-            .find(|account| account.host.eq_ignore_ascii_case(&project.host))
+            .find(|account| {
+                let is_there = account.host.eq_ignore_ascii_case(&project.host);
+                let organisation = account.organisation.as_deref();
+                is_there
+                    && match (organisation, project.organisation()) {
+                        (Some(one), Some(other)) => one.eq_ignore_ascii_case(other),
+                        _ => true,
+                    }
+            })
             .cloned()
     }
 

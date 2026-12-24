@@ -59,6 +59,11 @@ pub const SETTINGS_NAV_WIDTH: Pixels = px(148.);
 /// What is free on both sides of a name in it.
 pub const NAV_PADDING: Pixels = px(20.);
 pub const SETTING_HEIGHT: Pixels = px(52.);
+/// The dialog to connect an account. All its steps have one height.
+pub const CONNECT_HEIGHT: Pixels = px(352.);
+pub const SERVICE_HEIGHT: Pixels = px(54.);
+pub const SERVICE_ICON: Pixels = px(20.);
+pub const SMALL_SIGN: Pixels = px(14.);
 pub const PREVIEW_HEIGHT: Pixels = px(116.);
 pub const LOGO_SIZE: Pixels = px(18.);
 pub const BIG_LOGO_SIZE: Pixels = px(104.);
@@ -153,6 +158,13 @@ pub const GLOW: f32 = 0.15;
 pub const MAP_WIDTH: Pixels = px(44.);
 pub const MAP_LINE: Pixels = px(2.);
 pub const MAP_LANES: u16 = 7;
+/// The graph below the files: its lanes, the space below the first one, and its dots.
+pub const TIMELINE_LANES: u16 = 5;
+pub const TIMELINE_LANE: Pixels = px(7.);
+pub const TIMELINE_BASE: Pixels = px(15.);
+pub const TIMELINE_DOT: Pixels = px(2.5);
+pub const TIMELINE_MARK: Pixels = px(8.);
+pub const TIMELINE_LABEL: Pixels = px(92.);
 /// Lanes past this one are cut off, so a tangled history leaves room for the messages.
 pub const MAX_LANES: u16 = 14;
 
@@ -194,6 +206,8 @@ pub const AGE_WIDTH: Pixels = px(76.);
 pub const LINE_NUMBER_WIDTH: Pixels = px(44.);
 /// Between the line number and the code: plus, minus or nothing.
 pub const SIGN_WIDTH: Pixels = px(20.);
+/// A remark between the lines.
+pub const TALK_WIDTH: Pixels = px(660.);
 /// Free space behind the longest line.
 pub const CODE_END: Pixels = px(16.);
 /// The place of the bar that scrolls code to the side.

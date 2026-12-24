@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, SharedString, base::GlobalState};
-use rgit_core::{ObjectId, Operation};
+use rgit_core::{ObjectId, Operation, WorktreeFrom};
+use rgit_hosting::Place;
 
 use crate::diff::FileView;
 
@@ -50,6 +51,17 @@ pub enum Question {
     Push {
         branch: Option<String>,
     },
+    /// Which earlier commit these files belong to. `None` for what the next commit would contain.
+    AddTo {
+        paths: Option<Vec<String>>,
+    },
+    /// Which commit still worked, to find the one that broke it.
+    Bisect,
+    /// Where the second folder goes. The branch has no name yet when it is a new one.
+    NewWorktree {
+        branch: Option<String>,
+        from: WorktreeFrom,
+    },
     /// Nothing is missing, but it was easy to do by accident.
     Confirm(Operation),
 }
@@ -84,6 +96,21 @@ pub struct ShowClashes {
     pub id: ObjectId,
     pub name: SharedString,
 }
+
+/// Another folder of this computer, in its file manager.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct RevealFolder(pub PathBuf);
+
+/// Its folder was removed, so nothing can be shown in its tab any more.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct CloseFolder(pub PathBuf);
+
+/// Goes to a commit in the history.
+#[derive(Clone, Copy, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct RevealCommit(pub ObjectId);
 
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
@@ -185,6 +212,24 @@ pub enum RequestStep {
     CheckOut,
     Merge,
     Close,
+}
+
+/// Says something about the pull request on the screen.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct Say(pub Saying);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saying {
+    /// About a line, or about the whole request.
+    Remark(Option<Place>),
+    /// In the thread with this id.
+    Answer(String),
+    /// Resolves the thread with this id, or opens it again.
+    Settle(String, bool),
+    Approve,
+    /// Something has to change first.
+    Refuse,
 }
 
 /// Clones from this address, once the user has said where to.
@@ -293,6 +338,7 @@ gpui_kit::actions!(
         ToggleSplit,
         /// Lines that differ only in spaces count as changes, or not.
         ToggleSpaces,
+        ToggleTimeline,
         /// Uncommitted changes on a page of their own, or below the graph.
         ToggleSeparateChanges,
         /// To the definition of the word under the mouse. Ctrl and a click do the same.
@@ -594,6 +640,7 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Terminal", ToggleTerminal),
             MenuItem::action("Branches Panel", ToggleSidebar),
             MenuItem::action("File Layers", ToggleLayers),
+            MenuItem::action("Time Machine", ToggleTimeline),
             MenuItem::action("Diff in Two Columns", ToggleSplit),
             MenuItem::action("Hide or Show Changes of Spaces", ToggleSpaces),
             MenuItem::action("Local Changes on Their Own Page", ToggleSeparateChanges),
@@ -622,6 +669,12 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("Add Remote…", AddRemote),
             MenuItem::action("Open in Browser", OpenOnline),
             line(),
+            MenuItem::action(
+                "Update Submodules",
+                Perform(Operation::UpdateModules { paths: Vec::new() }),
+            ),
+            MenuItem::action("Download Large Files (LFS)", Perform(Operation::PullLarge)),
+            line(),
             MenuItem::action("Command History", ShowLog),
             MenuItem::action("Refresh", Refresh),
         ]),
@@ -632,6 +685,8 @@ fn menus() -> [Menu; 7] {
         Menu::new("Commit").items([
             MenuItem::action("Commit", Commit),
             MenuItem::action("Commit and Push", CommitAndPush),
+            line(),
+            MenuItem::action("Find What Broke It…", Ask(Question::Bisect)),
         ]),
         Menu::new("Help").items([
             MenuItem::action("Keyboard Shortcuts", ShowShortcuts),

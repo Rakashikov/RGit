@@ -9,6 +9,7 @@
 //! The reasoning is in `docs/architecture.md`.
 
 mod aligned;
+mod bisect;
 mod command;
 mod conflict;
 mod content;
@@ -19,10 +20,15 @@ mod error;
 mod forecast;
 mod hex;
 mod history;
+mod ignore;
 mod index;
 mod journal;
+mod large;
+mod modules;
 mod navigate;
 mod operation;
+mod overlap;
+mod passage;
 mod refs;
 mod repo;
 mod risk;
@@ -40,6 +46,7 @@ pub fn local_offset() -> i32 {
 }
 
 pub use aligned::{Aligned, Numbered};
+pub use bisect::{Bisect, Verdict};
 pub use command::{GitCommand, Stop};
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};
 pub use content::{Content, Contents};
@@ -50,10 +57,16 @@ pub use error::{Error, Result};
 pub use forecast::{Clash, Forecast, Touch};
 pub use gix::ObjectId;
 pub use history::{Commit, PAGE_ROWS, Page};
+pub use ignore::pattern_for;
 pub use journal::{Journal, Step};
+pub use modules::Module;
 pub use navigate::{Index, Look, Meaning, Target, Version};
-pub use operation::{Operation, Planned, PlannedAction, Progress, ResetMode, StageLines};
-pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream};
+pub use operation::{
+    Operation, Planned, PlannedAction, Progress, ResetMode, StageLines, WorktreeFrom,
+};
+pub use overlap::Overlap;
+pub use passage::Story;
+pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream, Worktree};
 pub use repo::{Divergence, Outcome, Repo};
 pub use rgit_symbols::Kind;
 pub use risk::Risk;

@@ -114,6 +114,38 @@ the place in Files, Back leads to where the search was opened. The end of the wi
 A warning sign and the number of files at the right of a branch, nothing for all others. The hint names the files. A click
 shows them with the last commit of both sides, and only there is a button to merge.
 
+## Colleagues
+
+Two people at the right of a file: grey when somebody has changed other lines of it, yellow when it was the same lines. The
+hint says who, where and when.
+
+## The search for a broken commit
+
+A bar above the graph asks one question, "Does c7c3f9c work?", with its answers beside it. Commits that are not suspected any
+more fade, and the line below the bar gets shorter with every answer. Verdicts are chips in the row: green, red, grey. When uncommitted changes keep
+Git from going on, the bar says so and offers "Stash" and "Go On" in place of the question.
+
+## Time machine
+
+A line with a dot for every commit, below the files. The handle follows the mouse at once, the tree comes after it: rows slide
+to their new places, new ones are green, changed ones light up and go out. Play walks to the newest commit. Yellow marks are
+commits that have changed the open file.
+
+## Connecting an account
+
+Two steps in one dialog of one height. First where the repositories live: a card for each service, and above them the
+server of the open repository, if it has no account yet. Then how to sign in, with only the fields this service needs,
+the rights a token has to have, and a button to the page that makes one. What goes wrong is said above the buttons, and
+everything typed stays. Signs of services are in one colour, like all icons (`services.rs`).
+
+## Pull requests
+
+What the request is stands above the files, what people say about it below them, never more than two fifths of the panel, and four
+files always stay in sight.
+"Approve" is the one button with the accent. A thread hangs below its line with an edge in the accent, or grey when it is
+resolved. "Reply" and "Resolve" stand at its end. A thread whose line is not among the changes comes after the last of them and
+names its line. Over a line number a sign for a new remark appears, and nothing moves.
+
 ## Terminal
 
 ``Ctrl+` ``, or the button in the status bar. Below everything, in all tabs at the same height. A command and its output

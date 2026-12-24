@@ -58,6 +58,9 @@ pub struct Session {
 pub struct Account {
     pub service: Service,
     pub host: String,
+    /// Only on Azure, where everything belongs to one.
+    #[serde(default)]
+    pub organisation: Option<String>,
     pub name: String,
     /// It signs in with a token given to RGit, not with the sign-in of Git.
     #[serde(default)]
@@ -96,6 +99,8 @@ pub struct Settings {
     /// The terminal is open, in all tabs.
     #[serde(deserialize_with = "state::lenient")]
     pub shows_terminal: bool,
+    /// The graph below the files of a commit, to go through time with.
+    pub shows_timeline: bool,
     /// Look for new versions, and install them when RGit is closed.
     pub updates: bool,
     /// How far back the summary of a project goes.
@@ -117,6 +122,7 @@ impl Default for Settings {
             clone_into: None,
             reopens: true,
             shows_terminal: false,
+            shows_timeline: true,
             updates: true,
             summary_period: Period::default(),
             look: Look::default(),

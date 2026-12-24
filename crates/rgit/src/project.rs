@@ -21,26 +21,30 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rgit_core::{
-    Branch, Choice, Error, Head, ObjectId, Operation, Planned, PlannedAction, Side, Step,
+    Branch, Choice, Comparison, Error, FileStatus, Head, ObjectId, Operation, Planned,
+    PlannedAction, Side, Step,
 };
 use rgit_hosting::Request;
 
 use crate::{
     actions::{
-        Ask, Browse, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage, Page, Perform,
-        Pull, Push, PushOptions, PushWithTags, Question, Redo, RedoSteps, RequestStep, ShowClashes,
-        ShowFile, ShowPalette, StashAll, TakeBoth, TakeOurs, TakeTheirs, ToggleOverview, Undo,
-        UndoSteps,
+        Ask, Browse, CloseFolder, Compare, ForcePush, OnRequest, OpenFile, OpenHow, OpenPage,
+        OpenPath, Page, Perform, Pull, Push, PushOptions, PushWithTags, Question, Redo, RedoSteps,
+        RequestStep, Say, Saying, ShowClashes, ShowFile, ShowPalette, StashAll, TakeBoth, TakeOurs,
+        TakeTheirs, ToggleOverview, Undo, UndoSteps,
     },
+    additions,
     clashes::{self, Trial},
     controls,
     dialogs::{self, Answers, Field, Questions},
     diff::{DiffEvent, DiffView, FileView, Target},
+    discussion::{About, Discussion},
     effects::{self, Cue},
     explorer::{Explorer, ExplorerEvent},
     files::{FilePanel, FilesEvent, Showing},
     history::{self, HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
+    hunt,
     merge::{MergeEvent, MergeView},
     motion,
     overview::{Overview, OverviewEvent},
@@ -48,7 +52,7 @@ use crate::{
     rail::{Screen, rail},
     repository::{Repository, RepositoryEvent},
     search::{self, Mode, Search},
-    session,
+    services, session,
     sidebar::{Sidebar, SidebarEvent},
     stage::{Stage, StageEvent},
     state::ProjectState,
@@ -56,10 +60,13 @@ use crate::{
     terminal::{Terminal, TerminalEvent},
     theme, time,
     trail::{Place, Trail},
+    worktrees,
 };
 
 /// How often an open repository looks for changes made elsewhere, while its window is in front.
 const LOOK_AROUND: Duration = Duration::from_secs(4);
+/// Commits that are marked because they have changed the same files.
+const RELATED: usize = 50;
 
 pub struct Project {
     repository: Entity<Repository>,
@@ -71,6 +78,7 @@ pub struct Project {
     search: Option<Entity<Search>>,
     stage: Entity<Stage>,
     requests: Entity<Requests>,
+    discussion: Entity<Discussion>,
     overview: Option<Entity<Overview>>,
     /// Kept when it is closed: what it has counted is good for the next time.
     summary: Option<Entity<Summary>>,
@@ -113,8 +121,13 @@ impl Project {
         let history = cx.new(|cx| HistoryList::new(repository.clone(), window, cx));
         let requests = cx.new(|cx| Requests::new(repository.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), requests.clone(), window, cx));
-        let files = cx.new(|cx| FilePanel::new(repository.clone(), window, cx));
-        let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
+        let discussion = cx.new(|_| Discussion::default());
+        let files = cx.new(|cx| FilePanel::new(repository.clone(), discussion.clone(), window, cx));
+        let diff = cx.new(|cx| {
+            let mut diff = DiffView::new(repository.clone(), cx);
+            diff.discuss(discussion.clone(), cx);
+            diff
+        });
         let merge = cx.new(|cx| MergeView::new(repository.clone(), cx));
         let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
         let terminal = cx.new(|cx| Terminal::new(repository.clone(), window, cx));
@@ -197,6 +210,10 @@ impl Project {
                     this.show_target(target.clone(), window, cx);
                 }
                 FilesEvent::Reveal(id) => this.reveal(*id, window, cx),
+                FilesEvent::Discuss(thread) => {
+                    let thread = thread.clone();
+                    this.diff.update(cx, |diff, cx| diff.look_at(thread, cx));
+                }
                 FilesEvent::Push => this.push(false, window, cx),
             }),
             cx.subscribe_in(&diff, window, |this, _, event, window, cx| match event {
@@ -250,6 +267,7 @@ impl Project {
             search: None,
             stage,
             requests,
+            discussion,
             overview: None,
             summary: None,
             shows_summary: false,
@@ -390,6 +408,10 @@ impl Project {
         &self.files
     }
 
+    pub fn discussion(&self) -> &Entity<Discussion> {
+        &self.discussion
+    }
+
     pub fn diff(&self) -> &Entity<DiffView> {
         &self.diff
     }
@@ -405,6 +427,10 @@ impl Project {
 
     /// Reads again what may have been changed in an editor or a terminal.
     pub fn look_around(&mut self, cx: &mut Context<Self>) {
+        let comparison = self.files.read(cx).showing().comparison();
+        if self.discussion.read(cx).about(comparison).is_some() {
+            self.discussion.update(cx, Discussion::look_around);
+        }
         self.repository.update(cx, |repository, cx| {
             let is_free = !repository.is_reading() && repository.running().is_none();
             if is_free && repository.distrusted().is_none() {
@@ -466,6 +492,16 @@ impl Project {
                     return;
                 }
                 self.light_up(operation, window, cx);
+                match &**operation {
+                    // It was made to work in it.
+                    Operation::AddWorktree { path, .. } => {
+                        window.dispatch_action(Box::new(OpenPath(path.into())), cx);
+                    }
+                    Operation::RemoveWorktree { path } => {
+                        window.dispatch_action(Box::new(CloseFolder(path.into())), cx);
+                    }
+                    _ => {}
+                }
                 let Some(text) = done(operation) else {
                     return;
                 };
@@ -485,6 +521,12 @@ impl Project {
                 } else {
                     note
                 }
+            }
+            RepositoryEvent::FoldersGone(folders) => {
+                for folder in folders {
+                    window.dispatch_action(Box::new(CloseFolder(folder.clone())), cx);
+                }
+                return;
             }
             RepositoryEvent::Paused { title, .. } => {
                 effects::play(Cue::Paused, cx);
@@ -519,6 +561,9 @@ impl Project {
             Operation::Switch { .. }
             | Operation::Track { .. }
             | Operation::Checkout { .. }
+            | Operation::StartBisect { .. }
+            | Operation::Judge { .. }
+            | Operation::EndBisect
             | Operation::Fetch
             | Operation::Pull { .. } => Some(Cue::Turned),
             Operation::Stage { .. }
@@ -532,6 +577,7 @@ impl Project {
             | Operation::DropStash { .. }
             | Operation::DeleteBranch { .. }
             | Operation::DeleteTag { .. }
+            | Operation::RemoveWorktree { .. }
             | Operation::DeleteRemoteBranch { .. } => mouse.map(Cue::Removed),
             _ => None,
         };
@@ -826,6 +872,36 @@ impl Project {
                     cx,
                 );
             }
+            Question::AddTo { paths } => self.ask_commit(paths, window, cx),
+            Question::Bisect => {
+                let repository = self.repository.clone();
+                let is_free = repository.read(cx).progress().is_none();
+                let is_free = is_free && repository.read(cx).bisect().is_none();
+                let was_asked = is_free
+                    && repository.update(cx, |repository, cx| hunt::ask(repository, window, cx));
+                if !was_asked {
+                    let note = if is_free {
+                        "There is no earlier commit to compare with."
+                    } else {
+                        "Finish what Git has begun first."
+                    };
+                    window.push_notification(Notification::warning(note), cx);
+                }
+            }
+            Question::NewWorktree { branch, from } => {
+                let repository = self.repository.read(cx);
+                let read = repository.read(move |repo| repo.main_root(), cx);
+                cx.spawn_in(window, async move |_, cx| {
+                    let main = read.await;
+                    let _ = cx.update(|window, cx| match main {
+                        Ok(main) => worktrees::ask(main, branch, from, run, window, cx),
+                        Err(error) => {
+                            window.push_notification(Notification::error(error.to_string()), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
             Question::Publish => self.publish(window, cx),
             Question::Push { branch } => self.push_options(branch.as_deref(), window, cx),
             Question::NewRequest { branch } => self.new_request(branch, window, cx),
@@ -889,6 +965,47 @@ impl Project {
         }
     }
 
+    /// Lets the user choose the commit that some changes belong to.
+    fn ask_commit(
+        &mut self,
+        paths: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.repository.read(cx);
+        if !repository.can_add() {
+            let note = Notification::warning(if repository.progress().is_some() {
+                "Finish or abort what Git has begun first."
+            } else {
+                "There are no changes that could go into a commit."
+            });
+            return window.push_notification(note, cx);
+        }
+        let paths = paths.or_else(|| repository.next_files());
+        let names = paths.clone().unwrap_or_else(|| {
+            let files = repository.status().files.iter();
+            let staged = files.filter(|file| file.staged.is_some());
+            staged.map(FileStatus::name).collect()
+        });
+        let read = repository.read(move |repo| repo.changed_by(&names, RELATED), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // Without them the list is only longer to look through.
+            let related = read.await.unwrap_or_default().into_iter().collect();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let line: Vec<_> = additions::line(this.repository.read(cx))
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if line.is_empty() {
+                    let note = "The last commit is a merge, which cannot take changes.";
+                    return window.push_notification(Notification::warning(note), cx);
+                }
+                additions::open(&line, &related, &paths, window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Creates an empty repository on a service and pushes the current branch there.
     fn publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let refs = self.repository.read(cx).refs();
@@ -901,7 +1018,7 @@ impl Project {
             return self.ask(&Ask(Question::AddRemote), window, cx);
         }
         let choices = accounts.iter().map(|account| {
-            SharedString::from(format!("{}: {}", account.service.name(), account.name))
+            SharedString::from(format!("{}: {}", services::label(account), account.name))
         });
         let questions = Questions {
             choices: choices.collect(),
@@ -1165,6 +1282,9 @@ impl Project {
             return;
         };
         let words = (project.service.request(), project.service.name());
+        let account = requests
+            .account(cx)
+            .map(|account| (project.clone(), account));
         let checks = requests.checks(&request);
         let into = self.remote_branch(&request.into, cx);
         let refs = self.repository.read(cx).refs();
@@ -1172,18 +1292,40 @@ impl Project {
             let mut remotes = refs.remotes.iter();
             remotes.find(|remote| remote.name == into).map(|r| r.id)
         });
-        let (Some(into), Ok(head)) = (into, request.head.parse::<ObjectId>()) else {
+        let Some(into) = into else {
             let note = Notification::warning("Fetch first: its branches are not known here yet.");
             return window.push_notification(note, cx);
         };
-        let read = self
-            .repository
-            .read(cx)
-            .read(move |repo| repo.merge_base(into, head), cx);
+        let read = self.repository.read(cx).read(
+            {
+                // Bitbucket only tells the beginning of its name.
+                let head = request.head.clone();
+                move |repo| {
+                    let Some(head) = repo.commit_named(&head) else {
+                        return Ok(None);
+                    };
+                    let base = repo.merge_base(into, head)?;
+                    Ok(base.map(|base| (base, head)))
+                }
+            },
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
-            let base = read.await;
-            let _ = this.update_in(cx, |this, window, cx| match base {
-                Ok(Some(base)) => {
+            let found = read.await;
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Ok(Some((base, head))) => {
+                    if let Some((project, account)) = account {
+                        let about = About {
+                            project,
+                            account,
+                            request: request.clone(),
+                            comparison: Comparison::Between(base, head),
+                        };
+                        this.discussion.update(cx, |discussion, cx| {
+                            discussion.begin(about, cx);
+                            discussion.read(cx);
+                        });
+                    }
                     let showing = Showing::Request {
                         request: Box::new(request),
                         checks,
@@ -1198,6 +1340,116 @@ impl Project {
                     Notification::warning("Fetch first: its commits are not on this computer yet."),
                     cx,
                 ),
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the words, and sends them. They come back when the service does not take them.
+    pub fn say(&mut self, Say(saying): &Say, window: &mut Window, cx: &mut Context<Self>) {
+        let comparison = self.files.read(cx).showing().comparison();
+        let discussion = self.discussion.read(cx);
+        let Some(about) = discussion.about(comparison) else {
+            return;
+        };
+        let number = about.request.number;
+        let (title, verb) = match saying {
+            Saying::Approve | Saying::Settle(..) => {
+                if discussion.is_sending() {
+                    return;
+                }
+                return self.send(saying.clone(), window, cx);
+            }
+            Saying::Refuse => (
+                format!("What has to change in #{number}?"),
+                "Request changes",
+            ),
+            Saying::Remark(None) => (format!("Comment on #{number}"), "Comment"),
+            Saying::Remark(Some(place)) => {
+                let name = place.path.rsplit('/').next().unwrap_or(&place.path);
+                let line = place.new.or(place.old).unwrap_or_default();
+                (format!("Comment on line {line} of {name}"), "Comment")
+            }
+            Saying::Answer(id) => {
+                let thread = discussion.thread(id);
+                let last = thread.and_then(|thread| thread.remarks.last());
+                let whom = last.map_or("the remark", |remark| &remark.author);
+                (format!("Reply to {whom}"), "Reply")
+            }
+        };
+        self.ask_for_words(title, verb, saying.clone(), None, window, cx);
+    }
+
+    fn ask_for_words(
+        &mut self,
+        title: String,
+        verb: &'static str,
+        saying: Saying,
+        refused: Option<(String, SharedString)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, problem) = refused.unzip();
+        let hint = "Everybody who can see the request can read it";
+        let questions = Questions {
+            fields: vec![Field::new("Text", hint, text.unwrap_or_default()).long()],
+            problem,
+            ..Questions::default()
+        };
+        let view = cx.entity();
+        dialogs::ask(
+            title.clone(),
+            verb,
+            questions,
+            move |answers, window, cx| {
+                let text = answers.required(0, "Write something first.")?;
+                let (saying, title) = (saying.clone(), title.clone());
+                view.update(cx, |this, cx| {
+                    let sent = this.discussion.update(cx, |discussion, cx| {
+                        discussion.say(&saying, text.clone(), cx)
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = sent.await;
+                        let _ = this.update_in(cx, |this, window, cx| match result {
+                            Ok(()) => {
+                                window.push_notification(Notification::success("Sent"), cx);
+                            }
+                            // Nobody wants to write it again.
+                            Err(problem) if !window.has_active_dialog(cx) => {
+                                let refused = Some((text, problem));
+                                this.ask_for_words(title, verb, saying, refused, window, cx);
+                            }
+                            Err(problem) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                let problem = format!("{problem}. Your text is in the clipboard.");
+                                fail("Could not send it", problem.into(), window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                });
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Sends what needs no words.
+    fn send(&mut self, saying: Saying, window: &mut Window, cx: &mut Context<Self>) {
+        let done = match saying {
+            Saying::Settle(_, true) => "Resolved",
+            Saying::Settle(_, false) => "Opened again",
+            _ => "Approved",
+        };
+        let sent = self.discussion.update(cx, |discussion, cx| {
+            discussion.say(&saying, String::new(), cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = sent.await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(()) => window.push_notification(Notification::success(done), cx),
+                Err(problem) => fail("The service refused", problem, window, cx),
             });
         })
         .detach();
@@ -2014,6 +2266,16 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::Merge { branch } => format!("Merged {branch}"),
         Operation::Rebase { onto } => format!("Rebased onto {onto}"),
         Operation::Rearrange { .. } => "History rewritten".into(),
+        Operation::AddTo { commit, .. } => {
+            format!("Added to {}", commit.to_hex_with_len(7))
+        }
+        Operation::AddWorktree { branch, .. } => format!("Added a worktree for {branch}"),
+        Operation::RemoveWorktree { .. } => "Worktree removed".into(),
+        Operation::Ignore { .. } => "Added to .gitignore".into(),
+        Operation::TrackLarge { pattern, .. } => format!("{pattern} goes into Git LFS"),
+        Operation::PullLarge => "Large files downloaded".into(),
+        Operation::UpdateModules { .. } => "Submodules updated".into(),
+        Operation::EndBisect => "Search ended".into(),
         Operation::DeleteBranch { name } | Operation::DeleteTag { name } => {
             format!("Deleted {name}")
         }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{Operation, Repo, ResetMode, Result};
+use crate::{GitCommand, Head, Operation, Repo, ResetMode, Result};
 
 /// Something an operation would destroy. The user has to agree to it first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +13,12 @@ pub enum Risk {
     DeletesOnServer { branch: String },
     /// Commits that no other name leads to.
     LosesCommits { count: usize },
+    /// Commits that others may have are replaced by new ones.
+    RewritesShared { count: usize },
+    /// Files in a folder that Git ignores. It keeps no copy of them.
+    LosesIgnored { count: usize },
+    /// Commits in submodules that no name leads to.
+    LeavesInModules { count: usize },
     /// Commits on the server that the push replaces.
     OverwritesRemote { count: usize },
 }
@@ -38,6 +44,25 @@ impl fmt::Display for Risk {
             Self::LosesCommits { count } => write!(
                 f,
                 "{count} commit{} will not belong to any branch. Undo brings the name back.",
+                plural(*count)
+            ),
+            Self::RewritesShared { count } => write!(
+                f,
+                "{count} commit{} on the server will differ from yours. The next push has to be \
+                 forced.",
+                plural(*count)
+            ),
+            Self::LosesIgnored { count } => write!(
+                f,
+                "{count} ignored file{} or folder{} in there, such as builds and local settings, \
+                 will be deleted for good.",
+                plural(*count),
+                plural(*count)
+            ),
+            Self::LeavesInModules { count } => write!(
+                f,
+                "{count} commit{} made in submodules will not belong to any branch. Undo does not \
+                 reach into submodules.",
                 plural(*count)
             ),
             Self::OverwritesRemote { count } => write!(
@@ -131,7 +156,44 @@ impl Repo {
                     risks.push(Risk::DiscardsChanges { files });
                 }
             }
+            Operation::AddTo { base, .. } => {
+                let refs = self.refs()?;
+                let on_server = || refs.remotes.iter().map(|branch| branch.id);
+                let all = self.reachable(refs.head.id(), *base)?.len();
+                let own =
+                    self.reachable(refs.head.id(), base.iter().copied().chain(on_server()))?;
+                let count = all - own.len();
+                if count > 0 {
+                    risks.push(Risk::RewritesShared { count });
+                }
+            }
+            Operation::RemoveWorktree { path } => {
+                let refs = self.refs()?;
+                let mut known = refs.worktrees.iter();
+                let known = known.find(|one| one.path.to_string_lossy() == *path);
+                if let Some(known) = known.filter(|one| !one.is_missing) {
+                    let there = Self::discover(&known.path)?;
+                    let files = there.status()?.files.len();
+                    if files > 0 {
+                        risks.push(Risk::DiscardsChanges { files });
+                    }
+                    let count = there.ignored()?;
+                    if count > 0 {
+                        risks.push(Risk::LosesIgnored { count });
+                    }
+                    if let Head::Detached { id } = known.head {
+                        lost_commits(&mut risks, self.reachable([id], refs.tips())?.len());
+                    }
+                }
+            }
+            Operation::UpdateModules { paths } => {
+                let count = self.left_in_modules(paths)?;
+                if count > 0 {
+                    risks.push(Risk::LeavesInModules { count });
+                }
+            }
             Operation::AddRemote { .. }
+            | Operation::AddWorktree { .. }
             | Operation::ApplyStash { .. }
             | Operation::Checkout { .. }
             | Operation::CherryPick { .. }
@@ -140,11 +202,15 @@ impl Repo {
             | Operation::CreateBranch { .. }
             | Operation::CreateTag { .. }
             | Operation::DeleteTag { .. }
+            | Operation::EndBisect
             | Operation::Fetch
+            | Operation::Ignore { .. }
+            | Operation::Judge { .. }
             | Operation::Merge { .. }
             | Operation::Pull { .. }
             | Operation::Push { force: false, .. }
             | Operation::PushTag { .. }
+            | Operation::PullLarge
             | Operation::Rearrange { .. }
             | Operation::Rebase { .. }
             | Operation::RemoveRemote { .. }
@@ -154,13 +220,24 @@ impl Repo {
             | Operation::Skip(_)
             | Operation::Stage { .. }
             | Operation::StageLines(_)
+            | Operation::StartBisect { .. }
             | Operation::Stash { .. }
             | Operation::Switch { .. }
             | Operation::TakeSide { .. }
             | Operation::Track { .. }
+            | Operation::TrackLarge { .. }
             | Operation::Unstage { .. } => {}
         }
         Ok(risks)
+    }
+
+    /// How many files and whole folders Git ignores here.
+    fn ignored(&self) -> Result<usize> {
+        let command = GitCommand::new(["ls-files", "--others", "--ignored", "--directory"]);
+        let output = command
+            .args(["--exclude-standard", "-z"])
+            .run(&self.root())?;
+        Ok(output.iter().filter(|byte| **byte == 0).count())
     }
 }
 

@@ -12,17 +12,17 @@ use std::{
 use gix::ObjectId;
 
 use crate::{
-    Error, GitCommand, Journal, Repo, Result, Stash, Step,
+    Error, GitCommand, Head, Journal, Repo, Result, Stash, Step,
     error::read,
     index::id,
-    journal::{Moment, Pointer, State},
+    journal::{Moment, Place, Pointer, State},
 };
 
 /// Bigger new files are not kept. Reading gigabytes before every reset helps nobody.
 const MAX_NEW_FILE: u64 = 100 << 20;
 
 /// Where Git notes, in its directory, what it has begun and not finished.
-const NOTES: [&str; 13] = [
+const NOTES: [&str; 22] = [
     "MERGE_HEAD",
     "MERGE_MSG",
     "MERGE_MODE",
@@ -36,6 +36,16 @@ const NOTES: [&str; 13] = [
     "rebase-merge",
     "rebase-apply",
     "sequencer",
+    "BISECT_ANCESTORS_OK",
+    "BISECT_EXPECTED_REV",
+    "BISECT_FIRST_PARENT",
+    "BISECT_HEAD",
+    "BISECT_LOG",
+    "BISECT_NAMES",
+    "BISECT_START",
+    "BISECT_TERMS",
+    // Names, but each worktree has its own.
+    "refs/bisect",
 ];
 
 /// An index of our own, so the real one is not touched.
@@ -214,6 +224,12 @@ impl Repo {
         };
         // A server can refuse, so it comes first.
         run(step.server_commands())?;
+        // Before the branches: one that is checked out cannot go.
+        for place in step.worktrees.iter().filter(|one| one.before.is_none()) {
+            if let Some(place) = &place.after {
+                self.remove_worktree(place)?;
+            }
+        }
         match &step.state {
             Some(state) => {
                 self.restore_files(&state.after, &state.before)?;
@@ -223,11 +239,52 @@ impl Repo {
             None => run(step.careful_commands()?)?,
         }
         run(step.remote_commands())?;
+        for place in step.worktrees.iter().filter(|one| one.after.is_none()) {
+            if let Some(place) = &place.before {
+                self.restore_worktree(place)?;
+            }
+        }
         if let Some(stashes) = &step.stashes {
             self.restore_stashes(&stashes.after, &stashes.before)?;
         }
         if let Some(config) = step.config.as_ref().filter(|_| has_config) {
             replace(&repo.common_dir().join("config"), &config.before)?;
+        }
+        Ok(())
+    }
+
+    /// Only when nothing is in there that would be lost, except what the step knows about.
+    fn remove_worktree(&self, place: &Place) -> Result<()> {
+        let command = GitCommand::new(["worktree", "remove"]);
+        let path = Path::new(&place.path);
+        if !path.is_dir() || Self::discover(path)?.status()?.is_clean() {
+            command.arg(&place.path).run(&self.root())?;
+            return Ok(());
+        }
+        let now = Self::discover(path)?.state()?;
+        let is_known = place
+            .state
+            .is_some_and(|known| (known.entries, known.tree) == (now.entries, now.tree));
+        if !is_known {
+            let path = place.path.clone();
+            return Err(Error::WorktreeInUse { path });
+        }
+        command.arg("--force").arg(&place.path).run(&self.root())?;
+        Ok(())
+    }
+
+    fn restore_worktree(&self, place: &Place) -> Result<()> {
+        let command = GitCommand::new(["worktree", "add", "--quiet"]);
+        let command = match &place.head {
+            Head::Branch { name, .. } => command.arg(&place.path).arg(name),
+            Head::Detached { id } => command.arg("--detach").arg(&place.path).arg(id.to_string()),
+            Head::Unborn { name } => command.args(["--orphan", "-b", name, &place.path]),
+        };
+        command.run(&self.root())?;
+        if let Some(then) = &place.state {
+            let there = Self::discover(&place.path)?;
+            there.restore_files(&there.state()?, then)?;
+            there.restore_notes(then.notes)?;
         }
         Ok(())
     }

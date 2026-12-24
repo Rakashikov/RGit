@@ -29,9 +29,18 @@ installed when you close RGit. You can switch this off in the settings.
   to conflicts, even a push. Go back one step or many, also after a restart. Only ignored files and merged pull requests stay as they are.
 - **Conflicts without markers.** Both files side by side, the result below, all at the same place.
   See what each side has changed, take a version, both or single lines, or write your own.
-- **Rewrite history.** Reorder, squash, reword and drop commits.
-- **Look around.** Blame, file history, comparison of commits, and an overview of the whole project.
-- **Browse any commit.** All its files in a tree: search by name, read, compare, blame, and go through time commit by commit.
+- **Colleagues at the same place.** A mark on a changed file tells who else has touched it on another branch, and whether
+  it was the same lines.
+- **Rewrite history.** Reorder, squash, reword and drop commits. Drag changed files onto an older commit to put them into it.
+- **Find what broke it.** RGit offers a commit, you answer "works" or "broken", and the graph fades until one is left.
+- **Several branches at once.** Worktrees open in tabs of their own.
+- **Look around.** Blame, the history of a file or of a single function, comparison of commits, and an overview of the whole
+  project.
+- **Connect your service.** GitHub, GitLab, Bitbucket, Azure DevOps, Codeberg, Gitea, Forgejo, or a server of your own:
+  RGit finds out what runs there.
+- **Review pull requests.** Read and write comments between the lines, reply, resolve, approve or request changes, and merge, without a browser.
+- **Browse any commit.** All its files in a tree: search by name, read, compare, blame.
+- **Time machine.** Drag along the history, or press play, and the files change before your eyes.
 - **Search everything.** Any class, function, file or line of text in any commit, with the code around it at once. `UC` finds
   `UserController`.
 - **Conflicts before the merge.** Branches that would clash with the current one have a mark, and one click shows the files
@@ -43,6 +52,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
+- **Submodules, Git LFS and `.gitignore`.** See which submodule is at another commit, update it, load large files, and ignore
+  a file from its menu.
 - **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
   sign-ins work as in the terminal. The command history
   shows every command RGit has run, also those of the last weeks. A terminal for everything that has
@@ -103,9 +114,13 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 ## Known limits
 
 - The terminal runs Git, not a shell: no pipes, and no commands that ask while they run, like `add -p`.
-- Sign-in and pull requests for GitHub and GitLab are written, but not yet tested with real accounts.
+- Sign-in and pull requests, with their comments, are written for GitHub, GitLab, Bitbucket, Azure DevOps, Gitea and
+  Forgejo with Codeberg, but not yet tested with real accounts. On Gitea and Forgejo threads cannot be marked as
+  resolved from RGit, on GitLab one can approve but not request changes.
+- Updates of submodules and downloads of large files cannot be undone.
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
-- Bitbucket and Azure DevOps only open their pages in the browser.
+- Bitbucket Data Center and Azure DevOps Server only open their pages in the browser. One account for each server, so
+  one organisation on Azure DevOps at a time.
 - macOS and Linux are untested.
 
 ## Working on RGit
@@ -124,7 +139,7 @@ just test    # only the tests
 | `crates/rgit-core` | Reads repositories, changes them and takes changes back |
 | `crates/rgit-graph` | Turns commits into lanes and lines |
 | `crates/rgit-symbols` | Finds what a name in the code stands for |
-| `crates/rgit-hosting` | GitHub, GitLab and other services |
+| `crates/rgit-hosting` | GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo |
 | `crates/rgit-update` | Finds, checks and installs new versions |
 
 Start with [the architecture](docs/architecture.md). [Releasing](docs/releasing.md) tells how a version

@@ -62,53 +62,59 @@ pub struct Listed {
 /// Every call blocks until the service has answered.
 #[derive(Clone)]
 pub struct Client {
-    service: Service,
+    pub(crate) service: Service,
     host: String,
     base: String,
-    token: String,
+    /// What says who we are, as it is sent.
+    sign_in: String,
     agent: Agent,
 }
 
 impl Client {
-    /// `None` when the service has no API this crate speaks.
-    pub fn new(service: Service, host: &str, token: String) -> Option<Self> {
+    /// `None` when RGit does not speak the language of this server. `organisation` is only for
+    /// Azure. The token for Bitbucket is `email:token`.
+    pub fn new(
+        service: Service,
+        host: &str,
+        organisation: Option<&str>,
+        token: &str,
+    ) -> Option<Self> {
+        if !service.has_api(host) {
+            return None;
+        }
         let base = match service {
             Service::GitHub if host == "github.com" => "https://api.github.com".to_owned(),
             Service::GitHub => format!("https://{host}/api/v3"),
             Service::GitLab => format!("https://{host}/api/v4"),
-            Service::Gitea => format!("https://{host}/api/v1"),
-            Service::Bitbucket | Service::Azure => return None,
+            Service::Gitea | Service::Forgejo => format!("https://{host}/api/v1"),
+            Service::Bitbucket => "https://api.bitbucket.org/2.0".to_owned(),
+            Service::Azure => format!("https://{host}/{}", encode(organisation?, false)),
         };
         Some(Self::at(service, host, base, token))
     }
 
     /// With another address than the usual one, like that of a test server.
-    pub fn at(service: Service, host: &str, base: String, token: String) -> Self {
-        // The certificates of the system: an office may have its own.
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .user_agent("RGit")
-            .build()
-            .new_agent();
+    pub fn at(service: Service, host: &str, base: String, token: &str) -> Self {
         Self {
             service,
             host: host.to_owned(),
             base,
-            token,
-            agent,
+            sign_in: sign_in(service, token),
+            agent: agent(Duration::from_secs(30)),
         }
     }
 
     /// The name of the account the token belongs to.
     pub fn account(&self) -> Result<String> {
+        if self.service == Service::Azure {
+            return Ok(self.azure_account()?.1);
+        }
         let user = self.get("/user")?;
-        let name = user.get("login").or_else(|| user.get("username"));
+        let name = if self.service == Service::Bitbucket {
+            user.get("display_name")
+        } else {
+            user.get("login").or_else(|| user.get("username"))
+        };
         name.and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| self.unexpected())
@@ -116,6 +122,11 @@ impl Client {
 
     /// The repositories of the account, the ones used last first.
     pub fn projects(&self) -> Result<Vec<Listed>> {
+        match self.service {
+            Service::Bitbucket => return self.bitbucket_projects(),
+            Service::Azure => return self.azure_projects(),
+            _ => {}
+        }
         let path = match self.service {
             Service::GitLab => {
                 "/projects?membership=true&order_by=last_activity_at&simple=true&per_page=100"
@@ -130,6 +141,11 @@ impl Client {
 
     /// Creates an empty repository in the account.
     pub fn create_project(&self, name: &str, is_private: bool) -> Result<Listed> {
+        match self.service {
+            Service::Bitbucket => return self.bitbucket_create_project(name, is_private),
+            Service::Azure => return self.azure_create_project(name),
+            _ => {}
+        }
         let created = if self.service == Service::GitLab {
             let visibility = if is_private { "private" } else { "public" };
             let body = json!({ "name": name, "path": name, "visibility": visibility });
@@ -143,6 +159,11 @@ impl Client {
 
     /// The open pull requests, newest first.
     pub fn requests(&self, project: &Project) -> Result<Vec<Request>> {
+        match self.service {
+            Service::Bitbucket => return self.bitbucket_requests(project),
+            Service::Azure => return self.azure_requests(project),
+            _ => {}
+        }
         let query = match self.service {
             Service::GitLab => "state=opened&per_page=50",
             Service::GitHub => "state=open&per_page=50",
@@ -165,6 +186,15 @@ impl Client {
         from: &str,
         into: &str,
     ) -> Result<Request> {
+        match self.service {
+            Service::Bitbucket => {
+                return self.bitbucket_create_request(project, title, text, from, into);
+            }
+            Service::Azure => {
+                return self.azure_create_request(project, title, text, from, into);
+            }
+            _ => {}
+        }
         let body = if self.service == Service::GitLab {
             json!({
                 "title": title, "description": text,
@@ -179,10 +209,15 @@ impl Client {
 
     /// Merges only `head`: what was pushed after the user looked is not merged unseen.
     pub fn merge_request(&self, project: &Project, request: &Request) -> Result<()> {
-        let path = format!("{}/{}/merge", self.requests_path(project), request.number);
+        match self.service {
+            Service::Bitbucket => return self.bitbucket_merge(project, request),
+            Service::Azure => return self.azure_merge(project, request),
+            _ => {}
+        }
+        let path = format!("{}/merge", self.request_path(project, request.number));
         let head = &request.head;
         match self.service {
-            Service::Gitea => {
+            Service::Gitea | Service::Forgejo => {
                 let body = json!({ "Do": "merge", "head_commit_id": head });
                 self.send(Method::POST, &path, &body)?
             }
@@ -193,7 +228,12 @@ impl Client {
 
     /// Closes it without merging.
     pub fn close_request(&self, project: &Project, number: u64) -> Result<()> {
-        let path = format!("{}/{number}", self.requests_path(project));
+        let path = self.request_path(project, number);
+        match self.service {
+            Service::Bitbucket => return self.post(&format!("{path}/decline"), &json!({})),
+            Service::Azure => return self.azure_close(project, number),
+            _ => {}
+        }
         if self.service == Service::GitLab {
             self.send(Method::PUT, &path, &json!({ "state_event": "close" }))?;
         } else {
@@ -206,8 +246,10 @@ impl Client {
     pub fn checks(&self, project: &Project, request: &Request) -> Result<Checks> {
         let repo = &project.path;
         match self.service {
+            Service::Bitbucket => self.bitbucket_checks(project, request),
+            Service::Azure => self.azure_checks(project, request),
             Service::GitLab => {
-                let path = format!("{}/{}", self.requests_path(project), request.number);
+                let path = self.request_path(project, request.number);
                 let found = self.get(&path)?;
                 let status = found.pointer("/head_pipeline/status");
                 Ok(status.and_then(Value::as_str).map_or(Checks::None, state))
@@ -234,13 +276,18 @@ impl Client {
         }
     }
 
-    fn requests_path(&self, project: &Project) -> String {
+    pub(crate) fn requests_path(&self, project: &Project) -> String {
         match self.service {
             Service::GitLab => {
                 format!("/projects/{}/merge_requests", encode(&project.path, false))
             }
+            Service::Bitbucket => format!("/repositories/{}/pullrequests", project.path),
             _ => format!("/repos/{}/pulls", project.path),
         }
+    }
+
+    pub(crate) fn request_path(&self, project: &Project, number: u64) -> String {
+        format!("{}/{number}", self.requests_path(project))
     }
 
     fn request(&self, value: &Value) -> Option<Request> {
@@ -273,23 +320,46 @@ impl Client {
         }
     }
 
-    fn get(&self, path: &str) -> Result<Value> {
-        self.call(Method::GET, path, None)
+    pub(crate) fn get(&self, path: &str) -> Result<Value> {
+        self.call(Method::GET, &format!("{}{path}", self.base), None)
     }
 
-    fn send(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
-        self.call(method, path, Some(body))
+    /// Asks GitHub in its second language. Some things it only tells there.
+    pub(crate) fn query(&self, query: &str, variables: &Value) -> Result<Value> {
+        // On a server of its own it stands beside the versions of the other one.
+        let base = self.base.strip_suffix("/v3").unwrap_or(&self.base);
+        let body = serde_json::json!({ "query": query, "variables": variables });
+        let answer = self.call(Method::POST, &format!("{base}/graphql"), Some(&body))?;
+        // A refusal is a success here, too.
+        match answer.pointer("/errors/0/message").and_then(Value::as_str) {
+            Some(said) => Err(Error::Refused { said: said.into() }),
+            None => Ok(answer),
+        }
     }
 
-    fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
+    pub(crate) fn send(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
+        self.call(method, &format!("{}{path}", self.base), Some(body))
+    }
+
+    pub(crate) fn post(&self, path: &str, body: &Value) -> Result<()> {
+        self.send(Method::POST, path, body)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete(&self, path: &str) -> Result<()> {
+        self.call(Method::DELETE, &format!("{}{path}", self.base), None)?;
+        Ok(())
+    }
+
+    fn call(&self, method: Method, address: &str, body: Option<&Value>) -> Result<Value> {
         let unreachable = |source: ureq::Error| Error::Unreachable {
             host: self.host.clone(),
             source: Box::new(source),
         };
         let request = HttpRequest::builder()
             .method(method)
-            .uri(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
+            .uri(address)
+            .header("Authorization", &self.sign_in)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .body(body.map(Value::to_string).unwrap_or_default())
@@ -297,10 +367,10 @@ impl Client {
         let mut response = self.agent.run(request).map_err(unreachable)?;
         let status = response.status();
         let text = response.body_mut().read_to_string().map_err(unreachable)?;
-        if status.as_u16() == 401 {
-            return Err(Error::NotSignedIn {
-                host: self.host.clone(),
-            });
+        // Azure shows its page to sign in instead, and calls that a success.
+        let is_page = self.service == Service::Azure && text.trim_start().starts_with('<');
+        if status.as_u16() == 401 || (status.is_success() && is_page) {
+            return Err(self.not_signed_in());
         }
         let answer: Option<Value> = serde_json::from_str(&text).ok();
         if status.is_success() {
@@ -316,16 +386,112 @@ impl Client {
         })
     }
 
-    fn unexpected(&self) -> Error {
+    pub(crate) fn not_signed_in(&self) -> Error {
+        Error::NotSignedIn {
+            host: self.host.clone(),
+        }
+    }
+
+    pub(crate) fn unexpected(&self) -> Error {
         Error::Unexpected {
             host: self.host.clone(),
         }
     }
 }
 
+fn agent(patience: Duration) -> Agent {
+    // The certificates of the system: an office may have its own.
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(patience))
+        .user_agent("RGit")
+        .build()
+        .new_agent()
+}
+
+/// Finds out what runs on a server, without signing in.
+pub fn detect(host: &str) -> Result<Service> {
+    detect_at(host, &format!("https://{host}"))
+}
+
+/// Like [`detect`], with another address than the usual one.
+pub fn detect_at(host: &str, base: &str) -> Result<Service> {
+    // Forgejo also answers as Gitea, so it comes first.
+    const SIGNS: [(&str, Service); 4] = [
+        ("/api/forgejo/v1/version", Service::Forgejo),
+        ("/api/v1/version", Service::Gitea),
+        ("/api/v4/version", Service::GitLab),
+        ("/api/v3/meta", Service::GitHub),
+    ];
+    // The big ones are known by their names.
+    let named = Service::of_host(host).filter(|service| service.has_api(host));
+    if named.is_some_and(|service| service.usual_host() == Some(host)) {
+        return named.ok_or_else(|| Error::Unexpected { host: host.into() });
+    }
+    let agent = agent(Duration::from_secs(10));
+    for (path, service) in SIGNS {
+        let unreachable = |source: ureq::Error| Error::Unreachable {
+            host: host.to_owned(),
+            source: Box::new(source),
+        };
+        let mut answer = agent
+            .get(format!("{base}{path}"))
+            .call()
+            .map_err(unreachable)?;
+        // A server that wants a sign-in first says so in its own language, too.
+        let knows = matches!(answer.status().as_u16(), 200 | 401 | 403);
+        let text = answer.body_mut().read_to_string().map_err(unreachable)?;
+        let is_json = serde_json::from_str::<Value>(&text).is_ok_and(|value| value.is_object());
+        if knows && is_json {
+            return Ok(service);
+        }
+    }
+    named.ok_or_else(|| Error::Refused {
+        said: format!("RGit does not recognise what runs on {host}. Go back and choose it."),
+    })
+}
+
+fn sign_in(service: Service, token: &str) -> String {
+    match service {
+        // What Git gets from a sign-in in the browser is no token of the service.
+        Service::Azure if !token.starts_with("eyJ") => {
+            format!("Basic {}", base64(&format!(":{token}")))
+        }
+        Service::Bitbucket if token.contains(':') => format!("Basic {}", base64(token)),
+        _ => format!("Bearer {token}"),
+    }
+}
+
+fn base64(text: &str) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for part in text.as_bytes().chunks(3) {
+        let byte = |ix: usize| u32::from(part.get(ix).copied().unwrap_or_default());
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for ix in 0..4 {
+            let letter = LETTERS[(bits >> (18 - 6 * ix) & 63) as usize];
+            encoded.push(if ix <= part.len() {
+                char::from(letter)
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
+}
+
 /// What the service says about its refusal. GitHub hides the useful part in a list.
 fn complaint(answer: &Value) -> Option<String> {
     let detail = answer.pointer("/errors/0/message").and_then(Value::as_str);
+    // Bitbucket packs it once more.
+    if let Some(message) = answer.pointer("/error/message").and_then(Value::as_str) {
+        return Some(message.to_owned());
+    }
     let message = answer.get("message").or_else(|| answer.get("error"))?;
     let message = match message {
         Value::String(text) => text.clone(),
@@ -361,7 +527,7 @@ fn state(word: &str) -> Checks {
     }
 }
 
-fn worse(one: Checks, other: Checks) -> Checks {
+pub(crate) fn worse(one: Checks, other: Checks) -> Checks {
     let rank = |checks| match checks {
         Checks::None => 0,
         Checks::Passed => 1,
@@ -369,4 +535,23 @@ fn worse(one: Checks, other: Checks) -> Checks {
         Checks::Failed => 3,
     };
     if rank(other) > rank(one) { other } else { one }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_service_is_told_who_we_are_in_its_own_way() {
+        for (service, token, expected) in [
+            (Service::GitHub, "a:b", "Bearer a:b"),
+            (Service::Bitbucket, "a@b.c:de", "Basic YUBiLmM6ZGU="),
+            (Service::Bitbucket, "from-git", "Bearer from-git"),
+            (Service::Azure, "abc", "Basic OmFiYw=="),
+            (Service::Azure, "ab", "Basic OmFi"),
+            (Service::Azure, "eyJx", "Bearer eyJx"),
+        ] {
+            assert_eq!(sign_in(service, token), expected);
+        }
+    }
 }

@@ -12,8 +12,8 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement,
-    Pixels, Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels,
+    Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _,
     Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
     canvas,
@@ -29,17 +29,19 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     size, uniform_list,
 };
-use rgit_core::{Commit, ObjectId, Operation, PAGE_ROWS, Page, ResetMode};
+use rgit_core::{Commit, ObjectId, Operation, PAGE_ROWS, Page, ResetMode, Verdict, WorktreeFrom};
 
 use crate::{
     actions::{
         self, Ask, Compare, Copy, GoToChanges, GoToHead, Highlight, LIST, NextOfAuthor, OpenPage,
-        Perform, PreviousOfAuthor, Question, Scope, SelectNext, SelectPrevious, ShowOnly,
+        OpenPath, Perform, PreviousOfAuthor, Question, Scope, SelectNext, SelectPrevious, ShowOnly,
     },
+    additions::{self, DraggedFiles},
     clashes, controls,
     files::{files, header},
     graph::{self, Drift, Look, Uncommitted},
     hosting,
+    hunt::{self, Hunt},
     motion::{self, Charge, Motion, Wave},
     panorama::{self, ListPlace},
     repository::{Label, LabelKind, Repository, RepositoryEvent},
@@ -102,6 +104,7 @@ pub struct HistoryList {
     dimmed: (usize, f32),
     /// The author whose commits stand out.
     spotlight: Spotlight,
+    hunt: Hunt,
     /// Where the mark of the selection comes from, as a list item.
     slide: Option<(f32, Instant)>,
     waves: Vec<(ObjectId, Instant)>,
@@ -183,6 +186,9 @@ impl HistoryList {
                     this.begin(cx);
                 }
                 this.spotlight.read(repository.read(cx).history());
+                if let Some(id) = this.hunt.read(repository.read(cx)) {
+                    this.follow(id, cx);
+                }
                 this.keep_pulse(cx);
                 cx.notify();
             }),
@@ -223,6 +229,7 @@ impl HistoryList {
             highlighted: None,
             dimmed: (0, 0.),
             spotlight: Spotlight::default(),
+            hunt: Hunt::default(),
             slide: None,
             waves: Vec::new(),
             expects_wave: false,
@@ -487,6 +494,7 @@ impl HistoryList {
         let wanted = if self.highlighted.is_some() { 1. } else { 0. };
         let mut goes_on = motion::approach(&mut self.dimmed.1, wanted, passed, 10., cx);
         goes_on |= self.spotlight.animate(passed, cx);
+        goes_on |= self.hunt.animate(passed, cx);
         if self
             .slide
             .is_some_and(|(_, since)| since.elapsed() >= SLIDE)
@@ -606,6 +614,14 @@ impl HistoryList {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.matches = None;
         }
+        self.follow(id, cx);
+    }
+
+    /// Selects a commit if it can be seen.
+    fn follow(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        let Some(row) = self.repository.read(cx).history().row_of(id) else {
+            return;
+        };
         self.selected = Some(Selection::Commit { id, row });
         self.scroll_to_selected(ScrollStrategy::Center, cx);
         self.announce(cx);
@@ -892,6 +908,7 @@ impl HistoryList {
             graph_width += (settling.width - graph_width) * drift.left;
         }
         let now = time::now();
+        let is_paused = repository.progress().is_some();
         let current = repository
             .refs()
             .and_then(|refs| refs.head.branch())
@@ -912,7 +929,10 @@ impl HistoryList {
                 };
                 let selection = Selection::Commit { id: commit.id, row };
                 let is_selected = self.selected == Some(selection);
-                let light = self.spotlight.on(&commit.author);
+                let light = match self.hunt.on(&commit.id) {
+                    Some(part) => Some((false, part)),
+                    None => self.spotlight.on(&commit.author),
+                };
                 // The others step back, but can still be read.
                 let rest = match light {
                     Some((false, part)) => 1. - 0.6 * part,
@@ -932,8 +952,20 @@ impl HistoryList {
                 let id = SharedString::from(commit.id.to_string()).into();
                 let colors = cx.theme();
                 let is_dim = !commit.is_current;
+                let takes_files = additions::can_take(commit) && !is_paused;
+                let taker = commit.clone();
                 let element = self
                     .render_row(id, ix, selection, cx)
+                    // Files from the list of changes become a part of the commit.
+                    .can_drop(move |dragged, _, _| takes_files && dragged.is::<DraggedFiles>())
+                    .drag_over::<DraggedFiles>({
+                        let color = colors.list_active;
+                        move |row, _, _, _| row.bg(color)
+                    })
+                    .on_drop(move |dragged: &DraggedFiles, window, cx| {
+                        let operation = additions::add_to(&taker, Some(dragged.paths.to_vec()));
+                        window.dispatch_action(Box::new(Perform(operation)), cx);
+                    })
                     .relative()
                     .top(theme::row_height() * self.travel(commit.id, row))
                     .opacity(self.presence(commit.id, row))
@@ -949,6 +981,7 @@ impl HistoryList {
                             .overflow_hidden()
                             .child(graph::row(page.clone(), ix_in_page, look)),
                     )
+                    .children(hunt::mark(repository.bisect(), commit.id, cx))
                     .children(render_labels(repository.labels(commit.id), line, cx))
                     .child(
                         div()
@@ -1394,6 +1427,22 @@ fn commit_menu(
     let service = hosting::project_of(repository, cx).map(|project| project.service.name());
     let stash = repository.stashes().iter().find(|stash| stash.id == id);
     let stash = stash.map(|stash| stash.index);
+    let elsewhere = labels
+        .iter()
+        .filter(|label| label.kind == LabelKind::Branch)
+        .filter_map(|label| {
+            Some((
+                label.name.clone(),
+                repository.refs()?.elsewhere(&label.name)?,
+            ))
+        })
+        .map(|(name, there)| (name, there.path.clone()));
+    let elsewhere: HashMap<_, _> = elsewhere.collect();
+    let next_files = repository.next_files();
+    let addition = additions::add_to(commit, next_files.clone());
+    let can_add = repository.can_add() && additions::can_take(commit);
+    let is_hunting = repository.bisect().is_some();
+    let broken = head.filter(|_| is_current && !is_head);
     row.context_menu(move |menu, window, cx| {
         if let Some(index) = stash {
             return sidebar::stash_menu(menu, id, index);
@@ -1404,6 +1453,13 @@ fn commit_menu(
             .iter()
             .filter(|label| label.kind == LabelKind::Branch)
         {
+            if let Some(path) = elsewhere.get(&label.name) {
+                menu = menu.menu(
+                    format!("Open Worktree of {}", label.name),
+                    Box::new(OpenPath(path.clone())),
+                );
+                continue;
+            }
             menu = menu.menu_with_enable(
                 format!("Switch to {}", label.name),
                 Box::new(Perform(Operation::Switch {
@@ -1423,7 +1479,38 @@ fn commit_menu(
                 Box::new(Ask(Question::NewBranch { at: id })),
             )
             .menu("New Tag Here…", Box::new(Ask(Question::NewTag { at: id })))
+            .menu(
+                "New Worktree Here…",
+                Box::new(Ask(Question::NewWorktree {
+                    branch: None,
+                    from: WorktreeFrom::New(id),
+                })),
+            )
             .separator();
+        let menu = if is_hunting {
+            let judge = |verdict| {
+                Box::new(Perform(Operation::Judge {
+                    commit: id,
+                    verdict,
+                }))
+            };
+            menu.menu("Mark as Working", judge(Verdict::Working))
+                .menu("Mark as Broken", judge(Verdict::Broken))
+                .menu("Skip, Cannot Be Tried", judge(Verdict::Unknown))
+                .separator()
+        } else if let Some(broken) = broken {
+            menu.menu_with_enable(
+                "Worked Here: Find What Broke It",
+                Box::new(Perform(Operation::StartBisect {
+                    working: id,
+                    broken,
+                })),
+                !is_paused,
+            )
+            .separator()
+        } else {
+            menu
+        };
         let menu = match current.clone() {
             Some(current) if !is_paused => menu
                 .menu_with_enable(
@@ -1456,6 +1543,16 @@ fn commit_menu(
                     })),
                 )
                 .separator()
+                .menu_with_enable(
+                    match (&next_files, is_published) {
+                        (None, false) => "Add Staged Changes to This",
+                        (None, true) => "Add Staged Changes to This…",
+                        (Some(_), false) => "Add All Changes to This",
+                        (Some(_), true) => "Add All Changes to This…",
+                    },
+                    Box::new(Perform(addition.clone())),
+                    can_add,
+                )
                 .menu_with_enable(
                     if is_published {
                         "Edit Message (Already Pushed)…"
@@ -1563,6 +1660,7 @@ impl Render for HistoryList {
                 }
             }))
             .child(self.render_bar(cx))
+            .children(hunt::bar(&self.hunt, self.repository.read(cx), cx))
             .child(
                 h_flex()
                     .flex_1()

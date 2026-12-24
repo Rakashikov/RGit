@@ -27,6 +27,12 @@ pub enum Error {
     BadPattern(String),
     #[error("these commits contain a merge, so they cannot be rearranged")]
     HasMerges,
+    #[error("finish or abort what Git has begun first")]
+    Unfinished,
+    #[error("this worktree is open here. Remove it from another one")]
+    InsideWorktree,
+    #[error("there is new work in {path}, so this worktree stays")]
+    WorktreeInUse { path: String },
     #[error("the repository has changed since then, so this can no longer be done safely")]
     Outdated,
     #[error("Git has cleaned up what this needs, so it cannot be brought back any more")]

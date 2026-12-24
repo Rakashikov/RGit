@@ -8,17 +8,19 @@ pub enum Service {
     GitLab,
     Bitbucket,
     Azure,
-    /// Also Forgejo and Codeberg: they speak the same language.
     Gitea,
+    /// Also Codeberg. It speaks the language of Gitea.
+    Forgejo,
 }
 
 impl Service {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GitHub,
         Self::GitLab,
         Self::Bitbucket,
         Self::Azure,
         Self::Gitea,
+        Self::Forgejo,
     ];
 
     pub fn name(self) -> &'static str {
@@ -28,6 +30,7 @@ impl Service {
             Self::Bitbucket => "Bitbucket",
             Self::Azure => "Azure DevOps",
             Self::Gitea => "Gitea",
+            Self::Forgejo => "Forgejo",
         }
     }
 
@@ -39,9 +42,25 @@ impl Service {
         }
     }
 
-    /// Whether [`crate::Client`] speaks its language. The others open in the browser.
-    pub fn has_api(self) -> bool {
-        matches!(self, Self::GitHub | Self::GitLab | Self::Gitea)
+    /// The server everybody means by its name. `None` when everybody runs their own.
+    pub fn usual_host(self) -> Option<&'static str> {
+        match self {
+            Self::GitHub => Some("github.com"),
+            Self::GitLab => Some("gitlab.com"),
+            Self::Bitbucket => Some("bitbucket.org"),
+            Self::Azure => Some("dev.azure.com"),
+            Self::Gitea => Some("gitea.com"),
+            Self::Forgejo => None,
+        }
+    }
+
+    /// Whether [`crate::Client`] can talk to this server. Bitbucket and Azure speak another
+    /// language on servers of their own; those open in the browser.
+    pub fn has_api(self, host: &str) -> bool {
+        match self {
+            Self::Bitbucket | Self::Azure => self.usual_host() == Some(host),
+            _ => true,
+        }
     }
 
     /// The page of `host` where an access token is made, filled in where the service can do that.
@@ -53,8 +72,14 @@ impl Service {
             Self::GitLab => Some(format!(
                 "https://{host}/-/user_settings/personal_access_tokens?name=RGit&scopes=api"
             )),
-            Self::Gitea => Some(format!("https://{host}/user/settings/applications")),
-            Self::Bitbucket | Self::Azure => None,
+            Self::Gitea | Self::Forgejo => {
+                Some(format!("https://{host}/user/settings/applications"))
+            }
+            Self::Bitbucket => {
+                Some("https://id.atlassian.com/manage-profile/security/api-tokens".into())
+            }
+            // It belongs to an organisation, which the name of the server does not tell.
+            Self::Azure => None,
         }
     }
 
@@ -70,7 +95,9 @@ impl Service {
             Some(Self::Bitbucket)
         } else if has("dev.azure.com") || has("visualstudio.com") {
             Some(Self::Azure)
-        } else if has("gitea") || has("forgejo") || has("codeberg.org") {
+        } else if has("forgejo") || has("codeberg.org") {
+            Some(Self::Forgejo)
+        } else if has("gitea") {
             Some(Self::Gitea)
         } else {
             None
@@ -111,16 +138,39 @@ impl Project {
         }))
     }
 
-    /// Azure has another address for SSH than for everything else.
+    /// Azure has several addresses for one repository: for SSH, from its time as Visual Studio,
+    /// and without the project when that has the same name.
     fn tidy(mut self) -> Self {
-        if self.service == Service::Azure && self.host == "ssh.dev.azure.com" {
-            let parts: Vec<_> = self.path.split('/').collect();
-            if let ["v3", organisation, project, name] = parts[..] {
-                self.path = format!("{organisation}/{project}/_git/{name}");
-                self.host = "dev.azure.com".into();
-            }
+        if self.service != Service::Azure {
+            return self;
         }
+        let host = self.host.to_ascii_lowercase();
+        let old = host.strip_suffix(".visualstudio.com");
+        let old = old.filter(|organisation| *organisation != "vs-ssh");
+        let path = match old {
+            Some(organisation) => {
+                let path = self.path.strip_prefix("DefaultCollection/");
+                format!("{organisation}/{}", path.unwrap_or(&self.path))
+            }
+            None => self.path.clone(),
+        };
+        let parts: Vec<_> = path.split('/').collect();
+        let (organisation, project, name) = match parts[..] {
+            ["v3", organisation, project, name] | [organisation, project, "_git", name] => {
+                (organisation, project, name)
+            }
+            [organisation, "_git", name] => (organisation, name, name),
+            _ => return self,
+        };
+        self.path = format!("{organisation}/{project}/_git/{name}");
+        self.host = "dev.azure.com".into();
         self
+    }
+
+    /// The organisation on Azure it belongs to.
+    pub fn organisation(&self) -> Option<&str> {
+        let organisation = self.path.split('/').next();
+        organisation.filter(|_| self.service == Service::Azure)
     }
 
     pub fn page(&self) -> String {
@@ -130,7 +180,9 @@ impl Project {
     pub fn commit_page(&self, id: &str) -> String {
         let page = self.page();
         match self.service {
-            Service::GitHub | Service::Gitea | Service::Azure => format!("{page}/commit/{id}"),
+            Service::GitHub | Service::Gitea | Service::Forgejo | Service::Azure => {
+                format!("{page}/commit/{id}")
+            }
             Service::GitLab => format!("{page}/-/commit/{id}"),
             Service::Bitbucket => format!("{page}/commits/{id}"),
         }
@@ -144,7 +196,7 @@ impl Project {
             Service::GitLab => format!("{page}/-/tree/{branch}"),
             Service::Bitbucket => format!("{page}/branch/{branch}"),
             Service::Azure => format!("{page}?version=GB{}", encode(&branch, false)),
-            Service::Gitea => format!("{page}/src/branch/{branch}"),
+            Service::Gitea | Service::Forgejo => format!("{page}/src/branch/{branch}"),
         }
     }
 
@@ -159,9 +211,14 @@ impl Project {
             }
             Service::Bitbucket => format!("{page}/pull-requests/new?source={part}"),
             Service::Azure => format!("{page}/pullrequestcreate?sourceRef={part}"),
-            Service::Gitea => format!("{page}/compare/{}", encode(branch, true)),
+            Service::Gitea | Service::Forgejo => format!("{page}/compare/{}", encode(branch, true)),
         }
     }
+}
+
+/// The server in the address of a remote. `None` for a folder.
+pub fn host_of(url: &str) -> Option<String> {
+    split(url).map(|(host, _)| host)
 }
 
 /// Server and path of an address like `https://host/a/b.git` or `git@host:a/b.git`.
@@ -226,13 +283,28 @@ mod tests {
             ),
             (
                 "https://ada:secret@codeberg.org/ada/engine/",
-                Service::Gitea,
+                Service::Forgejo,
                 "https://codeberg.org/ada/engine",
             ),
             (
                 "git@ssh.dev.azure.com:v3/org/project/engine",
                 Service::Azure,
                 "https://dev.azure.com/org/project/_git/engine",
+            ),
+            (
+                "https://org.visualstudio.com/DefaultCollection/project/_git/engine",
+                Service::Azure,
+                "https://dev.azure.com/org/project/_git/engine",
+            ),
+            (
+                "org@vs-ssh.visualstudio.com:v3/org/project/engine",
+                Service::Azure,
+                "https://dev.azure.com/org/project/_git/engine",
+            ),
+            (
+                "https://org@dev.azure.com/org/_git/engine",
+                Service::Azure,
+                "https://dev.azure.com/org/engine/_git/engine",
             ),
         ] {
             let project = Project::of_remote(url).unwrap();

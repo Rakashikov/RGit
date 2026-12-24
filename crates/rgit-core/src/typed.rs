@@ -472,6 +472,8 @@ impl Repo {
             } else {
                 Vec::new()
             },
+            has_worktrees: true,
+            kept: None,
         };
         let is_deep = was_paused || !only_commits(name);
         let step = self.step(title, kind, before, is_deep)?;

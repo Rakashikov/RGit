@@ -10,7 +10,7 @@ use gpui_kit::{
     assets::IconName,
     canvas,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -18,6 +18,7 @@ use gpui_kit::{
         menu::ContextMenuExt as _,
         resizable::resizable_panel,
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -25,19 +26,21 @@ use gpui_kit::{
     uniform_list,
 };
 use rgit_core::{
-    Change, Comparison, Counts, Details, FileChange, FileStatus, ObjectId, Operation, Progress,
-    Side,
+    Change, Comparison, Counts, Details, FileChange, FileStatus, ObjectId, Operation, Overlap,
+    Progress, Side,
 };
 use rgit_hosting::{Checks, Request};
 
 use crate::{
     actions::{
-        Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, LIST, OnRequest, OpenFile,
-        OpenPage, Page, Perform, Question, RequestStep, SelectAllFiles, SelectNext, SelectPrevious,
-        ShowFile, ToggleAllFiles, ToggleFile,
+        Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, LIST, OpenFile, OpenPath,
+        Perform, Question, RevealCommit, SelectAllFiles, SelectNext, SelectPrevious, ShowFile,
+        ToggleAllFiles, ToggleFile,
     },
+    additions::DraggedFiles,
     controls,
     diff::{FileView, Target},
+    discussion::Discussion,
     motion,
     repository::{CONTEXT_LINES, Repository, RepositoryEvent},
     session,
@@ -45,8 +48,16 @@ use crate::{
     theme, time,
 };
 
+mod request;
+
+pub use request::settle_button;
+
 /// The text of a commit comes in this many rows after its title.
 const TEXT_AFTER: usize = 6;
+/// Files of a request that can be seen, however much is said about it.
+const LEAST: usize = 4;
+/// Colleagues that a hint names.
+const TOLD: usize = 6;
 
 pub struct FilePanel {
     repository: Entity<Repository>,
@@ -89,7 +100,8 @@ pub struct FilePanel {
     about_open: f32,
     entrance: motion::Entrance<Showing>,
     drawn: Instant,
-    _subscriptions: [Subscription; 3],
+    discussion: Entity<Discussion>,
+    _subscriptions: [Subscription; 4],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +140,8 @@ pub enum FilesEvent {
     Selected(Option<Target>),
     /// Go to this commit in the history.
     Reveal(ObjectId),
+    /// Go to this thread in the file that was just selected.
+    Discuss(String),
     Push,
 }
 
@@ -236,6 +250,7 @@ impl Row {
 impl FilePanel {
     pub fn new(
         repository: Entity<Repository>,
+        discussion: Entity<Discussion>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -255,6 +270,7 @@ impl FilePanel {
                 this.performed(event, window, cx);
             }),
             cx.observe(&subject, |_, _, cx| cx.notify()),
+            cx.observe(&discussion, |_, _, cx| cx.notify()),
         ];
         let mut this = Self {
             repository,
@@ -284,6 +300,7 @@ impl FilePanel {
             about_open: 0.,
             entrance: motion::Entrance::default(),
             drawn: Instant::now(),
+            discussion,
             _subscriptions: subscriptions,
         };
         this.repository_changed(cx);
@@ -969,6 +986,9 @@ impl FilePanel {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let batch: Option<Rc<[Row]>> = self.batch(part, cx).map(Into::into);
+        let several: Option<Rc<[String]>> = batch
+            .as_ref()
+            .map(|rows| movable(rows).flat_map(Row::paths).collect());
         let listed = part.map(|part| self.listed(part));
         let selected_part = self.selected_part();
         let is_working = self.showing == Showing::Working;
@@ -994,6 +1014,7 @@ impl FilePanel {
                 let (letter, color) = letter(row.change, cx);
                 let path = row.path.clone();
                 let batch = batch.clone().filter(|_| is_selected);
+                let several = several.clone().filter(|_| is_selected);
                 let element = h_flex()
                     .id(SharedString::from(match part {
                         Some(part) => format!("{} {}", part.name(), row.path),
@@ -1034,6 +1055,20 @@ impl FilePanel {
                                 this.select_only(part, ix, cx);
                             }
                         }),
+                    )
+                    .when(
+                        is_working && !is_paused && !row.is_conflicted(),
+                        |element| {
+                            let dragged = DraggedFiles {
+                                label: match &batch {
+                                    Some(rows) => files(movable(rows).count()).into(),
+                                    None => SharedString::from(name.to_owned()),
+                                },
+                                paths: several.unwrap_or_else(|| row.paths().into()),
+                            };
+                            element
+                                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                        },
                     )
                     .when(
                         is_working && part.is_none() && !row.is_conflicted(),
@@ -1084,6 +1119,10 @@ impl FilePanel {
                                     .child(folder.to_owned()),
                             ),
                     )
+                    .when(is_working, |element| {
+                        element.children(self.render_overlaps(part, &row.path, cx))
+                    })
+                    .children(self.render_remarks(&row.path, cx))
                     .children(row.counts.map(|counts| render_counts(counts, cx)))
                     .when_some(part.filter(|_| !row.is_conflicted()), |element, part| {
                         let (icon, name) = match part {
@@ -1114,17 +1153,71 @@ impl FilePanel {
                     Some(rows) => {
                         batch_menu(element, part, rows, is_working, is_paused).into_any_element()
                     }
-                    None => file_menu(element, row, is_working, is_paused, at).into_any_element(),
+                    None => {
+                        let overlaps = self.repository.read(cx).overlaps(&row.path);
+                        let theirs = overlaps.first().filter(|_| is_working);
+                        let theirs = theirs.map(|one| (one.touch.id, one.touch.author.clone()));
+                        let mut modules = self.repository.read(cx).modules().iter();
+                        let module = modules.find(|module| module.path == row.path);
+                        let module = module.map(|module| module.folder.clone());
+                        file_menu(element, row, is_working, is_paused, at, theirs, module)
+                            .into_any_element()
+                    }
                 })
             })
             .collect()
     }
 
+    /// The mark of a file that somebody else has changed as well.
+    fn render_overlaps(
+        &self,
+        part: Option<Part>,
+        path: &str,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let overlaps = self.repository.read(cx).overlaps(path);
+        let first = overlaps.first()?;
+        let is_same_lines = first.is_same_lines;
+        let color = if is_same_lines {
+            cx.theme().warning
+        } else {
+            cx.theme().muted_foreground
+        };
+        let (id, hint) = (first.touch.id, SharedString::from(told(overlaps)));
+        let list = part.map_or("", Part::name);
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("others {list}{path}")))
+                .test_support()
+                .flex_none()
+                .gap_0p5()
+                .cursor_pointer()
+                .text_size(theme::SMALL_TEXT)
+                .text_color(color)
+                .child(Icon::new(IconName::Users).xsmall())
+                .when(overlaps.len() > 1, |mark| {
+                    mark.child(overlaps.len().to_string())
+                })
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(FilesEvent::Reveal(id));
+                })),
+        )
+    }
+
     fn render_list(&self, is_clean: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // What is said about a request takes no more than the files can spare.
+        let least = match self.showing {
+            Showing::Request { .. } => self.rows.len().min(LEAST),
+            _ => 0,
+        };
+        #[expect(clippy::cast_precision_loss, reason = "at most LEAST")]
+        let least = theme::file_row_height() * least as f32;
         div()
             .relative()
             .flex_1()
-            .min_h_0()
+            .min_h(least)
             .child(
                 uniform_list(
                     "files",
@@ -1351,7 +1444,7 @@ impl FilePanel {
                     ..
                 },
                 _,
-            ) => render_request(request, *checks, *words, cx),
+            ) => self.render_request(request, *checks, *words, cx),
             (_, Some(details)) => {
                 let id = details.id;
                 let hash = id.to_string();
@@ -1683,63 +1776,29 @@ pub fn letter(change: Change, cx: &App) -> (&'static str, gpui_kit::Hsla) {
     }
 }
 
-fn render_request(
-    request: &Request,
-    checks: Checks,
-    (word, service): (&'static str, &'static str),
-    cx: &App,
-) -> gpui_kit::Div {
-    let colors = cx.theme();
-    let number = request.number;
-    let step = |label: &'static str, step| {
-        Button::new(label)
-            .link()
-            .small()
-            .label(label)
-            .on_click(move |_, window, cx| {
-                window.dispatch_action(Box::new(OnRequest(number, step)), cx);
-            })
-    };
-    let (note, color) = match checks {
-        Checks::None => ("", colors.muted_foreground),
-        Checks::Running => ("Checks are running", colors.link),
-        Checks::Passed => ("Checks passed", colors.success),
-        Checks::Failed => ("Checks failed", colors.danger),
-    };
-    let draft = if request.is_draft { "Draft " } else { "" };
-    v_flex()
-        .gap_1p5()
-        .child(div().text_lg().font_medium().child(request.title.clone()))
-        .child(
-            div()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child(format!(
-                    "{draft}{word} #{number} by {}, {} into {}",
-                    request.author, request.from, request.into
-                )),
-        )
-        .when(!note.is_empty(), |about| {
-            about.child(div().text_sm().text_color(color).child(note))
-        })
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_x_3()
-                .child(step("Check out", RequestStep::CheckOut))
-                .child(step("Merge", RequestStep::Merge))
-                .child(step("Close", RequestStep::Close))
-                .child(
-                    Button::new("open online")
-                        .link()
-                        .small()
-                        .label(format!("Open on {service}"))
-                        .on_click(move |_, window, cx| {
-                            let page = OpenPage(Page::Request(number));
-                            window.dispatch_action(Box::new(page), cx);
-                        }),
-                ),
-        )
+/// Who else is at work on a file, a line for each of them.
+fn told(overlaps: &[Overlap]) -> String {
+    let mut text = String::from(if overlaps.iter().any(|one| one.is_same_lines) {
+        "Somebody else has changed the same lines. Bringing both together will conflict."
+    } else {
+        "Somebody else has changed other lines of this file."
+    });
+    for Overlap {
+        branch,
+        touch,
+        is_same_lines,
+        ..
+    } in overlaps.iter().take(TOLD)
+    {
+        let lines = if *is_same_lines { ", same lines" } else { "" };
+        let (author, summary) = (&touch.author, &touch.summary);
+        let ago = time::ago(touch.time);
+        text.push_str(&format!("\n{author} on {branch}, {ago}{lines}: {summary}"));
+    }
+    if let Some(more) = overlaps.len().checked_sub(TOLD).filter(|more| *more > 0) {
+        text.push_str(&format!("\nand {more} more"));
+    }
+    text
 }
 
 /// What can be done with several files at once.
@@ -1774,6 +1833,13 @@ fn batch_menu(
                 Box::new(Perform(Operation::Discard { paths })),
                 !is_paused,
             )
+            .menu_with_enable(
+                format!("Add {count} {many} to an Earlier Commit…"),
+                Box::new(Ask(Question::AddTo {
+                    paths: Some(movable(&rows).flat_map(Row::paths).collect()),
+                })),
+                !is_paused && count > 0,
+            )
             .separator()
         } else {
             menu
@@ -1786,15 +1852,42 @@ fn batch_menu(
     })
 }
 
+/// What stands behind the last dot. `.env` has nothing there.
+fn kind_of(path: &str) -> Option<&str> {
+    let (_, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let (stem, kind) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !kind.is_empty()).then_some(kind)
+}
+
+/// What can be written into `.gitignore` for a new file, with a label for each.
+fn patterns(path: &str) -> Vec<(String, String)> {
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut all = vec![(format!("Only {name}"), rgit_core::pattern_for(path))];
+    if let Some(kind) = kind_of(path) {
+        let pattern = rgit_core::pattern_for(kind);
+        let pattern = pattern.trim_start_matches('/');
+        all.push((format!("All *.{kind} Files"), format!("*.{pattern}")));
+    }
+    let mut folder = folders;
+    while !folder.is_empty() {
+        let whole = format!("{folder}/");
+        all.push((format!("Folder {whole}"), rgit_core::pattern_for(&whole)));
+        folder = folder.rsplit_once('/').map_or("", |(outer, _)| outer);
+    }
+    all
+}
+
 fn file_menu(
     element: impl ParentElement + gpui_kit::Styled + InteractiveElement + IntoElement + 'static,
     row: &Row,
     is_working: bool,
     is_paused: bool,
     at: Option<ObjectId>,
+    theirs: Option<(ObjectId, String)>,
+    module: Option<std::path::PathBuf>,
 ) -> impl IntoElement {
     let row = row.clone();
-    element.context_menu(move |menu, _, cx| {
+    element.context_menu(move |menu, window, cx| {
         let is_parted = session::settings(cx).separate_changes;
         let path = row.path.clone();
         let paths = row.paths();
@@ -1810,6 +1903,19 @@ fn file_menu(
                 side,
                 is_deleted: false,
             }))
+        };
+        let menu = match &module {
+            Some(folder) => menu
+                .menu("Open Submodule", Box::new(OpenPath(folder.clone())))
+                .menu_with_enable(
+                    "Go Back to the Recorded Commit",
+                    Box::new(Perform(Operation::UpdateModules {
+                        paths: paths.clone(),
+                    })),
+                    is_working,
+                )
+                .separator(),
+            None => menu,
         };
         let menu = if is_working && row.is_conflicted() {
             menu.menu("Take Our Version", take(Side::Ours))
@@ -1878,9 +1984,23 @@ fn file_menu(
                 })),
                 !is_paused,
             )
+            .menu_with_enable(
+                "Add to an Earlier Commit…",
+                Box::new(Ask(Question::AddTo {
+                    paths: Some(paths.clone()),
+                })),
+                !is_paused,
+            )
             .separator()
         } else {
             menu
+        };
+        let menu = match &theirs {
+            Some((id, author)) => menu.menu(
+                format!("Show the Commit of {author}"),
+                Box::new(RevealCommit(*id)),
+            ),
+            None => menu,
         };
         let menu = menu
             .menu("Show Changes", show(FileView::Diff))
@@ -1914,6 +2034,35 @@ fn file_menu(
                 }),
             ),
             None => menu,
+        };
+        let menu = if is_working && row.change == Change::Untracked {
+            let patterns = patterns(&path);
+            menu.submenu("Ignore", window, cx, move |menu, _, _| {
+                patterns.iter().fold(menu, |menu, (label, pattern)| {
+                    let patterns = vec![pattern.clone()];
+                    menu.menu(
+                        label.clone(),
+                        Box::new(Perform(Operation::Ignore { patterns })),
+                    )
+                })
+            })
+            .submenu("Keep in Git LFS", window, cx, {
+                let path = path.clone();
+                move |menu, _, _| {
+                    let track = |pattern: String, is_file| {
+                        Box::new(Perform(Operation::TrackLarge { pattern, is_file }))
+                    };
+                    let kind = kind_of(&path).map(|kind| format!("*.{kind}"));
+                    let menu = match kind {
+                        Some(kind) => menu.menu(format!("All {kind} Files"), track(kind, false)),
+                        None => menu,
+                    };
+                    menu.menu("Only This File", track(path.clone(), true))
+                }
+            })
+            .separator()
+        } else {
+            menu
         };
         let open = |how| Box::new(OpenFile::new(&path, how));
         menu.menu("Open", open(crate::actions::OpenHow::Default))
@@ -2003,5 +2152,6 @@ impl Render for FilePanel {
                 is_working && !self.is_composer_apart && (!is_clean || is_paused || self.amend),
                 |panel| panel.child(self.render_composer(window, cx)),
             )
+            .children(self.render_discussion(cx))
     }
 }

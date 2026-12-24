@@ -30,7 +30,6 @@ pub struct Form {
     chosen: usize,
     option: Option<(SharedString, bool)>,
     problem: Option<SharedString>,
-    link: Option<(&'static str, Rc<Link>)>,
     submit: Rc<Submit>,
     _subscriptions: Vec<Subscription>,
 }
@@ -67,16 +66,9 @@ pub struct Questions {
     /// One of these has to be chosen.
     pub choices: Vec<SharedString>,
     pub option: Option<(&'static str, bool)>,
-    /// The choice at the start.
-    pub chosen: usize,
     /// What went wrong the last time.
     pub problem: Option<SharedString>,
-    /// Words below the fields that open a page, which may depend on the answers.
-    pub link: Option<(&'static str, Rc<Link>)>,
 }
-
-/// `None` when there is no page for these answers.
-type Link = dyn Fn(&Answers) -> Option<String>;
 
 pub struct Answers {
     texts: Vec<String>,
@@ -103,7 +95,6 @@ pub struct Field {
     pub label: SharedString,
     pub placeholder: SharedString,
     pub value: SharedString,
-    is_secret: bool,
     is_long: bool,
 }
 
@@ -113,7 +104,6 @@ impl Field {
             label: label.to_owned().into(),
             placeholder: placeholder.to_owned().into(),
             value: value.into(),
-            is_secret: false,
             is_long: false,
         }
     }
@@ -122,13 +112,6 @@ impl Field {
     #[must_use]
     pub fn long(mut self) -> Self {
         self.is_long = true;
-        self
-    }
-
-    /// Shows dots instead of letters.
-    #[must_use]
-    pub fn secret(mut self) -> Self {
-        self.is_secret = true;
         self
     }
 }
@@ -159,7 +142,6 @@ pub fn ask(
                     InputState::new(window, cx)
                         .placeholder(field.placeholder)
                         .default_value(field.value)
-                        .masked(field.is_secret)
                 });
                 (field.label, Entry::Line(input))
             })
@@ -191,8 +173,7 @@ pub fn ask(
         Form {
             fields,
             choices: questions.choices,
-            chosen: questions.chosen,
-            link: questions.link,
+            chosen: 0,
             option: questions
                 .option
                 .map(|(label, value)| (label.to_owned().into(), value)),
@@ -298,17 +279,6 @@ impl Render for Form {
                             .h(theme::DESCRIPTION_HEIGHT)
                             .into_any_element(),
                     })
-            }))
-            .children(self.link.clone().map(|(label, page)| {
-                h_flex().child(
-                    controls::text("link", true, cx)
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(page) = page(&this.answers(cx)) {
-                                cx.open_url(&page);
-                            }
-                        })),
-                )
             }))
             .children(self.option.clone().map(|(label, value)| {
                 Checkbox::new("option")

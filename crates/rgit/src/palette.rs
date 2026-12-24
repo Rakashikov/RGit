@@ -13,12 +13,12 @@ use rgit_core::Operation;
 
 use crate::{
     actions::{
-        AddRemote, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
+        AddRemote, Ask, CheckForUpdates, CloneRepository, Commit, CommitAndPush, FindInHistory,
         ForcePush, GoToChanges, GoToHead, Highlight, NewBranchHere, NewRepository, NewTagHere,
-        OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Redo, Refresh,
-        SearchFiles, SearchNames, SearchText, ShowFiles, ShowGit, ShowLog, ShowSettings,
+        OpenPath, OpenRepository, Perform, Pull, Push, PushOptions, PushWithTags, Question, Redo,
+        Refresh, SearchFiles, SearchNames, SearchText, ShowFiles, ShowGit, ShowLog, ShowSettings,
         ShowShortcuts, ShowSummary, StashAll, ToggleLayers, ToggleOverview, ToggleSeparateChanges,
-        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal, Undo,
+        ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleTerminal, ToggleTimeline, Undo,
     },
     clashes,
     project::Project,
@@ -26,13 +26,13 @@ use crate::{
     session, spotlight, theme,
 };
 
-struct Entry {
+pub struct Entry {
     label: String,
     icon: IconName,
     action: Box<dyn Action>,
 }
 
-fn entry(label: impl Into<String>, icon: IconName, action: impl Action) -> Entry {
+pub fn entry(label: impl Into<String>, icon: IconName, action: impl Action) -> Entry {
     Entry {
         label: label.into(),
         icon,
@@ -41,7 +41,7 @@ fn entry(label: impl Into<String>, icon: IconName, action: impl Action) -> Entry
 }
 
 pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
-    let mut groups: Vec<(&str, Vec<Entry>)> = Vec::new();
+    let mut groups: Vec<(&'static str, Vec<Entry>)> = Vec::new();
     if let Some(project) = project {
         groups.push(("Repository", commands()));
         let repository = project.repository().read(cx);
@@ -53,6 +53,10 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
                 .map(|branch| (branch.name.clone(), branch.id))
                 .collect();
             let switch = others.iter().map(|(name, _)| {
+                if let Some(there) = refs.elsewhere(name) {
+                    let label = format!("Open worktree of {name}");
+                    return entry(label, IconName::FolderGit2, OpenPath(there.path.clone()));
+                }
                 let branch = name.clone();
                 entry(
                     format!("Switch to {name}"),
@@ -96,34 +100,56 @@ pub fn open(project: Option<&Project>, window: &mut Window, cx: &mut App) {
     ];
     general.extend(recent);
     groups.push(("RGit", general));
+    choose("Search or run a command", groups, window, cx);
+}
 
+/// Opens a list to search and to choose from.
+pub fn choose(
+    placeholder: &'static str,
+    groups: Vec<(&'static str, Vec<Entry>)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let groups: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect();
     let state = cx.new(|cx| CommandState::new(window, cx));
     let shown = state.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let command = groups
+        let actions: Vec<Vec<Box<dyn Action>>> = groups
             .iter()
-            .filter(|(_, entries)| !entries.is_empty())
-            .fold(
-                Command::new(&shown)
-                    .placeholder("Search or run a command")
-                    .bordered(false)
-                    .max_h(theme::LIST_HEIGHT),
-                |command, (label, entries)| {
-                    let items = entries.iter().map(|entry| {
-                        CommandItem::new()
-                            .label(entry.label.clone())
-                            .icon(entry.icon)
-                            .action(entry.action.boxed_clone())
-                    });
-                    command.group(CommandGroup::new().label(*label).items(items))
-                },
-            );
+            .map(|(_, entries)| entries.iter().map(|it| it.action.boxed_clone()).collect())
+            .collect();
+        let command = groups.iter().fold(
+            Command::new(&shown)
+                .placeholder(placeholder)
+                .bordered(false)
+                .max_h(theme::LIST_HEIGHT),
+            |command, (label, entries)| {
+                let items = entries.iter().map(|entry| {
+                    CommandItem::new()
+                        .label(entry.label.clone())
+                        .icon(entry.icon)
+                        .action(entry.action.boxed_clone())
+                });
+                command.group(CommandGroup::new().label(*label).items(items))
+            },
+        );
         dialog
             .close_button(false)
             .entrance(DialogEntrance::default())
             .w(theme::DIALOG_WIDTH)
             .p_0()
-            .child(command.on_confirm(|_, window, cx| window.close_dialog(cx)))
+            .child(command.on_confirm(move |chosen, window, cx| {
+                // The list stands beside the views that know the action, not in them. When it is
+                // gone, the focus is back where the action can be heard.
+                window.close_dialog(cx);
+                let entries = actions.get(chosen.section);
+                if let Some(action) = entries.and_then(|entries| entries.get(chosen.row)) {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }
+            }))
     });
     state.update(cx, |state, cx| state.focus(window, cx));
 }
@@ -142,6 +168,26 @@ fn commands() -> Vec<Entry> {
         ),
         entry("Pull", IconName::ArrowDown, Pull),
         entry("Fetch", IconName::RefreshCw, Perform(Operation::Fetch)),
+        entry(
+            "Add changes to an earlier commit",
+            IconName::GitCommitHorizontal,
+            Ask(Question::AddTo { paths: None }),
+        ),
+        entry(
+            "Find the commit that broke something",
+            IconName::Bug,
+            Ask(Question::Bisect),
+        ),
+        entry(
+            "Update all submodules",
+            IconName::Package,
+            Perform(Operation::UpdateModules { paths: Vec::new() }),
+        ),
+        entry(
+            "Download large files (Git LFS)",
+            IconName::HardDriveDownload,
+            Perform(Operation::PullLarge),
+        ),
         entry("New branch", IconName::GitBranch, NewBranchHere),
         entry("New tag", IconName::Tag, NewTagHere),
         entry("Stash changes", IconName::Archive, StashAll),
@@ -164,6 +210,11 @@ fn commands() -> Vec<Entry> {
         entry("Add remote", IconName::Server, AddRemote),
         entry("Show or hide branches", IconName::Eye, ToggleSidebar),
         entry("Terminal", IconName::SquareTerminal, ToggleTerminal),
+        entry(
+            "Show or hide the time machine",
+            IconName::ClockFading,
+            ToggleTimeline,
+        ),
         entry("Show or hide file layers", IconName::Layers, ToggleLayers),
         entry(
             "Diff in one or two columns",

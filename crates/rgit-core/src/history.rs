@@ -171,7 +171,6 @@ impl Repo {
         Ok(())
     }
 
-    /// Commits that touch a file with `text` in its path, newest first.
     /// The commits that have changed a file or folder with `text` in its name.
     pub fn commits_touching(&self, text: &str) -> Result<Vec<ObjectId>> {
         let text: String = text
@@ -185,6 +184,19 @@ impl Repo {
             .arg(format!(":(top,icase,glob)**/*{text}*"))
             .arg(format!(":(top,icase,glob)**/*{text}*/**"));
         let output = command.run(&self.root())?;
+        let output = String::from_utf8_lossy(&output);
+        Ok(output.lines().filter_map(|id| id.parse().ok()).collect())
+    }
+
+    /// The commits of the current branch that have changed one of `paths`, newest first.
+    pub fn changed_by(&self, paths: &[String], limit: usize) -> Result<Vec<ObjectId>> {
+        if paths.is_empty() || self.head_id().is_none() {
+            return Ok(Vec::new());
+        }
+        let output = GitCommand::literal(["log", "--format=%H", "--stdin"])
+            .arg(format!("--max-count={limit}"))
+            .input(format!("HEAD\n--\n{}\n", paths.join("\n")))
+            .run(&self.root())?;
         let output = String::from_utf8_lossy(&output);
         Ok(output.lines().filter_map(|id| id.parse().ok()).collect())
     }

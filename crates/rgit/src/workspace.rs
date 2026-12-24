@@ -2,7 +2,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    rc::Rc,
     time::Duration,
 };
 
@@ -26,7 +25,6 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     size,
 };
-use rgit_hosting::Service;
 
 use crate::{
     about,
@@ -41,9 +39,9 @@ use crate::{
         ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowOnly, ShowPalette,
         ShowSettings, ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer,
         ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSpaces,
-        ToggleSplit, ToggleSummary, ToggleTerminal, TrustFolder, Undo, UndoSteps,
+        ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
     },
-    command_history, commands, controls,
+    command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
     effects::{self, Effects},
@@ -431,100 +429,9 @@ impl Workspace {
     }
 
     fn connect_account(&mut self, _: &ConnectAccount, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask_for_account(0, String::new(), None, window, cx);
-    }
-
-    /// The form to connect an account. After a failure it is back with what was typed, but
-    /// without the token.
-    fn ask_for_account(
-        &mut self,
-        chosen: usize,
-        server: String,
-        problem: Option<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let services = Service::ALL.into_iter();
-        let services: Vec<_> = services.filter(|service| service.has_api()).collect();
-        let page = {
-            let services = services.clone();
-            move |answers: &dialogs::Answers| {
-                let service = *services.get(answers.choice)?;
-                service.token_page(&server_of(answers.text(1), service))
-            }
-        };
-        let questions = Questions {
-            choices: services
-                .iter()
-                .map(|service| service.name().into())
-                .collect(),
-            chosen,
-            fields: vec![
-                Field::new("Access token", "Empty: use the sign-in that Git has", "").secret(),
-                Field::new(
-                    "Server, if it is your own",
-                    "github.com, gitlab.com or codeberg.org",
-                    server,
-                ),
-            ],
-            problem,
-            link: Some(("Create a token in the browser", Rc::new(page))),
-            ..Questions::default()
-        };
-        let view = cx.entity();
-        dialogs::ask(
-            "Connect account",
-            "Connect",
-            questions,
-            move |answers, window, cx| {
-                struct Connecting;
-                let chosen = answers.choice;
-                let service = services.get(chosen).copied();
-                let service = service.ok_or("Choose a service.")?;
-                let server = answers.text(1).to_owned();
-                let token = Some(answers.text(0).to_owned()).filter(|token| !token.is_empty());
-                let text = if token.is_some() {
-                    "The service checks the token."
-                } else {
-                    "Git asks for your sign-in. It may open a window."
-                };
-                let host = server_of(&server, service);
-                let connecting = hosting::connect(service, host, token, cx);
-                window.push_notification(
-                    Notification::info(text)
-                        .title("Connecting…")
-                        .id::<Connecting>()
-                        .autohide(false),
-                    cx,
-                );
-                view.update(cx, |_, cx| {
-                    cx.spawn_in(window, async move |this, cx| {
-                        let result = connecting.await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            window.remove_notification::<Connecting>(cx);
-                            match result {
-                                Ok(account) => {
-                                    let text =
-                                        format!("Connected {} on {}", account.name, account.host);
-                                    session::update(cx, |session| {
-                                        session.accounts.retain(|old| old.host != account.host);
-                                        session.accounts.push(account);
-                                    });
-                                    window.push_notification(Notification::success(text), cx);
-                                }
-                                Err(problem) => {
-                                    this.ask_for_account(chosen, server, Some(problem), window, cx);
-                                }
-                            }
-                        });
-                    })
-                    .detach();
-                });
-                Ok(())
-            },
-            window,
-            cx,
-        );
+        let project = self.project().map(|project| project.read(cx));
+        let home = project.and_then(|project| hosting::home_of(project.repository().read(cx), cx));
+        connect::open(home, window, cx);
     }
 
     fn start_clone(
@@ -1061,6 +968,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, OpenPath(path): &OpenPath, window, cx| {
                 this.open(path.clone(), window, cx);
             }))
+            .on_action(|folder: &actions::RevealFolder, _, cx: &mut App| {
+                cx.reveal_path(&folder.0);
+            })
+            .on_action(
+                cx.listener(|this, folder: &actions::CloseFolder, window, cx| {
+                    this.remove_tabs(std::slice::from_ref(&folder.0), window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ShowStart, window, cx| {
                 this.activate(None, window, cx);
             }))
@@ -1098,6 +1013,11 @@ impl Render for Workspace {
                     session.settings.hides_spaces = !session.settings.hides_spaces;
                 });
             }))
+            .on_action(cx.listener(|_, _: &ToggleTimeline, _, cx| {
+                session::update(cx, |session| {
+                    session.settings.shows_timeline = !session.settings.shows_timeline;
+                });
+            }))
             .on_action(cx.listener(|_, _: &ToggleSplit, _, cx| {
                 session::update(cx, |session| {
                     session.settings.split_diff = !session.settings.split_diff;
@@ -1127,10 +1047,12 @@ impl Render for Workspace {
                 project.search(Mode::Text, Some(at.0), window, cx);
             },
             actions::ShowClashes => |project, action, window, cx| project.show_clashes(action, window, cx),
+            actions::RevealCommit => |project, commit, window, cx| project.reveal(commit.0, window, cx),
             actions::Compare => |project, action, window, cx| project.compare(action, window, cx),
             actions::ShowFile => |project, action, window, cx| project.show_file(action, window, cx),
             actions::OpenFile => |project, action, window, cx| project.open_file(action, window, cx),
             OnRequest => |project, action, window, cx| project.on_request(action, window, cx),
+            actions::Say => |project, action, window, cx| project.say(action, window, cx),
             OpenPage => |project, action, window, cx| project.open_page(action, window, cx),
             OpenOnline => |project, _, window, cx| {
                 project.open_page(&OpenPage(Page::Repository), window, cx);
@@ -1294,39 +1216,5 @@ impl Render for Workspace {
 fn restart(window: &mut Window, cx: &mut App) {
     if let Some(problem) = update::restart(cx) {
         window.push_notification(Notification::error(problem).autohide(false), cx);
-    }
-}
-
-/// The server that was typed, whole address or not, or the usual one of the service.
-fn server_of(typed: &str, service: Service) -> String {
-    let typed = typed.trim();
-    let bare = typed.split_once("://").map_or(typed, |(_, rest)| rest);
-    let host = bare.split('/').next().unwrap_or_default();
-    match (host, service) {
-        ("", Service::GitLab) => "gitlab.com".into(),
-        ("", Service::Gitea) => "codeberg.org".into(),
-        ("", _) => "github.com".into(),
-        (host, _) => host.to_ascii_lowercase(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_server_may_be_typed_as_it_is_in_the_browser() {
-        for (typed, service, host) in [
-            ("", Service::GitHub, "github.com"),
-            ("  ", Service::GitLab, "gitlab.com"),
-            ("git.example.com", Service::GitLab, "git.example.com"),
-            (
-                "https://Git.example.com:8443/team/a",
-                Service::Gitea,
-                "git.example.com:8443",
-            ),
-        ] {
-            assert_eq!(server_of(typed, service), host);
-        }
     }
 }
