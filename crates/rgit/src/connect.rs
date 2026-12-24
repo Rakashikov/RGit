@@ -667,6 +667,10 @@ fn connected(account: Account, window: &mut Window, cx: &mut Context<Connect>) {
         "Its repositories are on the start page, pull requests in the panel on the left.",
     )
     .title(format!("Connected to {place} as {}", account.name));
+    if !account.has_token {
+        // A token that was given for this server before is not needed any more.
+        hosting::disconnect(&account.host, cx);
+    }
     session::update(cx, |session| {
         session.accounts.retain(|old| old.host != account.host);
         session.accounts.push(account);

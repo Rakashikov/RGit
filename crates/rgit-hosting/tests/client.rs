@@ -139,6 +139,24 @@ fn one_failed_check_is_a_failure_and_one_running_is_not_a_success() {
 }
 
 #[test]
+fn nothing_runs_where_there_are_no_checks() {
+    for (body, expected) in [
+        (
+            r#"{"state":"pending","total_count":0,"statuses":null}"#,
+            Checks::None,
+        ),
+        (r#"{"state":"pending","total_count":1}"#, Checks::Running),
+        (r#"{"state":"success","total_count":2}"#, Checks::Passed),
+        (r#"{"state":"warning","total_count":2}"#, Checks::Failed),
+        (r#"{"state":""}"#, Checks::None),
+    ] {
+        let (base, _asked) = serve("200 OK", body);
+        let checks = client(Service::Gitea, base).checks(&project(Service::Gitea), &request());
+        assert_eq!(checks.unwrap(), expected, "{body}");
+    }
+}
+
+#[test]
 fn a_refusal_says_why() {
     let body =
         r#"{"message":"Validation Failed","errors":[{"message":"No commits between them"}]}"#;

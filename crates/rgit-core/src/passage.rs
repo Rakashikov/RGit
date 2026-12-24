@@ -89,6 +89,9 @@ impl Repo {
             "log",
             "--no-color",
             "--no-ext-diff",
+            // Newer versions of Git listen to `diff.noprefix` here.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--format=%x01%H%x02%an%x02%at%x02%s%x02",
             MOST,
         ])

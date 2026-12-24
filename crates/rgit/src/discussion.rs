@@ -84,6 +84,12 @@ impl Discussion {
         about.filter(|about| about.comparison == comparison)
     }
 
+    /// Which request it is about.
+    pub fn subject(&self) -> Option<(Project, u64)> {
+        let about = self.about.as_ref()?;
+        Some((about.project.clone(), about.request.number))
+    }
+
     pub fn review(&self, comparison: Comparison) -> Option<&Review> {
         self.about(comparison)?;
         self.review.as_ref()

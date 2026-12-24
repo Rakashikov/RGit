@@ -2431,6 +2431,9 @@ async fn a_branch_opens_in_a_worktree_of_its_own(cx: &mut TestAppContext) {
     );
     assert!(!place.exists());
     assert_eq!(tabs(cx), 1);
+    // There is nothing left that could be opened again.
+    f.dispatch(actions::ReopenTab, cx);
+    assert_eq!(tabs(cx), 1);
     f.in_window(cx, |window, _| {
         assert!(window.try_find("elsewhere side").is_none());
     });
@@ -2696,6 +2699,8 @@ async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
     git(dir.path(), ["commit", "-am", "after"]);
     let head = id().unwrap();
     let f = Fixture::open(dir, cx).await;
+    // A button cannot be clicked while it is still coming in.
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
 
     let request = Request {
         number: 7,
@@ -2747,7 +2752,7 @@ async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
     let discussion = cx.update(|cx| f.project(cx).discussion().clone());
     let files = cx.update(|cx| f.project(cx).files().clone());
     cx.update(|cx| {
-        discussion.update(cx, |discussion, cx| discussion.begin(about, cx));
+        discussion.update(cx, |discussion, cx| discussion.begin(about.clone(), cx));
         let showing = Showing::Request {
             request: Box::new(request),
             checks: Checks::None,
@@ -2813,6 +2818,31 @@ async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
     f.in_window(cx, |window, _| {
         assert!(window.try_find("settle 1").is_some());
     });
+
+    // What could not be sent stays, but never goes to a request that was opened meanwhile.
+    let write = |text: &'static str, cx: &mut TestAppContext| {
+        f.dispatch(answer.clone(), cx);
+        f.in_window(cx, |window, cx| window.input(text, cx));
+        let empty = Review::default();
+        cx.update(|cx| {
+            discussion.update(cx, |discussion, cx| discussion.arrived(Ok(empty), cx));
+        });
+        cx.run_until_parked();
+    };
+    write("for seven", cx);
+    f.in_window(cx, |window, cx| window.click("submit", cx));
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx), "the text is lost");
+        window.click("submit", cx);
+        let mut other = about.clone();
+        other.request.number = 8;
+        discussion.update(cx, |discussion, cx| discussion.begin(other, cx));
+    });
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("for seven"));
 
     // Another commit has no remarks, and nobody can add any.
     cx.update(|cx| files.update(cx, |files, cx| files.show(Showing::Commit(head), cx)));

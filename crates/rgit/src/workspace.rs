@@ -325,20 +325,24 @@ impl Workspace {
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.tabs.get(ix).map(|tab| tab.path.clone()) {
-            self.remove_tabs(&[path], window, cx);
+            self.close_tabs(&[path], window, cx);
         }
     }
 
     /// Nothing is lost: a repository opens again as it was left, with the message begun in it.
+    fn close_tabs(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        self.closed.extend_from_slice(paths);
+        let too_many = self.closed.len().saturating_sub(CLOSED_TABS);
+        self.closed.drain(..too_many);
+        self.remove_tabs(paths, window, cx);
+    }
+
     fn remove_tabs(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         self.remember(cx);
         let shown = self.active.and_then(|ix| self.tabs.get(ix));
         let shown = shown.map(|tab| tab.path.clone());
         self.tabs
             .retain(|tab| !paths.iter().any(|path| tab.is_in(path, cx)));
-        self.closed.extend_from_slice(paths);
-        let too_many = self.closed.len().saturating_sub(CLOSED_TABS);
-        self.closed.drain(..too_many);
         let active = shown.zip(self.active).and_then(|(path, ix)| {
             let place = self.tabs.iter().position(|tab| tab.path == path);
             // The neighbour takes the place of the one that has gone.
@@ -692,7 +696,7 @@ impl Workspace {
                             others.update(cx, |this, cx| {
                                 let paths = this.tabs.iter().map(|tab| tab.path.clone());
                                 let paths: Vec<_> = paths.filter(|path| *path != kept).collect();
-                                this.remove_tabs(&paths, window, cx);
+                                this.close_tabs(&paths, window, cx);
                             });
                         }),
                     )
@@ -981,6 +985,8 @@ impl Render for Workspace {
             })
             .on_action(
                 cx.listener(|this, folder: &actions::CloseFolder, window, cx| {
+                    // The folder is gone, so there is nothing to open again.
+                    this.closed.retain(|closed| *closed != folder.0);
                     this.remove_tabs(std::slice::from_ref(&folder.0), window, cx);
                 }),
             )

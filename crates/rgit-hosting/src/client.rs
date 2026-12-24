@@ -270,6 +270,10 @@ impl Client {
             _ => {
                 let path = format!("/repos/{repo}/commits/{}/status", request.head);
                 let found = self.get(&path)?;
+                // New versions call a commit without any checks pending.
+                if found.get("total_count").and_then(Value::as_u64) == Some(0) {
+                    return Ok(Checks::None);
+                }
                 let status = found.get("state").and_then(Value::as_str);
                 Ok(status.map_or(Checks::None, state))
             }
@@ -521,7 +525,7 @@ fn state(word: &str) -> Checks {
     match word {
         "success" | "neutral" | "skipped" => Checks::Passed,
         "failure" | "failed" | "error" | "timed_out" | "cancelled" | "canceled"
-        | "action_required" | "startup_failure" => Checks::Failed,
+        | "action_required" | "startup_failure" | "stale" | "warning" => Checks::Failed,
         "" => Checks::None,
         _ => Checks::Running,
     }

@@ -1397,13 +1397,20 @@ impl Project {
             ..Questions::default()
         };
         let view = cx.entity();
+        // Words for this request must not go to another one that was opened meanwhile.
+        let meant = self.discussion.read(cx).subject();
         dialogs::ask(
             title.clone(),
             verb,
             questions,
             move |answers, window, cx| {
                 let text = answers.required(0, "Write something first.")?;
-                let (saying, title) = (saying.clone(), title.clone());
+                if view.read(cx).discussion.read(cx).subject() != meant {
+                    return Err(
+                        "Another request is open by now. Copy your text and go back.".into(),
+                    );
+                }
+                let (saying, title, meant) = (saying.clone(), title.clone(), meant.clone());
                 view.update(cx, |this, cx| {
                     let sent = this.discussion.update(cx, |discussion, cx| {
                         discussion.say(&saying, text.clone(), cx)
@@ -1415,7 +1422,10 @@ impl Project {
                                 window.push_notification(Notification::success("Sent"), cx);
                             }
                             // Nobody wants to write it again.
-                            Err(problem) if !window.has_active_dialog(cx) => {
+                            Err(problem)
+                                if !window.has_active_dialog(cx)
+                                    && this.discussion.read(cx).subject() == meant =>
+                            {
                                 let refused = Some((text, problem));
                                 this.ask_for_words(title, verb, saying, refused, window, cx);
                             }

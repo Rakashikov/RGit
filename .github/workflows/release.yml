@@ -34,7 +34,10 @@ jobs:
           cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -Variable said
           if ($LASTEXITCODE) {
             # The log needs an account. These lines are on the page of the run for everybody.
-            $said | Select-String '^test .*FAILED|panicked at' -Context 0, 3 | Select-Object -First 9 |
+            # GitHub shows ten of them, so the names come in one and each reason in one of its own.
+            $failed = $said | Select-String '^test (?!result:).* FAILED$' -CaseSensitive | ForEach-Object Line
+            "::error::" + ((@("$(@($failed).Count) failed") + $failed) -join '%0A')
+            $said | Select-String ' panicked at |^error' -CaseSensitive -Context 0, 3 | Select-Object -First 8 |
               ForEach-Object { "::error::" + ((@($_.Line) + $_.Context.PostContext) -join '%0A') }
             exit 1
           }
