@@ -342,6 +342,11 @@ impl Requests {
         self.list.iter().find(|request| request.number == number)
     }
 
+    /// The open request of a branch.
+    pub fn of_branch(&self, branch: &str) -> Option<&Request> {
+        self.list.iter().find(|request| request.from == branch)
+    }
+
     pub fn checks(&self, request: &Request) -> Checks {
         let checks = self.checks.get(&request.head);
         checks.copied().unwrap_or(Checks::None)

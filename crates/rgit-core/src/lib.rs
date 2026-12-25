@@ -37,6 +37,7 @@ mod refs;
 mod repo;
 mod risk;
 mod search;
+mod stack;
 mod stash;
 mod statistics;
 mod status;
@@ -79,6 +80,7 @@ pub use repo::{Divergence, Outcome, Repo};
 pub use rgit_symbols::Kind;
 pub use risk::Risk;
 pub use search::{Found, Search, Sought};
+pub use stack::{Floor, Link, Moving, On, Outlook, Own, Sending, Sent, Stack};
 pub use stash::Stash;
 pub use statistics::{
     Big, Bucket, Day, Digest, Fact, Person, Ranked, SIZES, Slice, Span, Statistics, TREND, Totals,

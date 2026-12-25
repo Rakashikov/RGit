@@ -33,6 +33,8 @@ pub enum Error {
     InsideWorktree,
     #[error("there is new work in {path}, so this worktree stays")]
     WorktreeInUse { path: String },
+    #[error("{branch} is checked out in {}, so it cannot be moved from here", path.display())]
+    OpenElsewhere { branch: String, path: PathBuf },
     #[error("the repository has changed since then, so this can no longer be done safely")]
     Outdated,
     #[error("Git has cleaned up what this needs, so it cannot be brought back any more")]

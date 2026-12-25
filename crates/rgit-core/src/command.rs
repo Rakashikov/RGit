@@ -249,6 +249,20 @@ impl GitCommand {
         })
     }
 
+    /// For commands that answer a question: whether they said yes, and what they printed. Git says
+    /// no with 1, and anything above is an error.
+    pub(crate) fn answer(&self, dir: &Path) -> Result<(bool, Vec<u8>)> {
+        let output = self.start(dir, Stdio::piped())?;
+        let output = output.wait_with_output().map_err(crate::error::read)?;
+        match output.status.code() {
+            Some(code @ (0 | 1)) => Ok((code == 0, output.stdout)),
+            _ => Err(Error::Command {
+                command: self.to_string(),
+                said: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            }),
+        }
+    }
+
     /// Runs in `dir` like in a terminal with so many `columns`, in colour, and passes on what it
     /// prints as soon as it comes. Beyond `limit` bytes the command is ended.
     pub(crate) fn stream(

@@ -22,9 +22,9 @@ use gpui_kit::{
 };
 use rgit_core::{
     Branch, Choice, Comparison, Editor, Error, FileStatus, Head, ObjectId, Operation, Planned,
-    PlannedAction, Side, Step,
+    PlannedAction, Sent, Side, Step,
 };
-use rgit_hosting::{Request, RunState, Runs};
+use rgit_hosting::{Merged, Request, RunState, Runs, Stacked};
 
 use crate::{
     actions::{
@@ -58,6 +58,10 @@ use crate::{
     services,
     session::{self, EditorChoice},
     sidebar::{Sidebar, SidebarEvent},
+    stacks::{
+        self, StackEvent, StackView,
+        send::{self, Agreed},
+    },
     stage::{Stage, StageEvent},
     state::ProjectState,
     summary::{Summary, SummaryEvent},
@@ -113,12 +117,23 @@ pub struct Project {
     is_publishing: bool,
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
-    was_on_changes: bool,
-    /// Whether it is the page with the changes, and whether a conflict has it all.
-    entrance: motion::Entrance<[bool; 2]>,
+    /// The page with the changes, or the one with the stack.
+    was_on: [bool; 2],
+    /// Whether it is the page with the changes, whether a conflict has it all, and whether it is
+    /// the page with the stack.
+    entrance: motion::Entrance<[bool; 3]>,
     screen_entrance: motion::Entrance<Screen>,
     /// The mark of the shown screen in the bar.
     slider: motion::Slider,
+    stack: Entity<StackView>,
+    /// The stack has the place of the graph. It is there as soon as its files are.
+    shows_stack: bool,
+    /// The stack of this branch is shown as soon as it is known.
+    awaited_stack: Option<String>,
+    /// The conflicts of this stack are being settled. After that it is on the screen again.
+    unsettled_stack: Option<String>,
+    /// What follows after the branches were pushed.
+    sending: Option<Vec<Stacked>>,
     _subscriptions: Vec<Subscription>,
     _looking: Task<()>,
 }
@@ -152,6 +167,9 @@ impl Project {
         let merge = cx.new(|cx| MergeView::new(repository.clone(), cx));
         let stage = cx.new(|cx| Stage::new(repository.clone(), files.clone(), cx));
         let terminal = cx.new(|cx| Terminal::new(repository.clone(), window, cx));
+        let stack =
+            cx.new(|cx| StackView::new(repository.clone(), requests.clone(), watch.clone(), cx));
+        let awaited_stack = state.stack.clone();
         let commit = state.commit.as_ref().and_then(|id| id.parse().ok());
         let author = state.author.clone().map(Into::into);
         history.update(cx, |history, cx| {
@@ -168,15 +186,34 @@ impl Project {
         let explorer = cx.new(|cx| Explorer::new(repository.clone(), &state, window, cx));
         merge.update(cx, |merge, _| merge.restore(state));
         let subscriptions = vec![
-            cx.observe(&repository, |_, _, cx| cx.notify()),
+            cx.observe_in(&repository, window, |this, _, window, cx| {
+                this.await_stack(window, cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(&stack, window, |this, _, event, window, cx| match event {
+                StackEvent::Selected(showing) => {
+                    if this.shows_stack {
+                        let showing = showing.clone();
+                        this.files.update(cx, |files, cx| files.show(showing, cx));
+                    }
+                }
+                StackEvent::Resolve => {
+                    let branch = this.stack.read(cx).branch().map(ToOwned::to_owned);
+                    this.leave_stack(cx);
+                    this.unsettled_stack = branch;
+                    this.history
+                        .update(cx, |history, cx| history.go_to_changes(cx));
+                }
+                StackEvent::Send => this.ask_to_send(window, cx),
+                StackEvent::Close => this.leave_stack(cx),
+            }),
             cx.subscribe_in(&repository, window, Self::repository_event),
             cx.subscribe(&history, |this, _, event, cx| {
                 let HistoryEvent::Selected(selection) = event;
-                let showing = match selection {
-                    Selection::Uncommitted => Showing::Working,
-                    Selection::Commit { id, .. } => Showing::Commit(*id),
-                };
-                this.files.update(cx, |files, cx| files.show(showing, cx));
+                if !this.shows_stack {
+                    let showing = showing_of(Some(selection));
+                    this.files.update(cx, |files, cx| files.show(showing, cx));
+                }
                 this.lead_explorer(cx);
             }),
             cx.subscribe_in(
@@ -203,6 +240,7 @@ impl Project {
                 SidebarEvent::Reveal(id) => this.reveal(*id, window, cx),
                 SidebarEvent::ShowCommits => {
                     this.close_page(window, cx);
+                    this.leave_stack(cx);
                     this.history.update(cx, |history, cx| {
                         history.go_to_commits(window, cx);
                     });
@@ -213,6 +251,7 @@ impl Project {
                         return this.reveal(*id, window, cx);
                     }
                     this.close_page(window, cx);
+                    this.leave_stack(cx);
                     let showing = Showing::Commit(*id);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
@@ -340,7 +379,12 @@ impl Project {
             entrance: motion::Entrance::default(),
             screen_entrance: motion::Entrance::default(),
             slider: motion::Slider::default(),
-            was_on_changes: false,
+            stack,
+            shows_stack: false,
+            awaited_stack,
+            unsettled_stack: None,
+            sending: None,
+            was_on: [false; 2],
             _subscriptions: subscriptions,
             _looking: looking,
         };
@@ -368,6 +412,11 @@ impl Project {
             shows_summary: self.shows_summary,
             shows_explorer: self.shows_explorer,
             shows_runs: self.shows_runs,
+            stack: if self.shows_stack {
+                self.stack.read(cx).branch().map(ToOwned::to_owned)
+            } else {
+                self.awaited_stack.clone()
+            },
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
@@ -414,7 +463,8 @@ impl Project {
     /// The keys go with the page: its list gets them, whatever was clicked to turn it.
     fn page_turned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_on_changes = self.is_on_changes(cx);
-        if std::mem::replace(&mut self.was_on_changes, is_on_changes) == is_on_changes {
+        let is_on = [is_on_changes, self.is_on_stack(cx)];
+        if std::mem::replace(&mut self.was_on, is_on) == is_on {
             return;
         }
         if !is_on_changes && std::mem::take(&mut self.finds) {
@@ -431,6 +481,7 @@ impl Project {
             return filter.update(cx, |filter, cx| filter.focus(window, cx));
         }
         self.close_page(window, cx);
+        self.leave_stack(cx);
         if self.is_on_changes(cx) {
             self.finds = self
                 .history
@@ -529,7 +580,7 @@ impl Project {
                 let commit = self
                     .history
                     .update(cx, |history, cx| history.change_arrived(cx));
-                if let Some(at) = commit.filter(|_| self.is_on_screen) {
+                if let Some(at) = commit.filter(|_| self.is_on_screen && !self.shows_stack) {
                     effects::play(Cue::Committed(at), cx);
                 }
                 return;
@@ -551,6 +602,17 @@ impl Project {
                 }
                 self.light_up(operation, window, cx);
                 match &**operation {
+                    // The page of the stack, or the way back to it, stays as it is otherwise.
+                    Operation::StackBranch { name, .. } => {
+                        self.awaited_stack = Some(name.clone());
+                    }
+                    Operation::Link { links } => {
+                        let placed = links.iter().rev().find(|link| link.on.is_some());
+                        if let Some(link) = placed.filter(|_| !self.shows_stack) {
+                            self.awaited_stack = Some(link.branch.clone());
+                        }
+                    }
+                    Operation::SendStack { .. } => self.send_requests(window, cx),
                     // It was made to work in it.
                     Operation::AddWorktree { path, .. } => {
                         window.dispatch_action(Box::new(OpenPath(path.into())), cx);
@@ -564,16 +626,20 @@ impl Project {
                     return;
                 };
                 let note = Notification::success(text);
-                if *undoable {
+                let repository = self.repository.read(cx);
+                let step = repository.journal().next_undo().filter(|_| *undoable);
+                if let Some(step) = step.cloned() {
                     let project = cx.entity();
                     note.action(move |_, _, cx| {
-                        let project = project.clone();
+                        let (project, step) = (project.clone(), step.clone());
                         Button::new("undo it")
                             .link()
                             .label("Undo")
                             .on_click(cx.listener(move |note, _, window, cx| {
-                                project.update(cx, |project, cx| project.undo(1, window, cx));
                                 note.dismiss(window, cx);
+                                project.update(cx, |project, cx| {
+                                    project.undo_only(&step, window, cx);
+                                });
                             }))
                     })
                 } else {
@@ -588,14 +654,18 @@ impl Project {
             }
             RepositoryEvent::Paused { title, .. } => {
                 effects::play(Cue::Paused, cx);
-                self.history
-                    .update(cx, |history, cx| history.go_to_changes(cx));
+                // The stack tells itself what to do next.
+                if !self.shows_stack {
+                    self.history
+                        .update(cx, |history, cx| history.go_to_changes(cx));
+                }
                 Notification::warning("Resolve the conflicts, then go on or abort.")
                     .title(format!("{title} is paused"))
             }
             RepositoryEvent::Failed { title, said } => {
                 effects::play(Cue::Failed, cx);
                 self.is_publishing = false;
+                self.sending = None;
                 Notification::error(said.clone())
                     .title(title.clone())
                     .autohide(false)
@@ -610,13 +680,17 @@ impl Project {
             return;
         }
         let head = self.history.read(cx).head_place(cx);
+        // On the page of a stack there is no graph where that could be.
+        let head = head.filter(|_| !self.shows_stack);
         let changes = self.history.read(cx).changes_place(cx);
         let mouse = (!window.last_input_was_keyboard()).then(|| window.mouse_position());
         let cue = match operation {
-            Operation::Push { .. } | Operation::PushTag { .. } => {
+            Operation::Push { .. } | Operation::PushTag { .. } | Operation::SendStack { .. } => {
                 head.map(|at| Cue::Pushed(at, history::CHARGE))
             }
             Operation::Switch { .. }
+            | Operation::StackBranch { .. }
+            | Operation::Tidy { .. }
             | Operation::Track { .. }
             | Operation::Checkout { .. }
             | Operation::StartBisect { .. }
@@ -644,8 +718,280 @@ impl Project {
         }
     }
 
+    fn is_on_stack(&self, cx: &App) -> bool {
+        self.shows_stack && matches!(self.files.read(cx).showing(), Showing::Branch(_))
+    }
+
+    pub fn stack(&self) -> &Entity<StackView> {
+        &self.stack
+    }
+
+    /// Back to the graph, or to the changes: whatever was chosen there.
+    pub fn leave_stack(&mut self, cx: &mut Context<Self>) {
+        self.awaited_stack = None;
+        self.unsettled_stack = None;
+        if !std::mem::take(&mut self.shows_stack) {
+            return;
+        }
+        self.stack.update(cx, |stack, _| stack.close());
+        let showing = showing_of(self.history.read(cx).selected().as_ref());
+        self.files.update(cx, |files, cx| files.show(showing, cx));
+        cx.notify();
+    }
+
+    fn enter_stack(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Before it is opened: it says then what stands beside it.
+        let was_shown = std::mem::replace(&mut self.shows_stack, true);
+        let is_there = self.stack.update(cx, |stack, cx| stack.open(branch, cx));
+        if is_there {
+            self.awaited_stack = None;
+            self.unsettled_stack = None;
+            self.stack.focus_handle(cx).focus(window, cx);
+        } else {
+            self.shows_stack = was_shown;
+        }
+        cx.notify();
+        is_there
+    }
+
+    /// The repository was read again.
+    fn await_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(branch) = self.awaited_stack.clone() {
+            self.enter_stack(&branch, window, cx);
+        }
+        let repository = self.repository.read(cx);
+        let is_settled = repository.progress().is_none() && repository.running().is_none();
+        if is_settled && let Some(branch) = self.unsettled_stack.take() {
+            self.enter_stack(&branch, window, cx);
+        }
+    }
+
+    /// The stack of a branch, or of the current one. When there is none, a way to begin one.
+    pub fn show_stack(
+        &mut self,
+        branch: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.repository.read(cx);
+        let head = repository.refs().and_then(|refs| refs.head.branch());
+        // In the middle of a move there is no current branch, but there is a stack.
+        let shown = self.stack.read(cx).branch();
+        let only = || {
+            let first = repository.stacks().first()?;
+            first.floors.last().map(|floor| floor.branch.as_str())
+        };
+        let Some(branch) = branch.or(head).or(shown).or_else(only) else {
+            let note = Notification::warning("Switch to a branch first.");
+            return window.push_notification(note.title("No stack here"), cx);
+        };
+        let branch = branch.to_owned();
+        let offered = repository.offered_stack().to_vec();
+        self.close_page(window, cx);
+        if self.enter_stack(&branch, window, cx) {
+            return;
+        }
+        if offered.iter().any(|link| link.branch == branch) {
+            let names: Vec<_> = offered.iter().map(|link| link.branch.as_str()).collect();
+            let text = format!(
+                "They already stand on each other: {}. RGit keeps them together from now on. No \
+                 commit changes.",
+                names.join(", ")
+            );
+            let view = cx.entity();
+            let title = "Make it a stack".to_owned();
+            return dialogs::confirm_text(
+                title,
+                text,
+                false,
+                move |window, cx| {
+                    let link = Perform(Operation::Link {
+                        links: offered.clone(),
+                    });
+                    view.update(cx, |this, cx| this.perform(&link, window, cx));
+                },
+                window,
+                cx,
+            );
+        }
+        self.ask_floor(branch, window, cx);
+    }
+
+    /// A new branch on top of another one, as a part of its stack.
+    fn ask_floor(&mut self, on: String, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let Some(main) = repository.main_branch().map(ToOwned::to_owned) else {
+            let note = "RGit does not know which branch the stack goes into in the end.";
+            return window.push_notification(Notification::warning(note), cx);
+        };
+        let below = on.clone();
+        let read = repository.read(
+            move |repo| {
+                let refs = repo.refs()?;
+                let at = refs.branch(&below).map(|branch| branch.id);
+                Ok(at.zip(Some(repo.foundation(&refs, &below, &main)?)))
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let found = read.await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                let (at, links) = match found {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        let note = Notification::warning(format!("{on} is not there any more."));
+                        return window.push_notification(note, cx);
+                    }
+                    Err(error) => {
+                        let note = Notification::error(error.to_string());
+                        return window.push_notification(note, cx);
+                    }
+                };
+                let view = cx.entity();
+                dialogs::ask(
+                    format!("New branch on top of {on}"),
+                    "Create branch",
+                    Questions {
+                        fields: vec![Field::new("Name", "feature/name", "")],
+                        ..Questions::default()
+                    },
+                    move |answers, window, cx| {
+                        let operation = Operation::StackBranch {
+                            name: branch_name(answers)?,
+                            on: on.clone(),
+                            at,
+                            links: links.clone(),
+                        };
+                        view.update(cx, |this, cx| {
+                            this.perform(&Perform(operation), window, cx);
+                        });
+                        Ok(())
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Shows what goes to the server, before it does.
+    fn ask_to_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stack) = self.stack.read(cx).stack().cloned() else {
+            return;
+        };
+        let (repository, requests) = (self.repository.read(cx), self.requests.read(cx));
+        let word = requests
+            .project()
+            .map_or("pull request", |project| project.service.request());
+        let has_account = requests.account(cx).is_some();
+        let rows = send::rows(
+            &stack,
+            word,
+            |branch| {
+                let request = requests.of_branch(branch)?;
+                Some((request.number, request.into.clone()))
+            },
+            |branch| stacks::known_there(repository, branch),
+        );
+        let view = cx.entity();
+        let trunk = stacks::on_server(&stack.trunk, &stack).to_owned();
+        let send = move |agreed, window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                this.send_stack(agreed, trunk.clone(), window, cx);
+            });
+        };
+        send::open(&stack, rows, word, has_account, send, window, cx);
+    }
+
+    /// Requests that would look as if they were merged step aside first. Then all branches go, and
+    /// then the requests follow.
+    fn send_stack(
+        &mut self,
+        Agreed { branches, floors }: Agreed,
+        trunk: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remotes = self.repository.read(cx).remotes().iter();
+        let mut names = remotes.map(|(name, _)| name);
+        let first = names.clone().next().cloned();
+        let origin = names.find(|name| *name == "origin").cloned();
+        let Some(remote) = origin.or(first) else {
+            return;
+        };
+        let requests = self.requests.read(cx);
+        let push = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if branches.is_empty() {
+                this.send_requests(window, cx);
+            } else {
+                // The dialog has said what is replaced.
+                this.run(Operation::SendStack { remote, branches }, cx);
+            }
+        };
+        let (Some(account), Some(project)) = (requests.account(cx), requests.project().cloned())
+        else {
+            return push(self, window, cx);
+        };
+        self.sending = Some(floors.clone());
+        let ready = hosting::call(account, cx, move |client| {
+            client.make_way(&project, &trunk, &floors)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let ready = ready.await;
+            let _ = this.update_in(cx, |this, window, cx| match ready {
+                Ok(()) => push(this, window, cx),
+                Err(problem) => {
+                    this.sending = None;
+                    fail("Nothing was sent", problem, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The branches have arrived: now their requests.
+    fn send_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(floors) = self.sending.take() else {
+            return;
+        };
+        let requests = self.requests.read(cx);
+        let (Some(account), Some(project)) = (requests.account(cx), requests.project().cloned())
+        else {
+            return;
+        };
+        let word = project.service.request();
+        let done = hosting::call(account, cx, move |client| {
+            client.stack_requests(&project, &floors)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let done = done.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match done {
+                    Ok(created) if created.is_empty() => {}
+                    Ok(created) => {
+                        let names: Vec<_> = created.iter().map(|one| format!("#{one}")).collect();
+                        let text = format!("Created {word} {}", names.join(", "));
+                        window.push_notification(Notification::success(text), cx);
+                    }
+                    Err(problem) => {
+                        let text = format!(
+                            "{problem} The branches are on the server. Send again to finish the \
+                             requests."
+                        );
+                        fail("Not all requests are done", text.into(), window, cx);
+                    }
+                }
+                this.requests
+                    .update(cx, |requests, cx| requests.refresh(true, cx));
+            });
+        })
+        .detach();
+    }
+
     pub fn reveal(&mut self, id: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_statistics(window, cx);
+        self.leave_stack(cx);
         self.history
             .update(cx, |history, cx| history.reveal(id, window, cx));
     }
@@ -690,6 +1036,22 @@ impl Project {
     }
 
     /// Takes back so many steps. What they have changed on a server is asked about first.
+    /// Takes back this step and no other. A notification stays for a while, and by then the newest
+    /// step may be a different one.
+    fn undo_only(&mut self, step: &Step, window: &mut Window, cx: &mut Context<Self>) {
+        let journal = self.repository.read(cx).journal();
+        if journal.next_undo() == Some(step) {
+            return self.undo(1, window, cx);
+        }
+        let note = if journal.undoable().any(|one| one == step) {
+            "Other changes came after it. The list beside Undo takes back several at once."
+        } else {
+            "It is undone already."
+        };
+        let note = Notification::info(note).title(step.title().to_owned());
+        window.push_notification(note, cx);
+    }
+
     pub fn undo(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.repository.read(cx);
         let on_server = repository.undo_on_server(count);
@@ -708,7 +1070,8 @@ impl Project {
     }
 
     fn go_back(&mut self, count: usize, leaves_servers: bool, cx: &mut Context<Self>) {
-        if let Some(at) = self.history.read(cx).head_place(cx) {
+        let head = self.history.read(cx).head_place(cx);
+        if let Some(at) = head.filter(|_| !self.shows_stack) {
             effects::play(Cue::Undone(at), cx);
         }
         self.history
@@ -749,7 +1112,21 @@ impl Project {
         self.push_as(false, true, window, cx);
     }
 
+    /// The current branch, when its commits have moved with its stack. The server would refuse a
+    /// push then, and a pull would bring the old ones back beside the new ones.
+    fn moved_branch(&self, cx: &App) -> Option<String> {
+        let repository = self.repository.read(cx);
+        let head = repository.refs()?.head.branch()?;
+        let mut floors = repository.stacks().iter().flat_map(|stack| &stack.floors);
+        let floor = floors.find(|floor| floor.branch == head)?;
+        matches!(floor.sent, Sent::Replaces { .. }).then(|| head.to_owned())
+    }
+
     fn push_as(&mut self, force: bool, tags: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !force && let Some(branch) = self.moved_branch(cx) {
+            self.show_stack(Some(&branch), window, cx);
+            return self.ask_to_send(window, cx);
+        }
         let repository = self.repository.read(cx);
         let branch = repository.refs().and_then(|refs| refs.current());
         let Some(source) = branch.and_then(|branch| self.destination(branch, cx)) else {
@@ -815,6 +1192,14 @@ impl Project {
     }
 
     pub fn pull(&mut self, _: &Pull, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(branch) = self.moved_branch(cx) {
+            let note = format!(
+                "The commits of {branch} have moved, and the server has the old ones. Send the \
+                 stack instead."
+            );
+            self.show_stack(Some(&branch), window, cx);
+            return window.push_notification(Notification::warning(note), cx);
+        }
         let rebase = session::settings(cx).pull_with_rebase;
         self.perform(&Perform(Operation::Pull { rebase }), window, cx);
     }
@@ -850,6 +1235,7 @@ impl Project {
                 window,
                 cx,
             ),
+            Question::NewFloor { on } => self.ask_floor(on, window, cx),
             Question::RenameBranch { name: from } => dialogs::ask(
                 format!("Rename {from}"),
                 "Rename branch",
@@ -1330,75 +1716,138 @@ impl Project {
                 };
                 self.perform(&Perform(operation), window, cx);
             }
-            RequestStep::Merge | RequestStep::Close => {
-                let is_merge = step == RequestStep::Merge;
-                let verb = if is_merge { "Merge" } else { "Close" };
-                let requests = self.requests.read(cx);
-                let (Some(project), Some(account)) =
-                    (requests.project().cloned(), requests.account(cx))
-                else {
-                    return;
-                };
-                let text = if is_merge {
-                    format!(
-                        "{} goes into {} on {}. RGit cannot undo that.",
-                        request.from,
-                        request.into,
-                        project.service.name()
-                    )
-                } else {
-                    "Nothing is merged. It can be opened again on the service.".to_owned()
-                };
-                let view = cx.entity();
-                dialogs::confirm_text(
-                    format!("{verb} #{number}"),
-                    text,
-                    false,
-                    move |window, cx| {
-                        let (project, request) = (project.clone(), request.clone());
-                        let done = hosting::call(account.clone(), cx, move |client| {
-                            if is_merge {
-                                client.merge_request(&project, &request)
-                            } else {
-                                client.close_request(&project, request.number)
+            RequestStep::Merge | RequestStep::Close => self.finish(request, step, window, cx),
+        }
+    }
+
+    /// Asks, and then merges or closes a request.
+    fn finish(
+        &mut self,
+        request: Request,
+        step: RequestStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = self.requests.read(cx);
+        let (Some(project), Some(account)) = (requests.project().cloned(), requests.account(cx))
+        else {
+            return;
+        };
+        let is_on_other = requests.of_branch(&request.into).is_some();
+        if step != RequestStep::Merge || !is_on_other {
+            return self.ask_to_finish(request, step, &[], window, cx);
+        }
+        // On GitHub those below it may go along. That has to be said before.
+        let number = request.number;
+        let below = hosting::call(account, cx, move |client| {
+            client.merged_along(&project, number)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let below = below.await;
+            let _ = this.update_in(cx, |this, window, cx| match below {
+                Ok(below) => this.ask_to_finish(request, step, &below, window, cx),
+                Err(problem) => fail("The service refused", problem, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn ask_to_finish(
+        &mut self,
+        request: Request,
+        step: RequestStep,
+        below: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let number = request.number;
+        let is_merge = step == RequestStep::Merge;
+        let verb = if is_merge { "Merge" } else { "Close" };
+        let requests = self.requests.read(cx);
+        let (Some(project), Some(account)) = (requests.project().cloned(), requests.account(cx))
+        else {
+            return;
+        };
+        let text = if is_merge && !below.is_empty() {
+            let names: Vec<_> = below.iter().map(|one| format!("#{one}")).collect();
+            format!(
+                "It is part of a stack, so {} on {} with it. RGit cannot undo that.",
+                match names.as_slice() {
+                    [one] => format!("{one} is merged"),
+                    all => format!("{} are merged", all.join(", ")),
+                },
+                project.service.name()
+            )
+        } else if is_merge {
+            format!(
+                "{} goes into {} on {}. RGit cannot undo that.",
+                request.from,
+                request.into,
+                project.service.name()
+            )
+        } else {
+            "Nothing is merged. It can be opened again on the service.".to_owned()
+        };
+        let view = cx.entity();
+        dialogs::confirm_text(
+            format!("{verb} #{number}"),
+            text,
+            false,
+            move |window, cx| {
+                let (project, request) = (project.clone(), request.clone());
+                let done = hosting::call(account.clone(), cx, move |client| {
+                    if is_merge {
+                        client.merge_request(&project, &request)
+                    } else {
+                        client
+                            .close_request(&project, request.number)
+                            .map(|()| Merged::Done)
+                    }
+                });
+                view.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = done.await;
+                        let _ = this.update_in(cx, |this, window, cx| match result {
+                            Ok(merged) => {
+                                let is_merge = is_merge.then_some(merged);
+                                this.request_done(is_merge, number, window, cx);
+                            }
+                            Err(problem) => {
+                                fail("The service refused", problem, window, cx);
                             }
                         });
-                        view.update(cx, |_, cx| {
-                            cx.spawn_in(window, async move |this, cx| {
-                                let result = done.await;
-                                let _ = this.update_in(cx, |this, window, cx| match result {
-                                    Ok(()) => this.request_done(is_merge, number, window, cx),
-                                    Err(problem) => {
-                                        fail("The service refused", problem, window, cx);
-                                    }
-                                });
-                            })
-                            .detach();
-                        });
-                    },
-                    window,
-                    cx,
-                );
-            }
-        }
+                    })
+                    .detach();
+                });
+            },
+            window,
+            cx,
+        );
     }
 
     fn request_done(
         &mut self,
-        is_merge: bool,
+        merged: Option<Merged>,
         number: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let verb = if is_merge { "Merged" } else { "Closed" };
-        window.push_notification(Notification::success(format!("{verb} #{number}")), cx);
+        let text = match merged {
+            Some(Merged::Done) => format!("Merged #{number}"),
+            Some(Merged::Queued) => format!("#{number} waits for its turn to be merged"),
+            None => format!("Closed #{number}"),
+        };
+        window.push_notification(Notification::success(text), cx);
         self.requests
             .update(cx, |requests, cx| requests.refresh(true, cx));
-        self.history
-            .update(cx, |history, cx| history.go_to_changes(cx));
-        self.files
-            .update(cx, |files, cx| files.show(Showing::Working, cx));
-        if is_merge {
+        // The stack stays: it says what comes next.
+        if !self.shows_stack {
+            self.history
+                .update(cx, |history, cx| history.go_to_changes(cx));
+            self.files
+                .update(cx, |files, cx| files.show(Showing::Working, cx));
+        }
+        if merged.is_some() {
             self.run(Operation::Fetch, cx);
         }
     }
@@ -1480,6 +1929,7 @@ impl Project {
                         words,
                     };
                     this.close_page(window, cx);
+                    this.leave_stack(cx);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
                 }
                 _ => window.push_notification(
@@ -1673,6 +2123,7 @@ impl Project {
 
     pub fn compare(&mut self, compare: &Compare, window: &mut Window, cx: &mut Context<Self>) {
         self.close_page(window, cx);
+        self.leave_stack(cx);
         let Compare { from, to } = compare.clone();
         let showing = Showing::Between { from, to };
         self.files.update(cx, |files, cx| files.show(showing, cx));
@@ -1863,6 +2314,7 @@ impl Project {
         let is_open = !self.has_overview(cx);
         if is_open {
             self.close_page(window, cx);
+            self.leave_stack(cx);
             let selected = match self.history.read(cx).selected() {
                 Some(Selection::Commit { id, .. }) => Some(id),
                 _ => None,
@@ -1931,6 +2383,7 @@ impl Project {
                     SummaryEvent::Reveal(id) => this.reveal(*id, window, cx),
                     SummaryEvent::Find(path) => {
                         this.close_page(window, cx);
+                        this.leave_stack(cx);
                         this.history.update(cx, |history, cx| {
                             history.go_to_commits(window, cx);
                             history.find_text(path, window, cx);
@@ -2484,6 +2937,14 @@ fn counted(label: &str, count: usize) -> String {
     }
 }
 
+/// What stands below the graph for what is chosen in it.
+fn showing_of(selection: Option<&Selection>) -> Showing {
+    match selection {
+        Some(Selection::Commit { id, .. }) => Showing::Commit(*id),
+        _ => Showing::Working,
+    }
+}
+
 fn fail(title: &'static str, problem: SharedString, window: &mut Window, cx: &mut App) {
     let note = Notification::error(problem).title(title).autohide(false);
     window.push_notification(note, cx);
@@ -2521,6 +2982,15 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::Push { branch, to, .. } if branch != to => format!("Pushed {branch} to {to}"),
         Operation::Push { branch, .. } => format!("Pushed {branch}"),
         Operation::PushTag { name, .. } => format!("Pushed tag {name}"),
+        Operation::StackBranch { name, on, .. } => format!("{name} stands on {on}"),
+        Operation::Restack { floors, .. } => {
+            format!("Restacked {}", stacks::counted(floors.len(), "branch"))
+        }
+        Operation::Tidy { gone, .. } if gone.is_empty() => "Took over what the server has".into(),
+        Operation::Tidy { gone, .. } => format!("Tidied up {}", gone.join(", ")),
+        Operation::SendStack { branches, .. } => {
+            format!("Sent {}", stacks::counted(branches.len(), "branch"))
+        }
         Operation::Merge { branch } => format!("Merged {branch}"),
         Operation::Rebase { onto } => format!("Rebased onto {onto}"),
         Operation::Rearrange { .. } => "History rewritten".into(),
@@ -2568,6 +3038,7 @@ impl Focusable for Project {
         match &self.overview {
             // One that folds away has nothing more to say.
             Some(overview) if overview.read(cx).is_open() => overview.focus_handle(cx),
+            _ if self.is_on_stack(cx) => self.stack.focus_handle(cx),
             _ if self.merge.read(cx).is_active() => self.merge.focus_handle(cx),
             _ if self.is_on_changes(cx) => self.files.focus_handle(cx),
             _ => self.history.focus_handle(cx),
@@ -2592,10 +3063,16 @@ impl Render for Project {
             .update(cx, |merge, _| merge.set_alone(is_on_changes));
         self.diff.update(cx, |diff, _| diff.set_alone(is_wide));
         let screen = self.screen();
-        self.entrance.update([is_on_changes, is_wide], window, cx);
+        let is_on_stack = self.is_on_stack(cx);
+        self.entrance
+            .update([is_on_changes, is_wide, is_on_stack], window, cx);
         self.screen_entrance.update(screen, window, cx);
         self.sidebar
             .update(cx, |sidebar, _| sidebar.set_on_changes(is_on_changes));
+        let branch = self.stack.read(cx).branch().filter(|_| is_on_stack);
+        let branch = branch.map(|branch| SharedString::from(branch.to_owned()));
+        self.sidebar
+            .update(cx, |sidebar, _| sidebar.set_on_stack(branch));
         self.files
             .update(cx, |files, _| files.set_composer_apart(is_on_changes));
         let summary = self.summary.clone().filter(|_| self.shows_summary);
@@ -2606,7 +3083,9 @@ impl Render for Project {
         } else if self.shows_runs {
             self.runs.clone().into_any_element()
         } else {
-            let panels = if is_on_changes {
+            let panels = if is_on_stack {
+                self.render_stack(cx)
+            } else if is_on_changes {
                 self.render_changes(window, cx)
             } else {
                 self.render_panels(window, cx)
@@ -2738,6 +3217,35 @@ impl Project {
                         .child(div().flex_1().min_h_0().child(file))
                         .child(composer),
                 ),
+            )
+            .into_any_element()
+    }
+
+    /// The branches on each other, and beside them only what the chosen one adds.
+    fn render_stack(&self, cx: &App) -> AnyElement {
+        controls::columns("stack", cx)
+            .child(
+                resizable_panel()
+                    .size_range(theme::STACK_WIDTH)
+                    .child(self.stack.clone()),
+            )
+            .child(
+                resizable_panel()
+                    .size(controls::size("stack", theme::ADDED_WIDTH, cx))
+                    .size_range(theme::ADDED_RANGE)
+                    .child(
+                        controls::rows("stack files", cx)
+                            .child(
+                                resizable_panel()
+                                    .size(controls::size(
+                                        "stack files",
+                                        theme::ADDED_FILES_HEIGHT,
+                                        cx,
+                                    ))
+                                    .child(self.files.clone()),
+                            )
+                            .child(resizable_panel().child(self.diff.clone())),
+                    ),
             )
             .into_any_element()
     }

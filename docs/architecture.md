@@ -189,6 +189,19 @@ through GraphQL. A token that may not use it still gets the remarks.
 `Say` is the only way to write. A remark and an approval belong to the commit that was looked at: what was pushed since is
 not approved unseen. A text that was refused comes back into its form.
 
+## A stack of branches
+
+- What stands on what is written into `.git/config`, as `branch.<name>.rgit-parent` and `rgit-base`: the branch below, and the commit
+  where the own commits begin. `rgit-core/src/stack.rs` reads it into a `Stack` of `Floor`s. Without the base nobody could tell the own
+  commits from old versions of the ones below.
+- `Operation::Restack` moves the whole stack in one `git rebase --interactive --update-refs` with a plan that RGit has written. So there is
+  one Continue and one Abort, Git changes the branches only at the end, and one step of the undo takes back all of it, on any branch.
+- `Operation::SendStack` pushes all branches with `--atomic` and a lease for exactly the commit the user has seen.
+- `Repo::outlook` tries in the background what the stack needs: whether branches were merged on the server, and where a move would stop.
+- `rgit/src/stacks.rs` is the page. `next` decides what the one button does, and is a plain function with tests.
+- The requests follow after the push (`rgit-hosting/src/stack.rs`). When the order has changed they step aside before it: a service takes
+  a request as merged once its commits are in the branch it goes into.
+
 ## Pipelines, from the service to the line of a log
 
 `rgit-hosting/src/runs.rs` turns the answers of GitHub and GitLab into `Run`, `Job`, `Step` and `Log`. The token is not sent along when

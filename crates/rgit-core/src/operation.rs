@@ -1,6 +1,6 @@
 use gix::ObjectId;
 
-use crate::{Choice, Error, GitCommand, Result, Seen, Side, Verdict};
+use crate::{Choice, Error, GitCommand, Link, Moving, On, Result, Seen, Sending, Side, Verdict};
 
 /// A change the user can ask for, as plain data.
 ///
@@ -101,6 +101,40 @@ pub enum Operation {
     Rearrange {
         base: Option<ObjectId>,
         plan: Vec<Planned>,
+    },
+    /// Creates a branch on top of `on`, as a part of the same stack, and switches to it.
+    StackBranch {
+        name: String,
+        on: String,
+        at: ObjectId,
+        /// What `on` stands on, when it was not a part of a stack yet.
+        links: Vec<Link>,
+    },
+    /// Says which branches stand on which. No commit changes.
+    Link {
+        links: Vec<Link>,
+    },
+    /// Moves branches of a stack onto the newest version of what is below them.
+    Restack {
+        onto: ObjectId,
+        /// From the bottom to the top.
+        floors: Vec<Moving>,
+        /// The new order, which counts from the moment the branches have moved.
+        links: Vec<Link>,
+    },
+    /// Removes branches of a stack that are merged, and takes over what the server has made of the
+    /// others.
+    Tidy {
+        gone: Vec<String>,
+        /// Where to go when the current branch is one of them.
+        switch_to: Option<String>,
+        links: Vec<Link>,
+        floors: Vec<Moving>,
+    },
+    /// Sends several branches at once: all of them arrive, or none.
+    SendStack {
+        remote: String,
+        branches: Vec<Sending>,
     },
     /// Makes changes a part of an earlier commit of the current branch.
     AddTo {
@@ -364,6 +398,31 @@ impl Operation {
             Self::Merge { branch } => format!("Merge {branch}"),
             Self::Rebase { onto } => format!("Rebase onto {onto}"),
             Self::Rearrange { .. } => "Rearrange commits".into(),
+            Self::StackBranch { name, on, .. } => format!("Create {name} on {on}"),
+            Self::Link { links } => match links.as_slice() {
+                [Link { branch, on: None }, ..] => format!("Take {branch} out of its stack"),
+                [
+                    Link {
+                        branch,
+                        on: Some(on),
+                    },
+                ] => format!("Put {branch} on {}", on.parent),
+                links => format!("Stack {} branches", links.len()),
+            },
+            Self::Restack { floors, .. } => match floors.as_slice() {
+                [floor] => format!("Restack {}", floor.branch),
+                floors => format!("Restack {} branches", floors.len()),
+            },
+            Self::Tidy { gone, floors, .. } => match (gone.as_slice(), floors.as_slice()) {
+                ([], [floor]) => format!("Take over {} from the server", floor.branch),
+                ([], floors) => format!("Take over {} branches from the server", floors.len()),
+                ([one], _) => format!("Tidy up after {one}"),
+                (gone, _) => format!("Tidy up after {} branches", gone.len()),
+            },
+            Self::SendStack { branches, .. } => match branches.as_slice() {
+                [one] => format!("Push {}", one.branch),
+                all => format!("Push {} branches", all.len()),
+            },
             Self::AddTo { commit, .. } => format!("Add to {}", short(commit)),
             Self::CherryPick { commit, .. } => format!("Cherry-pick {}", short(commit)),
             Self::Revert { commit, .. } => format!("Revert {}", short(commit)),
@@ -533,6 +592,61 @@ impl Operation {
             Self::Merge { branch } => GitCommand::new(["merge", "--no-edit", name(branch)?]),
             Self::Rebase { onto } => GitCommand::new(["rebase", "--autostash", name(onto)?]),
             Self::Rearrange { base, .. } => by_plan(*base),
+            Self::StackBranch {
+                name: branch,
+                on,
+                at,
+                links,
+            } => {
+                let link = Link {
+                    branch: name(branch)?.to_owned(),
+                    on: Some(On {
+                        parent: name(on)?.to_owned(),
+                        base: *at,
+                    }),
+                };
+                let create = GitCommand::new(["switch", "--no-track", "-c", branch]);
+                let mut commands = vec![create.arg(at.to_string())];
+                commands.extend(links.iter().chain([&link]).flat_map(Link::commands));
+                return Ok(commands);
+            }
+            Self::Tidy {
+                gone,
+                switch_to,
+                links,
+                floors,
+            } => {
+                let mut commands = Vec::new();
+                if let Some(branch) = switch_to {
+                    commands.push(GitCommand::new(["switch", name(branch)?]));
+                }
+                commands.extend(links.iter().flat_map(Link::commands));
+                if !gone.is_empty() {
+                    commands.push(GitCommand::new(["branch", "-D", "--"]).args(gone));
+                }
+                // Last, because it can stop.
+                if let Some(from) = floors.first().and_then(|floor| floor.from) {
+                    commands.push(restack(from));
+                }
+                return Ok(commands);
+            }
+            Self::Link { links } => return Ok(links.iter().flat_map(Link::commands).collect()),
+            Self::Restack { onto, .. } => restack(*onto),
+            Self::SendStack { remote, branches } => {
+                let command =
+                    GitCommand::new(["push", "--porcelain", "--atomic", "--set-upstream"]);
+                let command = command.args(branches.iter().map(|one| {
+                    // Exactly what the user has seen, not what was fetched meanwhile.
+                    let there = one.replaces.map(|id| id.to_string()).unwrap_or_default();
+                    format!("--force-with-lease=refs/heads/{}:{there}", one.branch)
+                }));
+                let mut command = command.arg(name(remote)?);
+                for one in branches {
+                    let branch = name(&one.branch)?;
+                    command = command.arg(format!("refs/heads/{branch}:refs/heads/{branch}"));
+                }
+                command
+            }
             Self::AddTo {
                 commit,
                 base,
@@ -719,7 +833,10 @@ impl Operation {
             | Self::AddRemote { .. }
             | Self::RemoveRemote { .. }
             | Self::SetAuthor { .. }
-            | Self::UnsetAuthor { .. } => false,
+            | Self::UnsetAuthor { .. }
+            | Self::StackBranch { .. }
+            | Self::Link { .. }
+            | Self::SendStack { .. } => false,
             Self::Stage { .. }
             | Self::Unstage { .. }
             | Self::StageLines(_)
@@ -735,6 +852,8 @@ impl Operation {
             | Self::Merge { .. }
             | Self::Rebase { .. }
             | Self::Rearrange { .. }
+            | Self::Restack { .. }
+            | Self::Tidy { .. }
             | Self::AddTo { .. }
             | Self::CherryPick { .. }
             | Self::Revert { .. }
@@ -759,6 +878,7 @@ impl Operation {
             Self::Merge { .. }
                 | Self::Rebase { .. }
                 | Self::Rearrange { .. }
+                | Self::Restack { .. }
                 | Self::CherryPick { .. }
                 | Self::Revert { .. }
                 | Self::Pull { .. }
@@ -790,6 +910,15 @@ impl Operation {
                 | Self::RestoreFile { .. }
         )
     }
+}
+
+/// The rebase that moves branches by the plan that was written for it.
+fn restack(onto: ObjectId) -> GitCommand {
+    // A commit whose changes are there already is left out instead of stopping.
+    GitCommand::new(["-c", TAKE_PLAN, "rebase", "--interactive"])
+        .args(["--autostash", "--no-autosquash", "--update-refs"])
+        .args(["--keep-empty", "--empty=drop"])
+        .arg(onto.to_string())
 }
 
 /// Rewrites the commits after `base` the way the plan says.

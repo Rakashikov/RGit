@@ -25,13 +25,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     uniform_list,
 };
-use rgit_core::{Divergence, ObjectId, Operation, Worktree, WorktreeFrom};
+use rgit_core::{Divergence, ObjectId, Operation, Sent, Worktree, WorktreeFrom};
 use rgit_hosting::{Checks, Service};
 
 use crate::{
     actions::{
         Ask, Browse, Compare, Copy, GoToChanges, NewBranchHere, OnRequest, OpenPage, OpenPath,
-        Page, Perform, Question, RequestStep, RevealFolder, Scope, SearchIn, ShowClashes, ShowOnly,
+        OpenStack, Page, Perform, Question, RequestStep, RevealCommit, RevealFolder, Scope,
+        SearchIn, ShowClashes, ShowOnly,
     },
     clashes, controls,
     files::{header, selected},
@@ -39,7 +40,7 @@ use crate::{
     motion,
     repository::Repository,
     runs::{self, watch::Watch},
-    session,
+    session, stacks,
     state::ProjectState,
     theme, worktrees,
 };
@@ -66,6 +67,8 @@ pub struct Sidebar {
     items: Vec<Item>,
     /// The page with the uncommitted changes is on the screen.
     is_on_changes: bool,
+    /// The branch that is chosen on the page of its stack, while that is on the screen.
+    on_stack: Option<SharedString>,
     scroll: UniformListScrollHandle,
     _subscriptions: [Subscription; 4],
 }
@@ -84,6 +87,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
+    Stacks,
     Branches,
     Worktrees,
     Modules,
@@ -94,7 +98,8 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
+        Self::Stacks,
         Self::Branches,
         Self::Worktrees,
         Self::Modules,
@@ -106,6 +111,7 @@ impl Section {
 
     fn title(self) -> &'static str {
         match self {
+            Self::Stacks => "Stacks",
             Self::Branches => "Branches",
             Self::Worktrees => "Worktrees",
             Self::Modules => "Submodules",
@@ -118,6 +124,7 @@ impl Section {
 
     fn icon(self) -> IconName {
         match self {
+            Self::Stacks => IconName::Layers,
             Self::Branches => IconName::GitBranch,
             Self::Worktrees => IconName::FolderGit2,
             Self::Modules => IconName::Package,
@@ -164,6 +171,21 @@ struct Name {
     clashes: usize,
     /// The folder this is, or the other one that has the branch.
     folder: Option<Folder>,
+    stacked: Option<InStack>,
+}
+
+/// A line of the list of stacks.
+#[derive(Clone, Debug, PartialEq)]
+enum InStack {
+    /// The stack itself, with so many branches.
+    Whole(usize),
+    Floor {
+        /// It stands on an old version.
+        is_off: bool,
+        request: Option<u64>,
+        /// The server does not have it as it is here.
+        is_unsent: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +257,7 @@ impl Sidebar {
             filter,
             items: Vec::new(),
             is_on_changes: false,
+            on_stack: None,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -254,6 +277,10 @@ impl Sidebar {
 
     pub fn set_on_changes(&mut self, is_on_changes: bool) {
         self.is_on_changes = is_on_changes;
+    }
+
+    pub fn set_on_stack(&mut self, branch: Option<SharedString>) {
+        self.on_stack = branch;
     }
 
     /// The two pages: what is not committed yet, and everything that is.
@@ -308,7 +335,7 @@ impl Sidebar {
                     "all commits",
                     "All commits",
                     IconName::Waypoints,
-                    !self.is_on_changes,
+                    !self.is_on_changes && self.on_stack.is_none(),
                     has_commits,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowCommits))),
@@ -322,9 +349,15 @@ impl Sidebar {
         for section in Section::ALL {
             let mut names = match section {
                 Section::Requests => self.request_names(cx),
+                Section::Stacks => self.stack_names(&filter, cx),
                 section => names(section, repository),
             };
-            names.retain(|name| name.name.to_lowercase().contains(&filter));
+            if section == Section::Branches {
+                names.retain(|name| stacks::place(repository.stacks(), &name.name).is_none());
+            }
+            if section != Section::Stacks {
+                names.retain(|name| name.name.to_lowercase().contains(&filter));
+            }
             if names.is_empty() {
                 continue;
             }
@@ -341,7 +374,12 @@ impl Sidebar {
                     }
                     _ => key.clone(),
                 },
-                count: names.len(),
+                count: if section == Section::Stacks {
+                    let whole = |name: &&Name| matches!(name.stacked, Some(InStack::Whole(_)));
+                    names.iter().filter(whole).count()
+                } else {
+                    names.len()
+                },
                 is_folder: false,
                 is_collapsed: is_closed,
                 hides_current: is_closed && names.iter().any(|name| name.is_current),
@@ -352,7 +390,11 @@ impl Sidebar {
             }
             if matches!(
                 section,
-                Section::Stashes | Section::Requests | Section::Worktrees | Section::Modules
+                Section::Stacks
+                    | Section::Stashes
+                    | Section::Requests
+                    | Section::Worktrees
+                    | Section::Modules
             ) {
                 items.extend(names.into_iter().map(Item::Name));
                 continue;
@@ -417,9 +459,62 @@ impl Sidebar {
                     // It goes into a branch of its own, not into the current one.
                     clashes: 0,
                     folder: None,
+                    stacked: None,
                 })
             })
             .collect()
+    }
+
+    /// Every stack with its branches, the highest first. It stays whole when one of them was
+    /// searched for.
+    fn stack_names(&self, filter: &str, cx: &App) -> Vec<Name> {
+        let repository = self.repository.read(cx);
+        let requests = self.requests.read(cx);
+        let mut branches = names(Section::Branches, repository);
+        let mut found = Vec::new();
+        for stack in repository.stacks() {
+            let mut floors = stack.floors.iter();
+            if !floors.any(|floor| floor.branch.to_lowercase().contains(filter)) {
+                continue;
+            }
+            let title = stacks::name(stack);
+            let Some(bottom) = stack.floors.first() else {
+                continue;
+            };
+            found.push(Name {
+                section: Section::Stacks,
+                name: bottom.branch.clone().into(),
+                label: title,
+                id: bottom.id,
+                is_current: false,
+                is_nested: false,
+                stash: None,
+                request: None,
+                upstream: Upstream::Same,
+                clashes: 0,
+                folder: None,
+                stacked: Some(InStack::Whole(stack.floors.len())),
+            });
+            let first_off = stack.first_off();
+            for (ix, floor) in stack.floors.iter().enumerate().rev() {
+                let is_it = |name: &Name| name.name == floor.branch.as_str();
+                let Some(at) = branches.iter().position(is_it) else {
+                    continue;
+                };
+                let request = requests.of_branch(&floor.branch);
+                found.push(Name {
+                    section: Section::Stacks,
+                    upstream: Upstream::Same,
+                    stacked: Some(InStack::Floor {
+                        is_off: first_off.is_some_and(|off| ix >= off),
+                        request: request.map(|request| request.number),
+                        is_unsent: floor.sent != Sent::All && !repository.remotes().is_empty(),
+                    }),
+                    ..branches.swap_remove(at)
+                });
+            }
+        }
+        found
     }
 
     fn toggle(&mut self, key: &SharedString, cx: &mut Context<Self>) {
@@ -506,7 +601,7 @@ impl Sidebar {
                                 service,
                             };
                             row.context_menu(move |menu, _, _| match context.name.section {
-                                Section::Branches => context.branch(menu),
+                                Section::Stacks | Section::Branches => context.branch(menu),
                                 Section::Worktrees => context.worktree(menu),
                                 Section::Modules => context.module(menu),
                                 Section::Requests => context.request(menu),
@@ -665,6 +760,11 @@ impl Sidebar {
                 .text_color(colors.link)
                 .child(text)
         };
+        let quiet = |text: String| note(text).text_color(colors.muted_foreground);
+        let is_whole = matches!(name.stacked, Some(InStack::Whole(_)));
+        let is_branch = section == Section::Branches || (name.stacked.is_some() && !is_whole);
+        let is_shown =
+            !is_whole && section == Section::Stacks && self.on_stack == Some(onto.clone());
         h_flex()
             .id(SharedString::from(format!(
                 "{}:{}{}",
@@ -673,6 +773,7 @@ impl Sidebar {
                 match (name.stash, name.request) {
                     (Some(ix), _) => ix.to_string(),
                     (_, Some((number, _))) => number.to_string(),
+                    _ if matches!(name.stacked, Some(InStack::Whole(_))) => " stack".to_owned(),
                     // Two folders may have the same name, but never the same branch.
                     _ => match &name.folder {
                         Some(folder) if section == Section::Worktrees => {
@@ -691,13 +792,15 @@ impl Sidebar {
             .gap_2()
             .text_sm()
             .hover(|row| row.bg(colors.list_hover))
-            .when(is_current, |row| row.font_semibold())
+            .when(is_current || is_whole, |row| row.font_semibold())
+            .when(is_shown, |row| row.bg(colors.list_active))
             .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                 if let (2, Some(path), false) = (event.click_count(), &there, is_current) {
                     window.dispatch_action(Box::new(OpenPath(path.clone())), cx);
                 } else if event.click_count() == 2 {
                     let operation = match section {
-                        Section::Branches if !is_current => Operation::Switch {
+                        Section::Stacks if is_whole => return,
+                        Section::Stacks | Section::Branches if !is_current => Operation::Switch {
                             branch: clicked.to_string(),
                         },
                         Section::Remotes => Operation::Track {
@@ -709,6 +812,8 @@ impl Sidebar {
                 } else if let Some((number, _)) = request {
                     let show = OnRequest(number, RequestStep::Show);
                     window.dispatch_action(Box::new(show), cx);
+                } else if section == Section::Stacks {
+                    window.dispatch_action(Box::new(OpenStack(clicked.clone())), cx);
                 } else if section == Section::Modules {
                     // Its commit is in another repository.
                 } else if section == Section::Stashes {
@@ -717,7 +822,7 @@ impl Sidebar {
                     cx.emit(SidebarEvent::Reveal(id));
                 }
             }))
-            .when(section == Section::Branches, |row| {
+            .when(is_branch, |row| {
                 row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                     // One of the two has to be the current branch: Git changes only that one.
                     .can_drop(move |dragged, _, _| {
@@ -742,13 +847,21 @@ impl Sidebar {
                         window.dispatch_action(Box::new(Ask(Question::Confirm(operation))), cx);
                     })
             })
-            .child(Icon::new(section.icon()).small().text_color(match request {
-                Some((_, Checks::Passed)) => colors.success,
-                Some((_, Checks::Failed)) => colors.danger,
-                Some((_, Checks::Running)) => colors.link,
-                _ if is_current => colors.link,
-                _ => colors.muted_foreground,
-            }))
+            .child(match name.stacked {
+                Some(InStack::Floor { is_off, .. }) => {
+                    rung(is_off, is_current, cx).into_any_element()
+                }
+                _ => Icon::new(section.icon())
+                    .small()
+                    .text_color(match request {
+                        Some((_, Checks::Passed)) => colors.success,
+                        Some((_, Checks::Failed)) => colors.danger,
+                        Some((_, Checks::Running)) => colors.link,
+                        _ if is_current => colors.link,
+                        _ => colors.muted_foreground,
+                    })
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -756,6 +869,15 @@ impl Sidebar {
                     .truncate()
                     .child(name.label.clone()),
             )
+            .map(|row| match name.stacked {
+                Some(InStack::Whole(count)) => row.child(quiet(count.to_string())),
+                Some(InStack::Floor {
+                    request, is_unsent, ..
+                }) => row
+                    .children(request.map(|number| quiet(format!("#{number}"))))
+                    .when(is_unsent, |row| row.child(note("↑".into()))),
+                None => row,
+            })
             .when_some(request, |row, (number, _)| {
                 row.child(
                     div()
@@ -808,7 +930,7 @@ impl Sidebar {
             })
             .map(|row| {
                 let watch = self.watch.read(cx);
-                if section == Section::Branches && watch.state(name.id).is_some() {
+                if is_branch && watch.state(name.id).is_some() {
                     row.child(runs::mark(
                         name.id,
                         watch,
@@ -820,6 +942,36 @@ impl Sidebar {
                 }
             })
     }
+}
+
+/// A branch on the line of its stack. One that stands on an old version sticks out here, too.
+fn rung(is_off: bool, is_current: bool, cx: &App) -> impl IntoElement + use<> {
+    let colors = cx.theme();
+    let color = if is_off { colors.warning } else { colors.link };
+    h_flex()
+        .relative()
+        .flex_none()
+        .w_4()
+        .h_full()
+        .justify_center()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(theme::HAIRLINE)
+                .bg(colors.input),
+        )
+        .child(
+            div()
+                .relative()
+                .when(is_off, |dot| dot.left(theme::STACK_DOT))
+                .size(theme::STACK_DOT * 2.)
+                .rounded_full()
+                .border_1()
+                .border_color(color)
+                .bg(if is_current { color } else { colors.background }),
+        )
 }
 
 fn names(section: Section, repository: &Repository) -> Vec<Name> {
@@ -838,6 +990,7 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
         upstream: Upstream::Same,
         clashes: repository.clashes(id).len(),
         folder: None,
+        stacked: None,
     };
     let folder = |one: &Worktree| Folder {
         path: one.path.clone(),
@@ -894,7 +1047,7 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
             })
             .collect(),
         // They come from the service and not from the repository.
-        Section::Requests => Vec::new(),
+        Section::Requests | Section::Stacks => Vec::new(),
         Section::Remotes => {
             let is_followed = |name: &str| {
                 let mut upstreams = refs.branches.iter().filter_map(|b| b.upstream.as_ref());
@@ -1098,6 +1251,20 @@ impl MenuContext {
                 ),
         };
         let menu = browse_menu(menu, self.name.id).separator();
+        let menu = match self.name.stacked {
+            Some(_) => menu
+                .menu(
+                    "Open Its Stack",
+                    Box::new(OpenStack(self.name.name.clone())),
+                )
+                .menu("Show in the Graph", Box::new(RevealCommit(self.name.id))),
+            None => menu,
+        }
+        .menu(
+            "New Branch on Top…",
+            Box::new(Ask(Question::NewFloor { on: name.clone() })),
+        )
+        .separator();
         let menu = self.merge_and_rebase(menu).separator();
         let menu = match &self.remote {
             Some(remote) => menu.menu(

@@ -1398,13 +1398,19 @@ impl Render for Workspace {
             FindInHistory => |project, _, window, cx| {
                 project.find(window, cx);
             },
+            actions::ShowStack => |project, _, window, cx| project.show_stack(None, window, cx),
+            actions::OpenStack => |project, branch, window, cx| {
+                project.show_stack(Some(&branch.0), window, cx);
+            },
             GoToChanges => |project, _, window, cx| {
                 project.close_page(window, cx);
+                project.leave_stack(cx);
                 let history = project.history().clone();
                 history.update(cx, |history, cx| history.go_to_changes(cx));
             },
             GoToHead => |project, _, window, cx| {
                 project.close_statistics(window, cx);
+                project.leave_stack(cx);
                 let refs = project.repository().read(cx).refs();
                 if let Some(head) = refs.and_then(|refs| refs.head.id()) {
                     let history = project.history().clone();

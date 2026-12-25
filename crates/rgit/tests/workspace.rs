@@ -37,6 +37,7 @@ use rgit::{
     runs::log::Log,
     search::Mode,
     session::{self, Account, EditorChoice},
+    stacks::Next,
     summary::Period,
     theme,
     update::{self, State},
@@ -1601,6 +1602,30 @@ async fn a_fetch_nobody_asked_for_reports_a_trouble_once(cx: &mut TestAppContext
         assert_eq!(window.notifications(cx).len(), 2);
     })
     .unwrap();
+}
+
+/// The note of a change stays for a moment. Its button must not take back something else by then.
+#[gpui_kit::test]
+async fn a_note_takes_back_only_its_own_change(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let at = ObjectId::from_hex(f.git(["rev-parse", "HEAD"]).as_bytes()).unwrap();
+    f.dispatch(
+        Perform(Operation::CreateTag {
+            name: "kept".into(),
+            at,
+            message: None,
+        }),
+        cx,
+    );
+    let name = "kept".into();
+    f.dispatch(Perform(Operation::DeleteTag { name }), cx);
+    assert_eq!(f.git(["tag"]), "");
+    f.dispatch(actions::Undo, cx);
+    assert_eq!(f.git(["tag"]), "kept");
+    // It slides in first.
+    cx.executor().advance_clock(Duration::from_millis(500));
+    f.in_window(cx, |window, cx| window.click("undo it", cx));
+    assert_eq!(f.git(["tag"]), "kept");
 }
 
 /// Every commit on the way shows its files, however long the key is held.
@@ -3593,4 +3618,150 @@ async fn forgotten_work_is_listed_and_opens(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.update(|cx| assert!(!f.view.read(cx).shows_mine()));
+}
+
+/// Three branches on each other: `one`, `two` and `three`. `one` has got a commit since then.
+fn stack() -> tempfile::TempDir {
+    let dir = repository();
+    let mut parent = "main".to_owned();
+    for name in ["one", "two", "three"] {
+        git(dir.path(), ["switch", "-c", name]);
+        std::fs::write(dir.path().join(format!("{name}.txt")), name).unwrap();
+        git(dir.path(), ["add", "."]);
+        git(dir.path(), ["commit", "-m", &format!("About {name}")]);
+        let base = git(dir.path(), ["rev-parse", &parent]);
+        let key = |key: &str| format!("branch.{name}.rgit-{key}");
+        git(dir.path(), ["config", &key("parent"), &parent]);
+        git(dir.path(), ["config", &key("base"), &base]);
+        name.clone_into(&mut parent);
+    }
+    git(dir.path(), ["switch", "one"]);
+    std::fs::write(dir.path().join("more.txt"), "more").unwrap();
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "More"]);
+    git(dir.path(), ["switch", "three"]);
+    dir
+}
+
+/// The branch whose part of the stack is on the screen, and what the stack needs next.
+fn on_stack(f: &Fixture, cx: &mut TestAppContext) -> Option<(String, Next)> {
+    cx.update(|cx| {
+        let project = f.project(cx);
+        let Showing::Branch(added) = project.files().read(cx).showing() else {
+            return None;
+        };
+        let next = project.stack().read(cx).next(cx);
+        Some((added.branch.to_string(), next))
+    })
+}
+
+#[gpui_kit::test]
+async fn a_stack_is_opened_and_restacked(cx: &mut TestAppContext) {
+    let f = Fixture::open(stack(), cx).await;
+    assert_eq!(on_stack(&f, cx), None);
+    f.dispatch(actions::ShowStack, cx);
+    let (branch, next) = on_stack(&f, cx).unwrap();
+    assert_eq!(branch, "three");
+    let Next::Restack { operation, clash } = next else {
+        panic!("{next:?}");
+    };
+    assert_eq!(clash, None);
+    let files = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let rows = f.project(cx).files().read(cx).rows().iter();
+            rows.map(|row| row.path.clone()).collect::<Vec<_>>()
+        })
+    };
+    // Only what this branch adds, and not what is below it.
+    assert_eq!(files(cx), ["three.txt"]);
+
+    f.dispatch(actions::Perform(operation), cx);
+    assert_eq!(on_stack(&f, cx), Some(("three".into(), Next::Nothing)));
+    let subjects = f.git(["log", "--format=%s", "main..three"]);
+    assert_eq!(subjects, "About three\nAbout two\nMore\nAbout one");
+    // One step takes all of it back.
+    f.dispatch(actions::Undo, cx);
+    assert!(matches!(on_stack(&f, cx), Some((_, Next::Restack { .. }))));
+
+    // The arrows go from branch to branch, and any way to the graph leaves the page.
+    f.dispatch(actions::OpenStack("two".into()), cx);
+    assert_eq!(files(cx), ["two.txt"]);
+    f.dispatch(actions::GoToHead, cx);
+    assert_eq!(on_stack(&f, cx), None);
+    f.dispatch(actions::OpenStack("one".into()), cx);
+    f.dispatch(actions::GoToChanges, cx);
+    let showing = cx.update(|cx| f.project(cx).files().read(cx).showing().clone());
+    assert_eq!(showing, Showing::Working);
+}
+
+#[gpui_kit::test]
+async fn a_conflict_in_a_stack_leads_back_to_it(cx: &mut TestAppContext) {
+    let dir = stack();
+    git(dir.path(), ["switch", "one"]);
+    std::fs::write(dir.path().join("two.txt"), "other").unwrap();
+    git(dir.path(), ["add", "."]);
+    git(dir.path(), ["commit", "-m", "Clash"]);
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::OpenStack("two".into()), cx);
+    let (_, next) = on_stack(&f, cx).unwrap();
+    let Next::Restack { operation, clash } = next else {
+        panic!("{next:?}");
+    };
+    // It is known before.
+    assert_eq!(clash, Some(("two".into(), 1)));
+    f.dispatch(actions::Perform(operation), cx);
+    let expected = Next::Resolve {
+        branch: Some("two".into()),
+        files: 1,
+    };
+    assert_eq!(on_stack(&f, cx), Some(("two".into(), expected)));
+    f.in_window(cx, |window, cx| window.click("resolve", cx));
+    let is_conflict = cx.update(|cx| f.project(cx).merge().read(cx).is_active());
+    assert!(is_conflict);
+    assert_eq!(on_stack(&f, cx), None);
+
+    std::fs::write(f.dir.path().join("two.txt"), "both").unwrap();
+    f.dispatch(
+        actions::Perform(Operation::Stage {
+            paths: vec!["two.txt".into()],
+        }),
+        cx,
+    );
+    f.dispatch(
+        actions::Perform(Operation::Continue(rgit_core::Progress::Rebase)),
+        cx,
+    );
+    assert_eq!(on_stack(&f, cx), Some(("two".into(), Next::Nothing)));
+    assert_eq!(f.git(["show", "three:two.txt"]), "both");
+}
+
+#[gpui_kit::test]
+async fn a_stack_begins_with_a_branch_on_top(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    f.dispatch(actions::ShowStack, cx);
+    // There is none, so it asks for the first branch. It cannot be answered before it is known.
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.close_all_dialogs(cx);
+    });
+    let main = f.git(["rev-parse", "main"]).parse().unwrap();
+    let operation = Operation::StackBranch {
+        name: "one".into(),
+        on: "main".into(),
+        at: main,
+        links: Vec::new(),
+    };
+    f.dispatch(actions::Perform(operation), cx);
+    assert_eq!(on_stack(&f, cx).unwrap().0, "one");
+    assert_eq!(f.git(["branch", "--show-current"]), "one");
+}
+
+#[gpui_kit::test]
+async fn an_open_stack_is_there_again_after_a_restart(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("session.json");
+    let f = Fixture::open_saving(stack(), Some(file.clone()), cx).await;
+    f.dispatch(actions::OpenStack("two".into()), cx);
+    let f = f.restart(&file, cx).await;
+    assert_eq!(on_stack(&f, cx).unwrap().0, "two");
 }

@@ -29,6 +29,30 @@ pub const LAYER_HEIGHT: Pixels = px(70.);
 /// What the layers try to fill, from the first to the last.
 pub const LAYERS_HEIGHT: Pixels = px(210.);
 pub const LAYER_STEP: Pixels = px(25.);
+/// A branch of a stack: its row, and in it the plate with what is free above and beside it.
+pub const FLOOR_HEIGHT: Pixels = px(104.);
+pub const FLOOR_TEXT: Pixels = px(276.);
+pub const FLOOR_TEXT_TOP: Pixels = px(20.);
+/// The page of a stack needs so much. With less than `PLATES_FROM` the plates are smaller.
+pub const STACK_WIDTH: Range<Pixels> = px(320.)..px(4000.);
+pub const PLATES_FROM: Pixels = px(560.);
+pub const SMALL_PLATE: f32 = 0.42;
+pub const PLATE_LEFT: Pixels = px(28.);
+pub const PLATE_TOP: Pixels = px(10.);
+pub const PLATE_WIDTH: Pixels = px(200.);
+pub const PLATE_HEIGHT: Pixels = px(84.);
+pub const PLATE_LINE: Pixels = px(1.5);
+/// How far a branch sticks out that stands on an old version.
+pub const PLATE_SHIFT: Pixels = px(34.);
+/// Two lines about the state of the stack.
+pub const STACK_NOTE_HEIGHT: Pixels = px(42.);
+/// Beside the stack: what the chosen branch adds.
+pub const ADDED_WIDTH: Pixels = px(430.);
+pub const ADDED_RANGE: Range<Pixels> = px(260.)..px(900.);
+/// The files there, with the code below them.
+pub const ADDED_FILES_HEIGHT: Pixels = px(380.);
+/// The dots of the branches in the list of stacks.
+pub const STACK_DOT: Pixels = px(4.);
 pub const LAYER_NAME_HEIGHT: Pixels = px(20.);
 pub const LAYER_LEAD: Pixels = px(16.);
 pub const PANORAMA_STEP: Pixels = px(11.6);

@@ -50,6 +50,7 @@ pub mod session;
 mod settings;
 mod sidebar;
 mod spotlight;
+pub mod stacks;
 mod stage;
 mod start;
 pub mod state;

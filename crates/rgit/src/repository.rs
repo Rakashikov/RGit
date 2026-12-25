@@ -14,8 +14,9 @@ use async_channel::{Receiver, Sender};
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use rgit_core::{
     Bisect, Commit, Content, Divergence, Error, FileDiff, FileStatus, GitCommand, Head, Identity,
-    Index, Journal, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS, Page,
-    Progress, Refs, Repo, Risk, Search, Stash, Status, Step, Stop, Target, Typed, Unsent,
+    Index, Journal, Link, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS,
+    Page, Progress, Refs, Repo, Risk, Search, Stack, Stash, Status, Step, Stop, Target, Typed,
+    Unsent,
 };
 
 use crate::{
@@ -100,6 +101,16 @@ pub struct Repository {
     names: Names,
     outlook: Outlook,
     others: Others,
+    /// Whether what stands beside the history is known.
+    has_side: bool,
+    foresight: Foresight,
+}
+
+/// What the stacks need next. Git finds that out by trying.
+#[derive(Default)]
+struct Foresight {
+    known: Vec<(Stack, rgit_core::Outlook)>,
+    trying: Option<Task<()>>,
 }
 
 /// What others are doing to the files that are not committed here.
@@ -215,6 +226,13 @@ struct Side {
     modules: Vec<Module>,
     /// Ahead and behind for every branch with an upstream.
     divergence: HashMap<String, Divergence>,
+    stacks: Vec<Stack>,
+    /// Branches that stand on each other, but were never said to be a stack.
+    offered: Vec<Link>,
+    /// Where everything goes in the end.
+    main: Option<String>,
+    /// The commit a rebase has stopped at.
+    stopped_at: Option<ObjectId>,
 }
 
 /// Things that happen once, as opposed to state that can be read at any time.
@@ -371,7 +389,7 @@ impl History {
 enum Update {
     Refs(Arc<Refs>, Option<Divergence>, Scope),
     Status(Status),
-    Side(Side),
+    Side(Box<Side>),
     Page(Page),
     HistoryComplete,
     Failed(Error),
@@ -415,6 +433,8 @@ impl Repository {
             uncommitted: Uncommitted::default(),
             names: Names::default(),
             outlook: Outlook::default(),
+            has_side: false,
+            foresight: Foresight::default(),
             others: Others::default(),
         };
         cx.on_release(|this, cx| {
@@ -534,6 +554,65 @@ impl Repository {
                     }
                 }
                 this.try_merges(cx);
+            });
+        }));
+    }
+
+    /// Whether the lists beside the history were read once.
+    pub fn has_side(&self) -> bool {
+        self.has_side
+    }
+
+    /// Branches that stand on each other.
+    pub fn stacks(&self) -> &[Stack] {
+        &self.side.stacks
+    }
+
+    /// Branches below the current one that could be a stack with it. Empty when there are none.
+    pub fn offered_stack(&self) -> &[Link] {
+        &self.side.offered
+    }
+
+    /// The branch everything goes into in the end.
+    pub fn main_branch(&self) -> Option<&str> {
+        self.side.main.as_deref()
+    }
+
+    pub fn stopped_at(&self) -> Option<ObjectId> {
+        self.side.stopped_at
+    }
+
+    /// What the stack needs next. `None` while nobody knows.
+    pub fn outlook_of(&self, stack: &Stack) -> Option<&rgit_core::Outlook> {
+        let mut known = self.foresight.known.iter();
+        known.find(|(of, _)| of == stack).map(|(_, seen)| seen)
+    }
+
+    /// Tries what the stacks need, one after the other.
+    fn look_ahead(&mut self, cx: &mut Context<Self>) {
+        let stacks = &self.side.stacks;
+        let foresight = &mut self.foresight;
+        if self.side.progress.is_some() || foresight.trying.is_some() {
+            return;
+        }
+        foresight.known.retain(|(of, _)| stacks.contains(of));
+        let is_known = |stack: &&Stack| foresight.known.iter().any(|(of, _)| of == *stack);
+        let Some(next) = stacks.iter().find(|stack| !is_known(stack)).cloned() else {
+            return;
+        };
+        let tried = next.clone();
+        let read = self.read(move |repo| repo.outlook(&repo.refs()?, &next), cx);
+        self.foresight.trying = Some(cx.spawn(async move |this, cx| {
+            let seen = read.await.unwrap_or_else(|error| {
+                // Git may be too old for it. The stack can be used all the same.
+                tracing::warn!(%error, "could not look ahead");
+                rgit_core::Outlook::default()
+            });
+            let _ = this.update(cx, |this, cx| {
+                this.foresight.trying = None;
+                this.foresight.known.push((tried, seen));
+                cx.notify();
+                this.look_ahead(cx);
             });
         }));
     }
@@ -996,7 +1075,9 @@ impl Repository {
                     cx.emit(RepositoryEvent::StatusRead);
                 }
                 Update::Side(side) => {
-                    self.side = side;
+                    self.side = *side;
+                    self.has_side = true;
+                    self.look_ahead(cx);
                 }
                 Update::Page(page) => {
                     let is_first = self.history.is_outdated || self.history.is_empty();
@@ -1429,12 +1510,18 @@ fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_
         return Ok(());
     };
     let mut divergence = HashMap::new();
-    for branch in repo.refs()?.branches {
-        if let Some(distance) = repo.divergence(&branch)? {
-            divergence.insert(branch.name, distance);
+    let refs = repo.refs()?;
+    for branch in &refs.branches {
+        if let Some(distance) = repo.divergence(branch)? {
+            divergence.insert(branch.name.clone(), distance);
         }
     }
-    let _ = sender.send_blocking(Update::Side(Side {
+    let main = repo.main_branch(&refs);
+    let offered = match (refs.head.branch(), &main) {
+        (Some(head), Some(main)) => repo.chain(&refs, head, main),
+        _ => Ok(Vec::new()),
+    };
+    let _ = sender.send_blocking(Update::Side(Box::new(Side {
         remotes: repo.remotes()?,
         identity: repo.identity(),
         progress: repo.progress(),
@@ -1448,7 +1535,14 @@ fn read_side(path: &Path, _: &Scope, _: Known, sender: &Sender<Update>) -> rgit_
             Vec::new()
         }),
         divergence,
-    }));
+        stacks: repo.stacks(&refs).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the stacks");
+            Vec::new()
+        }),
+        offered: offered.unwrap_or_default(),
+        main,
+        stopped_at: repo.stopped_at(),
+    })));
     Ok(())
 }
 

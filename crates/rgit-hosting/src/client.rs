@@ -10,7 +10,7 @@ use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
-use crate::{Project, Service, project::encode};
+use crate::{Merged, Project, Service, project::encode};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -217,11 +217,18 @@ impl Client {
     }
 
     /// Merges only `head`: what was pushed after the user looked is not merged unseen.
-    pub fn merge_request(&self, project: &Project, request: &Request) -> Result<()> {
+    pub fn merge_request(&self, project: &Project, request: &Request) -> Result<Merged> {
         match self.service {
-            Service::Bitbucket => return self.bitbucket_merge(project, request),
-            Service::Azure => return self.azure_merge(project, request),
+            Service::Bitbucket => {
+                return self
+                    .bitbucket_merge(project, request)
+                    .map(|()| Merged::Done);
+            }
+            Service::Azure => return self.azure_merge(project, request).map(|()| Merged::Done),
             _ => {}
+        }
+        if let Some(merged) = self.merge_stacked(project, request)? {
+            return Ok(merged);
         }
         let path = format!("{}/merge", self.request_path(project, request.number));
         let head = &request.head;
@@ -232,7 +239,7 @@ impl Client {
             }
             _ => self.send(Method::PUT, &path, &json!({ "sha": head }))?,
         };
-        Ok(())
+        Ok(Merged::Done)
     }
 
     /// Closes it without merging.
@@ -415,9 +422,14 @@ impl Client {
 
     fn call(&self, method: Method, address: &str, body: Option<&Value>) -> Result<Value> {
         let unreachable = |source: ureq::Error| self.unreachable(source);
-        let request = HttpRequest::builder()
-            .method(method)
-            .uri(address)
+        let mut request = HttpRequest::builder().method(method).uri(address);
+        // GitHub has these only since this version, and says otherwise that there are none.
+        if self.service == Service::GitHub
+            && (address.contains("/stacks") || address.contains("/merge-async"))
+        {
+            request = request.header("X-GitHub-Api-Version", "2026-03-10");
+        }
+        let request = request
             .header("Authorization", &self.sign_in)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")

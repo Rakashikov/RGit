@@ -128,6 +128,18 @@ impl Repo {
                     }
                 }
             }
+            Operation::SendStack { branches, .. } => {
+                let refs = self.refs()?;
+                let mut count = 0;
+                for one in branches {
+                    if let (Some(there), Some(here)) = (one.replaces, refs.branch(&one.branch)) {
+                        count += self.reachable([there], [here.id])?.len();
+                    }
+                }
+                if count > 0 {
+                    risks.push(Risk::OverwritesRemote { count });
+                }
+            }
             Operation::Discard { paths } => {
                 let status = self.status()?;
                 // A renamed file has two paths.
@@ -213,6 +225,10 @@ impl Repo {
             | Operation::PullLarge
             | Operation::Rearrange { .. }
             | Operation::Rebase { .. }
+            | Operation::Restack { .. }
+            | Operation::StackBranch { .. }
+            | Operation::Link { .. }
+            | Operation::Tidy { .. }
             | Operation::RemoveRemote { .. }
             | Operation::RenameBranch { .. }
             | Operation::Revert { .. }

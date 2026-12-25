@@ -96,6 +96,16 @@ impl Client {
         self.azure_change(project, request, &json!({ "status": "abandoned" }))
     }
 
+    pub(crate) fn azure_change_base(
+        &self,
+        project: &Project,
+        request: u64,
+        into: &str,
+    ) -> Result<()> {
+        let body = json!({ "targetRefName": format!("refs/heads/{into}") });
+        self.azure_change(project, request, &body)
+    }
+
     fn azure_change(&self, project: &Project, request: u64, body: &Value) -> Result<()> {
         let path = self.azure_path(project, &format!("/{request}"))?;
         self.send(Method::PATCH, &format!("{path}?{VERSION}"), body)?;

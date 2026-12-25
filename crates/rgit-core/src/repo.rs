@@ -246,10 +246,15 @@ impl Repo {
                 true,
             )?));
         }
-        let commands = match operation {
+        let mut commands = match operation {
             Operation::Judge { commit, verdict } => vec![self.judge(*commit, *verdict)],
             operation => operation.commands()?,
         };
+        match operation {
+            Operation::RenameBranch { from, to } => commands.extend(self.relink(from, Some(to))?),
+            Operation::DeleteBranch { name } => commands.extend(self.relink(name, None)?),
+            _ => {}
+        }
         if was_paused && matches!(operation, Operation::AddTo { .. }) {
             // The commit made on the way would end the merge.
             return Err(Error::Unfinished);
@@ -284,6 +289,10 @@ impl Repo {
                 }
             }
             Operation::Rearrange { plan, .. } => self.write_plan(plan)?,
+            Operation::Restack { floors, links, .. } => self.plan_restack(floors, links, None)?,
+            Operation::Tidy {
+                floors, switch_to, ..
+            } => self.plan_restack(floors, &[], switch_to.as_deref())?,
             Operation::Settle {
                 path,
                 seen,
@@ -346,6 +355,7 @@ impl Repo {
             match result {
                 Ok(said) => {
                     if let Operation::Push { remote, .. }
+                    | Operation::SendStack { remote, .. }
                     | Operation::PushTag { remote, .. }
                     | Operation::DeleteRemoteBranch { remote, .. } = operation
                     {
@@ -397,7 +407,9 @@ impl Repo {
         }
         if *operation == Operation::Abort(Progress::Rebase) {
             self.take_addition_back()?;
+            self.forget_links()?;
         }
+        self.note_bases()?;
         let step = self.step(operation.title(), kind, before, is_deep)?;
         Ok(Outcome::Done(step))
     }

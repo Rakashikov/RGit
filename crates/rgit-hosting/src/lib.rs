@@ -9,9 +9,11 @@ mod mine;
 mod project;
 mod review;
 mod runs;
+mod stack;
 
 pub use client::{Checks, Client, Error, Listed, Request, Result, detect, detect_at};
 pub use mine::{Matter, Role, Verdict};
 pub use project::{Project, Service, host_of};
 pub use review::{Place, Remark, Review, Thread, seconds};
 pub use runs::{Job, Log, Run, RunState, Runs, Step, state_of};
+pub use stack::{Merged, Stacked};

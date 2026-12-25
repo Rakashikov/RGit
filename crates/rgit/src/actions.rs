@@ -29,6 +29,10 @@ pub enum Question {
     RenameBranch {
         name: String,
     },
+    /// A branch on top of this one, as a part of its stack.
+    NewFloor {
+        on: String,
+    },
     NewTag {
         at: ObjectId,
     },
@@ -75,6 +79,11 @@ pub struct UndoSteps(pub usize);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
 pub struct RedoSteps(pub usize);
+
+/// Shows the stack this branch is in.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct OpenStack(pub SharedString);
 
 /// Compares two commits, named the way the user chose them.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -337,6 +346,11 @@ gpui_kit::actions!(
         ShowFiles,
         ShowSummary,
         ShowRuns,
+        /// The stack of the current branch, or a way to begin one.
+        ShowStack,
+        /// The chosen branch goes one place up or down in its stack.
+        FloorUp,
+        FloorDown,
         /// These lead back to the graph, too.
         ToggleSummary,
         /// All files of the selected commit.
@@ -432,6 +446,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ShowFiles, everywhere),
         KeyBinding::new("ctrl-shift-m", ShowSummary, everywhere),
         KeyBinding::new("ctrl-shift-u", ShowRuns, everywhere),
+        KeyBinding::new("ctrl-shift-k", ShowStack, everywhere),
+        KeyBinding::new("down", SelectNext, Some("Stack")),
+        KeyBinding::new("up", SelectPrevious, Some("Stack")),
+        KeyBinding::new("alt-down", FloorDown, Some("Stack")),
+        KeyBinding::new("alt-up", FloorUp, Some("Stack")),
+        KeyBinding::new("enter", OpenSelected, Some("Stack")),
         KeyBinding::new("ctrl-alt-left", GoBack, everywhere),
         KeyBinding::new("ctrl-alt-right", GoForward, everywhere),
         KeyBinding::new("f12", GoToDefinition, everywhere),
@@ -619,6 +639,9 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Files", Box::new(ShowFiles), all),
         ("Summary", Box::new(ShowSummary), all),
         ("Pipelines", Box::new(ShowRuns), all),
+        ("Stack of branches", Box::new(ShowStack), all),
+        ("Stack: branch up", Box::new(FloorUp), Some("Stack")),
+        ("Stack: branch down", Box::new(FloorDown), Some("Stack")),
         ("Overview", Box::new(ToggleOverview), list),
         ("Summary and back", Box::new(ToggleSummary), list),
         ("Files and back", Box::new(ToggleExplorer), list),
@@ -745,6 +768,8 @@ fn menus() -> [Menu; 7] {
         Menu::new("Branch").items([
             MenuItem::action("New Branch…", NewBranchHere),
             MenuItem::action("New Tag…", NewTagHere),
+            line(),
+            MenuItem::action("Stack of the Current Branch", ShowStack),
         ]),
         Menu::new("Commit").items([
             MenuItem::action("Commit", Commit),

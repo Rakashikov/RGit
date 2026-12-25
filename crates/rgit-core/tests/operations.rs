@@ -9,7 +9,8 @@ mod common;
 
 use common::Fixture;
 use rgit_core::{
-    Error, GitCommand, Journal, Operation, Outcome, ResetMode, Risk, Verdict, WorktreeFrom,
+    Error, GitCommand, Journal, Link, Moving, On, Operation, Outcome, ResetMode, Risk, Verdict,
+    WorktreeFrom,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -111,6 +112,55 @@ fn every_move_of_the_branch_can_be_undone_and_redone() {
             Operation::Reset {
                 to: base,
                 mode: ResetMode::Mixed,
+            },
+        ],
+    );
+}
+
+#[test]
+fn every_change_of_a_stack_can_be_undone_and_redone() {
+    let f = forked();
+    let (base, main, side) = (f.id("main~1"), f.id("main"), f.id("side"));
+    let link = |on| Link {
+        branch: "side".into(),
+        on,
+    };
+    there_and_back(
+        &f,
+        &[
+            Operation::Switch {
+                branch: "side".into(),
+            },
+            Operation::Link {
+                links: vec![link(Some(On {
+                    parent: "main".into(),
+                    base,
+                }))],
+            },
+            Operation::Restack {
+                onto: main,
+                floors: vec![Moving {
+                    branch: "side".into(),
+                    was: side,
+                    from: None,
+                    commits: vec![side],
+                }],
+                links: Vec::new(),
+            },
+            Operation::StackBranch {
+                name: "top".into(),
+                on: "main".into(),
+                at: main,
+                links: Vec::new(),
+            },
+            Operation::Tidy {
+                gone: vec!["top".into()],
+                switch_to: Some("side".into()),
+                links: Vec::new(),
+                floors: Vec::new(),
+            },
+            Operation::Link {
+                links: vec![link(None)],
             },
         ],
     );

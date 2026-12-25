@@ -86,7 +86,7 @@ impl Repo {
         Ok(pointers)
     }
 
-    fn config(&self) -> Result<Vec<u8>> {
+    pub(crate) fn config(&self) -> Result<Vec<u8>> {
         std::fs::read(self.gix().common_dir().join("config")).map_err(read)
     }
 

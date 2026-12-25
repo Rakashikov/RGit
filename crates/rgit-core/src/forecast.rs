@@ -31,10 +31,10 @@ pub struct Touch {
 }
 
 /// A folder for the files a trial makes. It goes when the trial is over.
-struct Trial(PathBuf);
+pub(crate) struct Trial(PathBuf);
 
 impl Trial {
-    fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         // A name nobody else has. A folder that is there already is an error.
         let name = RandomState::new().build_hasher().finish();
         let path = std::env::temp_dir().join(format!("rgit-trial-{name:016x}"));
@@ -73,26 +73,32 @@ impl Repo {
         // The merged files go to a folder of their own, so that the repository does not grow.
         let trial = Trial::new().map_err(read)?;
         let pairs: String = tried.iter().map(|id| format!("{head} {id}\n")).collect();
-        let command = GitCommand::new(["merge-tree", "--stdin", "--name-only", "--no-messages"])
+        let command =
+            GitCommand::new(["merge-tree", "--stdin", "--name-only", "--no-messages"]).input(pairs);
+        let output = self.on_trial(command, &trial).run(&self.root())?;
+        forecast.extend(tried.into_iter().zip(parse(&output)));
+        Ok(forecast)
+    }
+
+    /// What the command writes goes into the folder of the trial, and it changes nothing here.
+    pub(crate) fn on_trial(&self, command: GitCommand, trial: &Trial) -> GitCommand {
+        let repo = self.gix();
+        let command = command
             .env("GIT_OBJECT_DIRECTORY", trial.0.to_string_lossy())
             .env(
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                self.gix().objects.store_ref().path().to_string_lossy(),
+                repo.objects.store_ref().path().to_string_lossy(),
             )
             // Nobody has asked, so nothing is loaded for it.
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .input(pairs);
+            .env("GIT_NO_LAZY_FETCH", "1");
         // A tool of the user that merges files may do anything, and here it would run unasked.
         // Without the attributes nothing leads to it.
-        let command = if self.has_merge_tools() {
+        if self.has_merge_tools() {
             let nothing = ObjectId::empty_tree(repo.object_hash());
             command.env("GIT_ATTR_SOURCE", nothing.to_string())
         } else {
             command
-        };
-        let output = command.run(&self.root())?;
-        forecast.extend(tried.into_iter().zip(parse(&output)));
-        Ok(forecast)
+        }
     }
 
     fn has_merge_tools(&self) -> bool {

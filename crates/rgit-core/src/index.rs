@@ -302,6 +302,9 @@ impl Repo {
 
     /// Leaves the plan where the `sequence.editor` of [`Operation::Rearrange`] finds it.
     pub(crate) fn write_plan(&self, plan: &[Planned]) -> Result<()> {
+        // Branches below in the same stack go with their commits.
+        let names = self.below_head()?;
+        let mut waiting: Vec<&str> = Vec::new();
         let dir = self.gix().git_dir().join("rgit");
         std::fs::create_dir_all(&dir).map_err(read)?;
         let mut text = String::new();
@@ -312,7 +315,15 @@ impl Repo {
                 PlannedAction::Fixup => "fixup",
                 PlannedAction::Drop => "drop",
             };
+            let is_part = matches!(action, PlannedAction::Squash | PlannedAction::Fixup);
+            if !is_part {
+                for name in waiting.drain(..) {
+                    let _ = writeln!(text, "update-ref refs/heads/{name}");
+                }
+            }
             let _ = writeln!(text, "{verb} {commit}");
+            let here = names.iter().filter(|(id, _)| id == commit);
+            waiting.extend(here.map(|(_, name)| &**name));
             if let PlannedAction::Reword(message) = action {
                 std::fs::write(dir.join(format!("message-{ix}")), message).map_err(read)?;
                 let _ = writeln!(
@@ -321,6 +332,9 @@ impl Repo {
                      --file=\"$(git rev-parse --git-path rgit/message-{ix})\""
                 );
             }
+        }
+        for name in waiting {
+            let _ = writeln!(text, "update-ref refs/heads/{name}");
         }
         let file = self.gix().git_dir().join(PLAN);
         std::fs::write(file, text).map_err(read)

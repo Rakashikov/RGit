@@ -23,6 +23,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _},
+        tooltip::Tooltip,
         v_flex,
     },
     div, fill, linear_color_stop, linear_gradient, point,
@@ -34,7 +35,8 @@ use rgit_core::{Commit, ObjectId, Operation, PAGE_ROWS, Page, ResetMode, Verdict
 use crate::{
     actions::{
         self, Ask, Compare, Copy, GoToChanges, GoToHead, Highlight, LIST, NextOfAuthor, OpenPage,
-        OpenPath, Perform, PreviousOfAuthor, Question, Scope, SelectNext, SelectPrevious, ShowOnly,
+        OpenPath, OpenStack, Perform, PreviousOfAuthor, Question, Scope, SelectNext,
+        SelectPrevious, ShowOnly,
     },
     additions::{self, DraggedFiles},
     clashes, controls,
@@ -48,7 +50,7 @@ use crate::{
     runs::{self, watch::Watch},
     session, sidebar,
     spotlight::{self, Spotlight},
-    theme, time,
+    stacks, theme, time,
 };
 
 /// Labels per row. The rest is counted, because the message matters more.
@@ -992,7 +994,12 @@ impl HistoryList {
                             .child(graph::row(page.clone(), ix_in_page, look)),
                     )
                     .children(hunt::mark(repository.bisect(), commit.id, cx))
-                    .children(render_labels(repository.labels(commit.id), line, cx))
+                    .children(render_labels(
+                        repository.labels(commit.id),
+                        repository,
+                        line,
+                        cx,
+                    ))
                     .children(marks.map(|watch| runs::mark(commit.id, watch, "row", cx)))
                     .child(
                         div()
@@ -1310,7 +1317,12 @@ fn head_row(repository: &Repository) -> Option<usize> {
 }
 
 /// `line` is the colour of the branch in the graph, which its name shares.
-fn render_labels(labels: &[Label], line: usize, cx: &App) -> Vec<AnyElement> {
+fn render_labels(
+    labels: &[Label],
+    repository: &Repository,
+    line: usize,
+    cx: &App,
+) -> Vec<AnyElement> {
     let colors = cx.theme();
     let color = theme::branch(line);
     let chip = || {
@@ -1358,7 +1370,30 @@ fn render_labels(labels: &[Label], line: usize, cx: &App) -> Vec<AnyElement> {
             };
             chip.children(icon.map(|icon| Icon::new(icon).xsmall()))
                 .child(div().min_w_0().truncate().child(label.name.clone()))
-                .into_any_element()
+                .map(|chip| {
+                    let is_local = matches!(label.kind, LabelKind::Current | LabelKind::Branch);
+                    let place = stacks::place(repository.stacks(), &label.name);
+                    let Some((at, count)) = place.filter(|_| is_local) else {
+                        return chip.into_any_element();
+                    };
+                    let branch = SharedString::from(label.name.to_string());
+                    let hint = format!("Branch {at} of {count} in its stack. Click to open it");
+                    chip.id(SharedString::from(format!("stack of {branch}")))
+                        .test_support()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .flex_none()
+                                .opacity(0.7)
+                                .child(format!("{at}/{count}")),
+                        )
+                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(Box::new(OpenStack(branch.clone())), cx);
+                        })
+                        .into_any_element()
+                })
         })
         .chain((hidden > 0).then(|| {
             chip()

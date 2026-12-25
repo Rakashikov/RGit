@@ -56,9 +56,11 @@ use crate::{
     theme, time,
 };
 
+mod branch;
 mod folders;
 mod request;
 
+pub use branch::Added;
 use folders::{Line, List, Opening};
 pub use folders::{List as FileList, guides};
 pub use request::settle_button;
@@ -119,7 +121,7 @@ pub struct FilePanel {
     /// How high the text about the commit is, and how much of it has opened.
     about_height: Rc<Cell<Pixels>>,
     about_open: f32,
-    entrance: motion::Entrance<Showing>,
+    entrance: motion::Entrance<Comparison>,
     drawn: Instant,
     discussion: Entity<Discussion>,
     _subscriptions: [Subscription; 5],
@@ -143,6 +145,8 @@ pub enum Showing {
         /// What its service calls it, and the service.
         words: (&'static str, &'static str),
     },
+    /// What a branch of a stack adds to the one below it.
+    Branch(Box<Added>),
 }
 
 impl Showing {
@@ -152,6 +156,7 @@ impl Showing {
             Self::Commit(id) => Comparison::Commit(*id),
             Self::Between { from, to } => Comparison::Between(from.0, to.0),
             Self::Request { base, head, .. } => Comparison::Between(*base, *head),
+            Self::Branch(added) => Comparison::Between(added.base, added.head),
         }
     }
 }
@@ -390,6 +395,18 @@ impl FilePanel {
     pub fn show(&mut self, showing: Showing, cx: &mut Context<Self>) {
         if self.wanted == showing {
             return;
+        }
+        // Only the words above the files are different, such as the number of its request.
+        if self.reading.is_none()
+            && matches!(
+                (&self.showing, &showing),
+                (Showing::Branch(_), Showing::Branch(_))
+            )
+            && self.showing.comparison() == showing.comparison()
+        {
+            self.showing = showing.clone();
+            self.wanted = showing;
+            return cx.notify();
         }
         self.restored.take_if(|(list, _)| *list != showing);
         self.wanted = showing.clone();
@@ -1370,7 +1387,7 @@ impl FilePanel {
     fn render_list(&self, is_clean: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // What is said about a request takes no more than the files can spare.
         let least = match self.showing {
-            Showing::Request { .. } => self.rows.len().min(LEAST),
+            Showing::Request { .. } | Showing::Branch(_) => self.rows.len().min(LEAST),
             _ => 0,
         };
         #[expect(clippy::cast_precision_loss, reason = "at most LEAST")]
@@ -1613,6 +1630,7 @@ impl FilePanel {
                 },
                 _,
             ) => self.render_request(request, *checks, *words, cx),
+            (Showing::Branch(added), _) => self.render_branch(added, cx),
             (_, Some(details)) => {
                 let id = details.id;
                 let hash = id.to_string();
@@ -2295,7 +2313,7 @@ impl Focusable for FilePanel {
 impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.animate(window, cx);
-        self.entrance.update(self.showing.clone(), window, cx);
+        self.entrance.update(self.showing.comparison(), window, cx);
         match &self.opening {
             Some(opening) if !opening.is_over() => window.request_animation_frame(),
             _ => self.opening = None,

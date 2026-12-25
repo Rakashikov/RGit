@@ -475,6 +475,7 @@ impl Repo {
             has_worktrees: true,
             kept: None,
         };
+        self.note_bases()?;
         let is_deep = was_paused || !only_commits(name);
         let step = self.step(title, kind, before, is_deep)?;
         Ok((end, step.map(|step| *step)))

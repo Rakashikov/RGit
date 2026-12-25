@@ -97,26 +97,14 @@ fn requests_of_all_services_look_the_same() {
 
 #[test]
 fn a_merge_names_the_commit_that_was_looked_at() {
-    for (service, expected, key) in [
-        (
-            Service::GitHub,
-            "PUT /repos/ada/engine/pulls/7/merge",
-            "sha",
-        ),
-        (
-            Service::Gitea,
-            "POST /repos/ada/engine/pulls/7/merge",
-            "head_commit_id",
-        ),
-    ] {
-        let (base, asked) = serve("200 OK", "");
-        client(service, base)
-            .merge_request(&project(service), &request())
-            .unwrap();
-        let (first, _, body) = asked.join().unwrap();
-        assert_eq!(first, expected);
-        assert!(body.contains(&format!(r#""{key}":"abc""#)), "{body}");
-    }
+    // GitHub is asked about stacks first, see `stack.rs`.
+    let (base, asked) = serve("200 OK", "");
+    client(Service::Gitea, base)
+        .merge_request(&project(Service::Gitea), &request())
+        .unwrap();
+    let (first, _, body) = asked.join().unwrap();
+    assert_eq!(first, "POST /repos/ada/engine/pulls/7/merge");
+    assert!(body.contains(r#""head_commit_id":"abc""#), "{body}");
 }
 
 #[test]

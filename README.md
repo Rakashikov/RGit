@@ -33,6 +33,9 @@ installed when you close RGit. You can switch this off in the settings.
   it was the same lines.
 - **Rewrite history.** Reorder, squash, reword and drop commits. Drag changed files onto an older commit to put them into it.
 - **Find what broke it.** RGit offers a commit, you answer "works" or "broken", and the graph fades until one is left.
+- **Stacks of branches.** Build a big change as small branches on each other. They lie there as plates: when a lower one changes, the
+  ones above stick out, and one button puts them back in place. Another button sends all of them, each with a pull request that shows
+  only its own part. On GitHub they become a real stack.
 - **Several branches at once.** Worktrees open in tabs of their own.
 - **Look around.** Blame, the history of a file or of a single function, comparison of commits, and an overview of the whole
   project.

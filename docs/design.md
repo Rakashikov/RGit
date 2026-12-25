@@ -157,6 +157,18 @@ files always stay in sight.
 resolved. "Reply" and "Resolve" stand at its end. A thread whose line is not among the changes comes after the last of them and
 names its line. Over a line number a sign for a new remark appears, and nothing moves.
 
+## Stacks
+
+- A branch is a thin plate seen at an angle, with a line per commit. In the accent it stands where it should. Amber, dashed and pushed
+  to the side: it stands on an old version of what is below. Coral: it waits for a decision. Green: it is merged. Without a filling: it is
+  only on this computer.
+- The page says in one sentence how the stack is, and has exactly one main button for what comes next: resolve, tidy up, restack, send, or
+  merge the lowest. A conflict is announced before the move, not after it.
+- Plates find their place one after the other, from the bottom to the top, and shine for a moment. Nothing else moves.
+- Beside the stack stands only what the chosen branch adds to the one below it.
+- In the list of branches a stack has a line with dots, in the graph its branches carry `2/4`.
+- With little room the plates get smaller. The names stay.
+
 ## Pipelines
 
 - The map is the picture of the screen: from the commit, jobs that run side by side fork off and come together again, with the
