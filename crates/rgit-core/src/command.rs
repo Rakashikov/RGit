@@ -3,11 +3,11 @@ use std::{
     fmt,
     io::{Read as _, Write as _},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, PoisonError},
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, Watch};
 
 /// One call of the user's `git`, as data: it can be shown, compared and logged before it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +117,8 @@ pub(crate) struct End {
 
 /// Settings of the user that would change what the commands print. Names stay readable, and
 /// nothing is added between the lines.
-const PRINT_PLAINLY: [&str; 5] = [
+const PRINT_PLAINLY: [&str; 6] = [
+    "fetch.output=full",
     "core.quotePath=false",
     "log.showSignature=false",
     "diff.suppressBlankEmpty=false",
@@ -230,6 +231,49 @@ impl GitCommand {
     pub fn run(&self, dir: &Path) -> Result<Vec<u8>> {
         let child = self.start(dir, Stdio::piped())?;
         let output = child.wait_with_output().map_err(crate::error::read)?;
+        self.judge(output)
+    }
+
+    /// Like [`Self::run`], and lets `watch` see how far it is.
+    pub(crate) fn run_watched(&self, dir: &Path, watch: &Watch) -> Result<Vec<u8>> {
+        let mut told = self.clone();
+        let place = match self.args.first().map(String::as_str) {
+            Some("fetch" | "pull" | "push") => Some(1),
+            Some("submodule") if self.args.get(1).is_some_and(|arg| arg == "update") => Some(2),
+            _ => None,
+        };
+        // Without a terminal Git is silent until it is asked.
+        if let Some(place) = place {
+            told.args.insert(place, "--progress".into());
+        }
+        let mut child = told.start(dir, Stdio::piped())?;
+        watch.stop.set(Some(child.id()));
+        // Both have to be read at once: Git waits when one of them is full.
+        let (errors, output) = (child.stderr.take(), child.stdout.take());
+        let listening = watch.clone();
+        let errors = std::thread::spawn(move || errors.map(|errors| listening.listen(errors)));
+        let output = std::thread::spawn(move || {
+            let mut read = Vec::new();
+            output.map(|mut output| output.read_to_end(&mut read));
+            read
+        });
+        let status = child.wait();
+        watch.stop.set(None);
+        let status = status.map_err(crate::error::read)?;
+        // It may have come to its end in the same moment. What a hook has started may live on and
+        // keep the pipes open, so nobody waits for them here.
+        if watch.stop.was_stopped() && !status.success() {
+            return Err(Error::Stopped);
+        }
+        let output = Output {
+            status,
+            stdout: output.join().unwrap_or_default(),
+            stderr: errors.join().ok().flatten().unwrap_or_default(),
+        };
+        self.judge(output)
+    }
+
+    fn judge(&self, output: Output) -> Result<Vec<u8>> {
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -348,6 +392,12 @@ impl GitCommand {
         })
         .stdout(Stdio::piped())
         .stderr(errors);
+        #[cfg(unix)]
+        {
+            // So it can be ended with everything it has started.
+            use std::os::unix::process::CommandExt as _;
+            git.process_group(0);
+        }
         let mut child = git.spawn().map_err(Error::GitMissing)?;
         if let (Some(input), Some(mut stdin)) = (&self.input, child.stdin.take()) {
             // A git that exits early closes the pipe. Its exit code explains why.

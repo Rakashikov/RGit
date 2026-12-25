@@ -430,7 +430,7 @@ impl StackView {
         };
         let colors = cx.theme();
         let repository = self.repository.read(cx);
-        let is_busy = repository.running().is_some();
+        let is_busy = repository.busy().is_some();
         let next = self.next(cx);
         let service = self.requests.read(cx).project();
         let service = service.map_or("The server", |project| project.service.name());

@@ -7,7 +7,7 @@ use gix::{ObjectId, bstr::ByteSlice as _, remote::Direction};
 
 use crate::{
     Branch, Comparison, Error, GitCommand, Head, Operation, Progress, Refs, RemoteBranch, Result,
-    Status, Step, Tag, Upstream, Worktree,
+    Status, Step, Tag, Upstream, Watch, Worktree,
     diff::count_untracked,
     error::read,
     journal::{Kind, Moment, Pair, Rewind, ServerMove},
@@ -224,9 +224,14 @@ impl Repo {
 
     /// Runs `operation`. Ask [`Repo::risks`] first, and never run two at the same time.
     pub fn perform(&self, operation: &Operation) -> Result<Outcome> {
+        self.perform_watched(operation, &Watch::default())
+    }
+
+    /// Like [`Self::perform`], and `watch` sees how far it is.
+    pub fn perform_watched(&self, operation: &Operation, watch: &Watch) -> Result<Outcome> {
         if operation.only_fetches() {
             for command in operation.commands()? {
-                command.run(&self.root())?;
+                command.run_watched(&self.root(), watch)?;
             }
             return Ok(Outcome::Done(None));
         }
@@ -343,7 +348,7 @@ impl Repo {
                 Operation::AddTo {
                     paths: Some(paths), ..
                 } if ix == 0 => self.add_all(paths, "--all").map(|()| Vec::new()),
-                _ => command.run(&self.root()),
+                _ => command.run_watched(&self.root(), watch),
             };
             // What was staged does not fit into this index any more. The files still may.
             if let (Err(Error::Command { .. }), Operation::ApplyStash { index, drop, .. }) =

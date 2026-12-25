@@ -5,8 +5,8 @@ use std::{path::PathBuf, time::Duration};
 use gpui_kit::{
     Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ModifiersChangedEvent, MouseButton,
-    NavigationDirection, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
-    Window,
+    NavigationDirection, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    Subscription, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -33,6 +33,7 @@ use crate::{
         RequestStep, Say, Saying, ShowClashes, ShowFile, ShowPalette, StashAll, TakeBoth, TakeOurs,
         TakeTheirs, ToggleOverview, Undo, UndoSteps,
     },
+    activity::{self, Kind},
     additions,
     clashes::{self, Trial},
     controls,
@@ -185,6 +186,7 @@ impl Project {
         let shows_runs = state.shows_runs;
         let explorer = cx.new(|cx| Explorer::new(repository.clone(), &state, window, cx));
         merge.update(cx, |merge, _| merge.restore(state));
+        let activity = repository.read(cx).activity().clone();
         let subscriptions = vec![
             cx.observe_in(&repository, window, |this, _, window, cx| {
                 this.await_stack(window, cx);
@@ -257,6 +259,7 @@ impl Project {
                 }
             }),
             cx.observe(&watch, |_, _, cx| cx.notify()),
+            cx.observe(&activity, |_, _, cx| cx.notify()),
             cx.observe_in(&requests, window, |this, _, window, cx| {
                 this.arrive(window, cx)
             }),
@@ -588,6 +591,7 @@ impl Project {
             RepositoryEvent::Performed {
                 operation,
                 undoable,
+                is_routine,
             } => {
                 self.history
                     .update(cx, |history, cx| history.performed(operation, cx));
@@ -596,8 +600,8 @@ impl Project {
                 {
                     self.push_when_ready(window, cx);
                 }
-                // Nobody has asked for it, so nobody waits for the answer.
-                if self.repository.read(cx).is_routine() {
+                // Nobody waits for the answer.
+                if *is_routine {
                     return;
                 }
                 self.light_up(operation, window, cx);
@@ -622,7 +626,15 @@ impl Project {
                     }
                     _ => {}
                 }
-                let Some(text) = done(operation) else {
+                let text = match &**operation {
+                    Operation::Fetch => Some(activity::told(self.repository.read(cx).news())),
+                    Operation::Pull { .. } if !undoable => Some("Already up to date".into()),
+                    Operation::Push { .. } if !undoable => {
+                        Some("Nothing to push. The server has it all".into())
+                    }
+                    operation => done(operation),
+                };
+                let Some(text) = text else {
                     return;
                 };
                 let note = Notification::success(text);
@@ -661,6 +673,18 @@ impl Project {
                 }
                 Notification::warning("Resolve the conflicts, then go on or abort.")
                     .title(format!("{title} is paused"))
+            }
+            RepositoryEvent::Stopped(title) => {
+                self.is_publishing = false;
+                self.sending = None;
+                Notification::info("The server may have got a part of it. Fetch shows how it is.")
+                    .title(format!("{title} was stopped"))
+            }
+            RepositoryEvent::Refused(running) => {
+                struct Refused;
+                Notification::info(format!("This runs first: {running}"))
+                    .title("One moment")
+                    .id::<Refused>()
             }
             RepositoryEvent::Failed { title, said } => {
                 effects::play(Cue::Failed, cx);
@@ -2773,6 +2797,8 @@ impl Project {
         let tool = |id: &'static str, label: String, icon: IconName| {
             controls::tool(id).icon(icon).label(label)
         };
+        let activity = repository.activity();
+        let mark = |kind| activity.read(cx).mark(kind);
         h_flex()
             .flex_none()
             .h(theme::TOOLBAR_HEIGHT)
@@ -2805,21 +2831,26 @@ impl Project {
                     }),
             )
             .child(
-                tool("fetch", "Fetch".into(), IconName::RefreshCw)
+                controls::tool("fetch")
+                    .label("Fetch")
                     .disabled(is_busy || !has_remote)
+                    .map(|button| {
+                        let mark = mark(Kind::Fetch);
+                        activity::dressed(button, IconName::RefreshCw, mark, cx)
+                    })
                     .tooltip("Look what is new on the server")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(Perform(Operation::Fetch)), cx);
                     }),
             )
             .child(
-                tool(
-                    "pull",
-                    counted("Pull", divergence.behind),
-                    IconName::ArrowDown,
-                )
-                .disabled(is_busy || is_paused || !has_remote || is_new)
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(Pull), cx)),
+                controls::tool("pull")
+                    .label(counted("Pull", divergence.behind))
+                    .disabled(is_busy || is_paused || !has_remote || is_new)
+                    .map(|button| {
+                        activity::dressed(button, IconName::ArrowDown, mark(Kind::Pull), cx)
+                    })
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Pull), cx)),
             )
             .child(
                 // Two buttons that touch. They light up together when there is something to push.
@@ -2829,7 +2860,6 @@ impl Project {
                         controls::tool("push now")
                             .rounded_r_none()
                             .disabled(is_busy || is_paused)
-                            .icon(IconName::ArrowUp)
                             .accessibility_label("Push")
                             .when(has_shift, |button| {
                                 button.tooltip("Push the branch with all tags")
@@ -2844,6 +2874,9 @@ impl Project {
                             ))
                             .when(divergence.ahead > 0, |button| {
                                 controls::lit(button, cx).font_semibold()
+                            })
+                            .map(|button| {
+                                activity::dressed(button, IconName::ArrowUp, mark(Kind::Push), cx)
                             })
                             .on_click(move |event, window, cx| {
                                 if event.modifiers().shift && has_remote && !is_new {
@@ -2897,7 +2930,7 @@ impl Project {
                         window.dispatch_action(Box::new(ToggleOverview), cx);
                     }),
             )
-            .child(div().flex_1())
+            .child(activity::note(activity, self.repository.clone(), cx))
             .child(
                 Button::new("palette")
                     .outline()
@@ -3152,7 +3185,19 @@ impl Render for Project {
             .when(screen == Screen::Git, |page| {
                 page.child(self.render_toolbar(window, cx))
             })
-            .child(div().flex_1().min_h_0().child(above));
+            .child(div().flex_1().min_h_0().child(above))
+            // Over the border of the bar, so nothing gives way to it.
+            .children(
+                activity::rail(self.repository.read(cx).activity(), cx).map(|rail| {
+                    let is_git = screen == Screen::Git;
+                    let top = if is_git {
+                        theme::TOOLBAR_HEIGHT - theme::MARK_WIDTH
+                    } else {
+                        Pixels::ZERO
+                    };
+                    div().absolute().left_0().right_0().top(top).child(rail)
+                }),
+            );
         let changes = self.repository.read(cx).status().files.len();
         let head = self
             .repository

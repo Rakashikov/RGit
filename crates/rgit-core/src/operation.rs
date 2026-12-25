@@ -885,6 +885,30 @@ impl Operation {
         )
     }
 
+    /// It talks to a server, so nobody knows how long it takes.
+    pub fn asks_server(&self) -> bool {
+        self.is_push()
+            || matches!(
+                self,
+                Self::Fetch
+                    | Self::Pull { .. }
+                    | Self::PullLarge
+                    | Self::UpdateModules { .. }
+                    | Self::AddRemote { .. }
+            )
+    }
+
+    /// It changes a server.
+    pub fn is_push(&self) -> bool {
+        matches!(
+            self,
+            Self::Push { .. }
+                | Self::PushTag { .. }
+                | Self::SendStack { .. }
+                | Self::DeleteRemoteBranch { .. }
+        )
+    }
+
     /// It changes nothing that belongs to this repository, so there is nothing to undo.
     pub(crate) fn only_fetches(&self) -> bool {
         matches!(

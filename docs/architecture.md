@@ -189,6 +189,15 @@ through GraphQL. A token that may not use it still gets the remarks.
 `Say` is the only way to write. A remark and an approval belong to the commit that was looked at: what was pushed since is
 not approved unseen. A text that was refused comes back into its form.
 
+## How far it is
+
+- `GitCommand::run_watched` asks Git for `--progress` and reads its lines while it runs (`rgit-core/src/headway.rs`). A `Watch` holds the
+  last one, what a fetch has brought, and the way to stop it.
+- `Repository` owns an `Activity` (`rgit/src/activity.rs`), which looks at the `Watch` ten times a second. It is an entity of its own:
+  progress must not wake everything that listens to the repository.
+- `Repository::perform` puts what is asked for during a routine fetch into its queue. `busy()` is only about work the user has asked for.
+- After a stop nobody waits for the pipes: a program that a hook has started may keep them open.
+
 ## A stack of branches
 
 - What stands on what is written into `.git/config`, as `branch.<name>.rgit-parent` and `rgit-base`: the branch below, and the commit

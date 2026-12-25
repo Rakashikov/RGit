@@ -39,6 +39,8 @@ pub enum Error {
     Outdated,
     #[error("Git has cleaned up what this needs, so it cannot be brought back any more")]
     CleanedUp,
+    #[error("stopped")]
+    Stopped,
     #[error("another Git command is working in this repository. Try again in a moment")]
     Busy,
 }

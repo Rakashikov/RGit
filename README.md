@@ -53,6 +53,8 @@ installed when you close RGit. You can switch this off in the settings.
   definition to everything that uses it. PHP, JavaScript, TypeScript, Vue, Java, Kotlin, C#, Go, Rust, Python, Ruby, C and others.
 - **See how it goes.** A summary in charts: when, who, how much and where, for any period and person.
 - **Changed files as a list or in their folders.** One key switches, for commits, pull requests and local changes.
+- **Always clear what is going on.** Fetch, pull and push show at once that they run, how far they are and how it went. One that hangs
+  can be stopped.
 - **Pipelines of GitHub Actions and GitLab CI.** A mark on commits, branches and pull requests shows how they went. A pipeline is drawn
   like the branch graph, with the last ones as bars beside it. A failed job opens at its first error, and a path in the log leads to the
   file. Run it again, stop it, or start a manual job.

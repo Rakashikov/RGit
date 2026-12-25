@@ -79,11 +79,22 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 
 - Pointing at something changes colour, never size, weight or place.
 - A button whose number changes has a minimum width. A tool without use keeps its place, invisible.
-- Work done within 250 ms is not shown as running, so buttons do not flicker.
+- Work done within 250 ms is not shown as running, so buttons do not flicker. What talks to a server is shown at once.
 - In the overview a name, a chip and a point are the same target.
 - Another tab is there at once and in its place, and the panels have the same sizes in all of them.
 - Another commit appears in one step, once its text and files have been read. Until then the old one stays.
 - Text that changes the height of a panel opens smoothly, so what is below it glides.
+
+## What is going on
+
+- The button that was pressed answers at once: its icon turns, and then is a green tick or a red cross for a moment.
+- Under the bar runs a line. It fills as far as Git says, and a light runs through the rest, so it is seen that it lives. In the end it
+  fills up in green, or in coral, and goes out.
+- Beside the buttons stands what happens: "Pushing main, sending 45%, 1.20 MiB at 300 KiB/s". After two seconds also for how long,
+  and Stop for a fetch and a push. On other pages the status bar says it.
+- The answer has content: which branches have news, or that there is nothing new.
+- A fetch that RGit makes by itself blocks nothing. What is clicked meanwhile waits for its turn and shows that. During anything else a
+  click that cannot be followed is answered, never swallowed.
 
 ## Command history
 

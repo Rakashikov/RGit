@@ -1006,8 +1006,12 @@ impl Workspace {
             _ => 0,
         };
         let count = repository.history().len().saturating_sub(stashes);
-        let state = if let Some(title) = repository.busy() {
+        let state = if let Some(line) = repository.activity().read(cx).line() {
+            line.to_string()
+        } else if let Some(title) = repository.busy() {
             format!("{title}…")
+        } else if repository.is_routine() && repository.running().is_some() {
+            "Looking for news on the server…".into()
         } else if !repository.history().is_complete() {
             format!("Reading history, {}", commits(count))
         } else {

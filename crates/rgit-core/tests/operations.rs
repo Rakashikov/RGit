@@ -10,7 +10,7 @@ mod common;
 use common::Fixture;
 use rgit_core::{
     Error, GitCommand, Journal, Link, Moving, On, Operation, Outcome, ResetMode, Risk, Verdict,
-    WorktreeFrom,
+    Watch, WorktreeFrom,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -539,4 +539,64 @@ fn a_remote_with_two_addresses_is_one_remote() {
     f.git(["remote", "set-url", "--add", "origin", "two"]);
     let remotes = f.repo().remotes().unwrap();
     assert_eq!(remotes, [("origin".to_owned(), "one".to_owned())]);
+}
+
+#[test]
+fn a_fetch_tells_how_far_it_is_and_what_has_come() {
+    let server = Fixture::new();
+    server.commit("base");
+    let f = Fixture::new();
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    let fetch = || {
+        let watch = Watch::default();
+        f.repo().perform_watched(&Operation::Fetch, &watch).unwrap();
+        watch
+    };
+    let first = fetch();
+    assert_eq!(first.news().changed, ["origin/main"]);
+    assert!(first.headway().is_some());
+    assert!(fetch().news().is_empty());
+
+    server.commit("more");
+    server.git(["branch", "topic"]);
+    assert_eq!(fetch().news().changed, ["origin/main", "origin/topic"]);
+    server.git(["branch", "-D", "topic"]);
+    assert_eq!(fetch().news().gone, ["origin/topic"]);
+}
+
+#[test]
+fn a_push_that_hangs_can_be_stopped() {
+    let server = tempfile::tempdir().unwrap();
+    GitCommand::new(["init", "--bare", "-b", "main"])
+        .run(server.path())
+        .unwrap();
+    let f = forked();
+    f.git(["remote", "add", "origin", server.path().to_str().unwrap()]);
+    let started = f.path().join("started");
+    f.write(
+        ".git/hooks/pre-push",
+        "#!/bin/sh\necho > started\nsleep 20\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let hook = f.path().join(".git/hooks/pre-push");
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let watch = Watch::default();
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !started.exists() && began.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            watch.stop();
+        });
+        let push = Operation::push("origin", "main");
+        let result = f.repo().perform_watched(&push, &watch);
+        assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
+    });
+    assert!(began.elapsed().as_secs() < 15);
+    let there = GitCommand::new(["for-each-ref"]).run(server.path());
+    assert!(there.unwrap().is_empty());
 }

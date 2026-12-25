@@ -6,7 +6,9 @@
 )]
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -25,6 +27,7 @@ use rgit::{
         SelectNext, SelectPrevious, ShowLog, ShowRuns, ToggleExplorer, ToggleFile,
         ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo, UndoSteps,
     },
+    activity::{Kind, Mark},
     commands::{self, End},
     diff::FileView,
     discussion::About,
@@ -33,7 +36,7 @@ use rgit::{
     motion::Motion,
     project::Project,
     rail::Screen,
-    repository::{LabelKind, Repository},
+    repository::{LabelKind, Repository, RepositoryEvent},
     runs::log::Log,
     search::Mode,
     session::{self, Account, EditorChoice},
@@ -1602,6 +1605,103 @@ async fn a_fetch_nobody_asked_for_reports_a_trouble_once(cx: &mut TestAppContext
         assert_eq!(window.notifications(cx).len(), 2);
     })
     .unwrap();
+}
+
+fn with_server() -> (tempfile::TempDir, tempfile::TempDir) {
+    let server = tempfile::tempdir().unwrap();
+    git(server.path(), ["init", "--bare", "-b", "main"]);
+    let dir = repository();
+    let address = server.path().to_str().unwrap();
+    git(dir.path(), ["remote", "add", "origin", address]);
+    git(dir.path(), ["push", "-u", "origin", "main"]);
+    git(dir.path(), ["commit", "--allow-empty", "-m", "third"]);
+    (server, dir)
+}
+
+/// RGit looks for news by itself. Who clicks meanwhile waits a moment, and nothing gets lost.
+#[gpui_kit::test]
+async fn what_is_clicked_during_a_routine_fetch_comes_after_it(cx: &mut TestAppContext) {
+    let (server, dir) = with_server();
+    let f = Fixture::open(dir, cx).await;
+    let repository = cx.update(|cx| f.project(cx).repository().clone());
+    let mark = |kind, cx: &App| repository.read(cx).activity().read(cx).mark(kind);
+    cx.update(|cx| {
+        repository.update(cx, |repository, cx| {
+            repository.fetch_routinely(cx);
+            assert!(repository.busy().is_none(), "nobody has to wait for it");
+            repository.perform(Operation::push("origin", "main"), cx);
+        });
+        assert_eq!(mark(Kind::Push, cx), Mark::Running);
+        assert_eq!(mark(Kind::Fetch, cx), Mark::Usual);
+    });
+    cx.run_until_parked();
+    let head = f.git(["rev-parse", "HEAD"]);
+    assert_eq!(git(server.path(), ["rev-parse", "main"]), head);
+    cx.update(|cx| assert_eq!(mark(Kind::Push, cx), Mark::Done));
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.update(|cx| assert_eq!(mark(Kind::Push, cx), Mark::Usual));
+
+    // An undo waits, too.
+    cx.update(|cx| {
+        repository.update(cx, |repository, cx| {
+            repository.fetch_routinely(cx);
+            repository.undo(1, false, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_ne!(git(server.path(), ["rev-parse", "main"]), head);
+
+    // The fetch that is on its way already is the one that was clicked, and it answers.
+    let count = |cx: &mut TestAppContext| {
+        let mut count = 0;
+        f.in_window(cx, |window, cx| count = window.notifications(cx).len());
+        count
+    };
+    assert_eq!(count(cx), 1, "only the push was asked for");
+    cx.update(|cx| {
+        repository.update(cx, |repository, cx| {
+            repository.fetch_routinely(cx);
+            repository.perform(Operation::Fetch, cx);
+        });
+        assert_eq!(mark(Kind::Fetch, cx), Mark::Running);
+    });
+    cx.run_until_parked();
+    assert_eq!(count(cx), 2);
+    cx.update(|cx| assert!(repository.read(cx).running().is_none()));
+}
+
+#[gpui_kit::test]
+async fn a_click_at_the_wrong_moment_gets_an_answer(cx: &mut TestAppContext) {
+    let (_server, dir) = with_server();
+    let f = Fixture::open(dir, cx).await;
+    let repository = cx.update(|cx| f.project(cx).repository().clone());
+    let at = ObjectId::from_hex(f.git(["rev-parse", "HEAD"]).as_bytes()).unwrap();
+    let tag = Operation::CreateTag {
+        name: "late".into(),
+        at,
+        message: None,
+    };
+    let refused = Rc::new(Cell::new(0));
+    let seen = refused.clone();
+    let _listening = cx.update(|cx| {
+        cx.subscribe(&repository, move |_, event, _| {
+            if matches!(event, RepositoryEvent::Refused(_)) {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
+    cx.update(|cx| {
+        repository.update(cx, |repository, cx| {
+            repository.perform(Operation::Fetch, cx);
+            assert!(repository.busy().is_some(), "it is seen at once");
+            // The same button again is no question.
+            repository.perform(Operation::Fetch, cx);
+            repository.perform(tag, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(refused.get(), 1);
+    assert_eq!(f.git(["tag"]), "");
 }
 
 /// The note of a change stays for a moment. Its button must not take back something else by then.

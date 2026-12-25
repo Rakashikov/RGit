@@ -6,6 +6,7 @@
 
 mod about;
 pub mod actions;
+pub mod activity;
 mod additions;
 mod ansi;
 pub mod authors;

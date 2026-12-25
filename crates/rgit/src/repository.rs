@@ -11,16 +11,17 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use gpui_kit::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use rgit_core::{
     Bisect, Commit, Content, Divergence, Error, FileDiff, FileStatus, GitCommand, Head, Identity,
-    Index, Journal, Link, Look, Meaning, Module, ObjectId, Operation, Outcome, Overlap, PAGE_ROWS,
-    Page, Progress, Refs, Repo, Risk, Search, Stack, Stash, Status, Step, Stop, Target, Typed,
-    Unsent,
+    Index, Journal, Link, Look, Meaning, Module, News, ObjectId, Operation, Outcome, Overlap,
+    PAGE_ROWS, Page, Progress, Refs, Repo, Risk, Search, Stack, Stash, Status, Step, Stop, Target,
+    Typed, Unsent, Watch,
 };
 
 use crate::{
     actions::Scope,
+    activity::{self, Activity, Doing, Kind},
     ansi,
     commands::{self, End},
 };
@@ -69,7 +70,14 @@ pub struct Repository {
     running: Option<SharedString>,
     /// Files go into the commit right now. What is asked for meanwhile waits in `queue`.
     is_staging: bool,
-    queue: VecDeque<Operation>,
+    queue: VecDeque<Waiting>,
+    /// The first in `queue` that the user waits for.
+    asked: Option<SharedString>,
+    /// How far the running work is.
+    watch: Watch,
+    activity: Entity<Activity>,
+    /// What the last fetch has brought.
+    news: News,
     /// Files that were just put into the commit or taken out, until Git has confirmed it.
     pending: HashMap<String, bool>,
     /// The running work takes long enough to be shown.
@@ -104,6 +112,18 @@ pub struct Repository {
     /// Whether what stands beside the history is known.
     has_side: bool,
     foresight: Foresight,
+}
+
+/// Something that was asked for while something else was running.
+enum Waiting {
+    Change(Operation),
+    /// Steps to take back, or to do again.
+    Back {
+        verb: &'static str,
+        steps: Vec<Step>,
+        leaves_servers: bool,
+        then: fn(&mut Journal),
+    },
 }
 
 /// What the stacks need next. Git finds that out by trying.
@@ -248,6 +268,8 @@ pub enum RepositoryEvent {
     Performed {
         operation: Box<Operation>,
         undoable: bool,
+        /// Nobody has asked for it.
+        is_routine: bool,
     },
     /// These worktrees went with a step that was taken back.
     FoldersGone(Vec<PathBuf>),
@@ -260,6 +282,10 @@ pub enum RepositoryEvent {
         title: SharedString,
         said: SharedString,
     },
+    /// The user has ended it.
+    Stopped(SharedString),
+    /// This runs, so something else was not begun.
+    Refused(SharedString),
 }
 
 impl EventEmitter<RepositoryEvent> for Repository {}
@@ -418,6 +444,10 @@ impl Repository {
             running: None,
             is_staging: false,
             queue: VecDeque::new(),
+            asked: None,
+            watch: Watch::default(),
+            activity: cx.new(|_| Activity::default()),
+            news: News::default(),
             pending: HashMap::new(),
             is_slow: false,
             patience: None,
@@ -773,9 +803,41 @@ impl Repository {
     }
 
     /// What is running, once it is worth showing. Most work is done before anybody could read it,
-    /// and buttons that go grey and come back at once look like a flicker.
+    /// and buttons that go grey and come back at once look like a flicker. What talks to a server
+    /// is shown at once, and what nobody has asked for keeps nobody from working.
     pub fn busy(&self) -> Option<&SharedString> {
-        self.running.as_ref().filter(|_| self.is_slow)
+        let running = self.running.as_ref();
+        let shown = running.filter(|_| self.is_slow && !self.is_routine);
+        self.asked.as_ref().or(shown)
+    }
+
+    pub fn activity(&self) -> &Entity<Activity> {
+        &self.activity
+    }
+
+    /// What the last fetch has brought.
+    pub fn news(&self) -> &News {
+        &self.news
+    }
+
+    /// Ends what runs. How it went comes as an event.
+    pub fn stop(&self, cx: &App) {
+        let watch = self.watch.clone();
+        cx.background_spawn(async move { watch.stop() }).detach();
+    }
+
+    /// Whether something new can wait until its turn. Otherwise the user is told why nothing
+    /// happens.
+    fn can_wait(&self, title: &str, cx: &mut Context<Self>) -> bool {
+        if (self.is_staging || self.is_routine) && self.asked.is_none() {
+            return true;
+        }
+        let running = self.asked.as_ref().or(self.running.as_ref());
+        // A second click on the same button is no question.
+        if let Some(running) = running.filter(|running| running.as_ref() != title) {
+            cx.emit(RepositoryEvent::Refused(running.clone()));
+        }
+        false
     }
 
     /// The title of the operation that runs now.
@@ -1129,7 +1191,15 @@ impl Repository {
     /// Runs `operation` in the background. It waits for files that are being staged, so quick
     /// clicks are not lost, and is ignored while anything else runs.
     pub fn perform(&mut self, operation: Operation, cx: &mut Context<Self>) {
-        if self.running.is_some() && !self.is_staging {
+        let title = operation.title();
+        let is_about_files = matches!(
+            operation,
+            Operation::Stage { .. } | Operation::Unstage { .. } | Operation::StageLines(_)
+        );
+        if self.running.is_some()
+            && !(is_about_files && (self.is_routine || self.is_staging))
+            && !self.can_wait(&title, cx)
+        {
             return;
         }
         let whole_files = match &operation {
@@ -1142,7 +1212,14 @@ impl Repository {
             self.pending.extend(paths.map(|path| (path, is_staged)));
         }
         if self.running.is_some() {
-            self.queue.push_back(operation);
+            if operation == Operation::Fetch && self.is_routine {
+                return self.take_over_fetch(cx);
+            }
+            if !is_about_files {
+                self.asked = Some(title.into());
+                self.tell(&operation, true, cx);
+            }
+            self.queue.push_back(Waiting::Change(operation));
             return cx.notify();
         }
         if operation == Operation::Fetch {
@@ -1164,12 +1241,18 @@ impl Repository {
             self.log(&logged, &operation.describe(), cx);
         }
         let running = operation.clone();
+        let watch = Watch::default();
+        let watched = watch.clone();
+        let asks_server = operation.asks_server();
+        let told = operation.clone();
         self.work(
             operation.title().into(),
-            move |repo| repo.perform(&running),
+            watch,
+            move |repo| repo.perform_watched(&running, &watched),
             |this, title, outcome, cx| match outcome {
                 Outcome::Done(step) => {
                     if operation == Operation::Fetch {
+                        this.news = this.watch.news();
                         this.fetched = Some(crate::time::now());
                     }
                     let undoable = step.is_some();
@@ -1179,22 +1262,24 @@ impl Repository {
                     cx.emit(RepositoryEvent::Performed {
                         operation: Box::new(operation),
                         undoable,
+                        is_routine: this.is_routine,
                     });
                 }
                 Outcome::Failed { error, step } => {
+                    this.end_activity(activity::End::Failed, cx);
                     this.record([*step], cx);
                     let said = error.to_string();
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Failed, &said, cx);
                     }
-                    this.queue.clear();
-                    this.pending.clear();
+                    this.forget_waiting();
                     cx.emit(RepositoryEvent::Failed {
                         title: format!("{title} was only done in part").into(),
                         said: said.into(),
                     });
                 }
                 Outcome::Paused { said, step } => {
+                    this.end_activity(activity::End::Quiet, cx);
                     this.record(step.map(|step| *step), cx);
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Paused, &said, cx);
@@ -1208,6 +1293,49 @@ impl Repository {
             cx,
         );
         self.is_staging = is_staging;
+        if !self.is_routine {
+            self.is_slow = asks_server;
+            self.tell(&told, false, cx);
+        }
+    }
+
+    /// Lets the user see what was begun.
+    fn tell(&self, operation: &Operation, waits: bool, cx: &mut Context<Self>) {
+        let doing = Doing {
+            kind: Kind::of(operation),
+            words: activity::words(operation),
+            watch: if waits {
+                Watch::default()
+            } else {
+                self.watch.clone()
+            },
+            asks_server: operation.asks_server(),
+            waits,
+            is_shown: waits || operation.asks_server(),
+        };
+        self.activity
+            .update(cx, |activity, cx| activity.begin(doing, cx));
+    }
+
+    fn end_activity(&self, end: activity::End, cx: &mut Context<Self>) {
+        self.activity
+            .update(cx, |activity, cx| activity.end(end, cx));
+    }
+
+    fn forget_waiting(&mut self) {
+        self.queue.clear();
+        self.pending.clear();
+        self.asked = None;
+    }
+
+    /// The user wants to have what is already on its way.
+    fn take_over_fetch(&mut self, cx: &mut Context<Self>) {
+        self.is_routine = false;
+        self.is_slow = true;
+        let fetch = Operation::Fetch;
+        self.log(&fetch.title(), &fetch.describe(), cx);
+        self.tell(&fetch, false, cx);
+        cx.notify();
     }
 
     /// A fetch nobody has asked for. It speaks only when something is wrong, and says it once.
@@ -1280,19 +1408,33 @@ impl Repository {
 
     fn revert(
         &mut self,
-        verb: &str,
+        verb: &'static str,
         steps: Vec<Step>,
         leaves_servers: bool,
         then: fn(&mut Journal),
         cx: &mut Context<Self>,
     ) {
-        let Some(first) = steps.first().filter(|_| self.running.is_none()) else {
+        let Some(first) = steps.first() else {
             return;
         };
         let title = match steps.len() {
             1 => format!("{verb}: {}", first.title()),
             count => format!("{verb}: {count} steps"),
         };
+        if self.running.is_some() {
+            // Behind files on their way into the commit the last step is not known yet.
+            if !self.is_staging && self.can_wait(&title, cx) {
+                self.asked = Some(title.into());
+                self.queue.push_back(Waiting::Back {
+                    verb,
+                    steps,
+                    leaves_servers,
+                    then,
+                });
+                cx.notify();
+            }
+            return;
+        }
         let stays = move |step: &Step| leaves_servers && !step.on_server().is_empty();
         if steps.iter().all(stays) {
             for _ in &steps {
@@ -1306,6 +1448,7 @@ impl Repository {
         let all = steps.clone();
         self.work(
             title.into(),
+            Watch::default(),
             move |repo| {
                 let mut repo = Some(repo);
                 for (done, step) in steps.iter().enumerate() {
@@ -1373,6 +1516,7 @@ impl Repository {
         let was_paused = self.side.progress.is_some();
         self.work(
             title.into(),
+            Watch::default(),
             move |repo| {
                 // Nobody listens when the tab was closed. The command still comes to its end.
                 let answer = repo.type_in(&typed, columns, &stop, &mut |text| {
@@ -1421,6 +1565,7 @@ impl Repository {
     fn work<T: Send + 'static>(
         &mut self,
         title: SharedString,
+        watch: Watch,
         change: impl FnOnce(Repo) -> rgit_core::Result<T> + Send + 'static,
         then: impl FnOnce(&mut Self, SharedString, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -1431,10 +1576,26 @@ impl Repository {
         self.running = Some(title.clone());
         self.is_routine = self.starts_routine;
         self.is_slow = false;
+        self.watch = watch;
+        if !self.is_routine {
+            let doing = Doing {
+                kind: Kind::Other,
+                words: title.clone(),
+                watch: self.watch.clone(),
+                asks_server: false,
+                waits: false,
+                is_shown: false,
+            };
+            self.activity
+                .update(cx, |activity, cx| activity.begin(doing, cx));
+        }
         self.patience = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update(cx, |this, cx| {
                 this.is_slow = this.running.is_some();
+                if this.is_slow && !this.is_routine {
+                    this.activity.update(cx, Activity::show);
+                }
                 cx.notify();
             });
         }));
@@ -1448,6 +1609,11 @@ impl Repository {
                 this.patience = None;
                 this.is_staging = false;
                 let is_done = result.is_ok();
+                let end = match &result {
+                    Ok(_) => activity::End::Done,
+                    Err(rgit_core::Error::Stopped) => activity::End::Quiet,
+                    Err(_) => activity::End::Failed,
+                };
                 if let Some(logged) = this.logged {
                     commands::ended(logged, &result, cx);
                 }
@@ -1457,6 +1623,9 @@ impl Repository {
                             this.routine_problem = None;
                         }
                         then(this, title, result, cx);
+                    }
+                    Err(rgit_core::Error::Stopped) => {
+                        cx.emit(RepositoryEvent::Stopped(title));
                     }
                     Err(error) => {
                         let said = SharedString::from(error.to_string());
@@ -1473,12 +1642,34 @@ impl Repository {
                         }
                     }
                 }
-                if !is_done {
-                    this.queue.clear();
-                    this.pending.clear();
+                // What nobody has asked for may fail without taking anything else along.
+                if !this.is_routine {
+                    if !is_done {
+                        this.forget_waiting();
+                    }
+                    if this.asked.is_none() {
+                        this.end_activity(end, cx);
+                    }
                 }
-                match this.queue.pop_front() {
-                    Some(next) => this.perform(next, cx),
+                let next = this.queue.pop_front();
+                if !matches!(
+                    next,
+                    Some(Waiting::Change(
+                        Operation::Stage { .. }
+                            | Operation::Unstage { .. }
+                            | Operation::StageLines(_)
+                    ))
+                ) {
+                    this.asked = None;
+                }
+                match next {
+                    Some(Waiting::Change(next)) => this.perform(next, cx),
+                    Some(Waiting::Back {
+                        verb,
+                        steps,
+                        leaves_servers,
+                        then,
+                    }) => this.revert(verb, steps, leaves_servers, then, cx),
                     // Also after a failure: Git may have done a part of the work.
                     None => this.refresh(cx),
                 }
