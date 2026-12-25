@@ -4105,3 +4105,336 @@ async fn two_versions_of_a_picture_have_a_curtain_between_them(cx: &mut TestAppC
     select("a.bmp", cx);
     assert_eq!(curtain(cx), Some(0.5));
 }
+
+fn shown<T>(f: &Fixture, cx: &mut TestAppContext, look: impl FnOnce(&Project, &App) -> T) -> T {
+    cx.update(|cx| look(f.project(cx), cx))
+}
+
+#[gpui_kit::test]
+async fn a_heap_of_changes_becomes_several_commits(cx: &mut TestAppContext) {
+    let dir = repository();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("docs/guide.md", "Read this.\n");
+    write("src/lamp.rs", "fn lamp() {}\n");
+    write("scratch/later.txt", "not yet\n");
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(actions::SplitChanges, cx);
+    cx.run_until_parked();
+    let arranged = |f: &Fixture, cx: &mut TestAppContext| {
+        shown(f, cx, |project, cx| {
+            let split = project.split().read(cx);
+            let names = split.arrangement().into_iter();
+            names
+                .map(|one| one.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        })
+    };
+    let all = arranged(&f, cx);
+    assert_eq!(all.concat().len(), 3, "{all:?}");
+    assert_eq!(all.len(), 2, "the code is a commit of its own: {all:?}");
+    let ix_of = |all: &[Vec<String>], name: &str| {
+        all.iter()
+            .position(|one| one.iter().any(|path| path == name))
+    };
+    let later = ix_of(&all, "scratch/later.txt").unwrap();
+    let split = shown(&f, cx, |project, _| project.split().clone());
+
+    // One stays out, and a commit without a message is not made.
+    f.in_window(cx, |window, cx| {
+        split.update(cx, |split, cx| {
+            let mut keys = split.keys(later);
+            keys.retain(|(path, _)| path == "scratch/later.txt");
+            split.put(&keys, rgit::split::Goal::Nowhere, window, cx);
+        });
+    });
+    f.in_window(cx, |window, cx| window.click("make commits", cx));
+    cx.run_until_parked();
+    assert_eq!(f.git(["rev-list", "--count", "HEAD"]), "2");
+
+    let named = [
+        ("docs/guide.md", "Write a guide"),
+        ("src/lamp.rs", "Add a lamp"),
+    ];
+    for (path, title) in named {
+        let ix = ix_of(&arranged(&f, cx), path).unwrap();
+        f.in_window(cx, |window, cx| {
+            let subject = split.read(cx).subject(ix).unwrap().clone();
+            subject.update(cx, |input, cx| input.set_value(title, window, cx));
+        });
+    }
+    f.in_window(cx, |window, cx| window.click("make commits", cx));
+    cx.run_until_parked();
+    assert_eq!(f.git(["rev-list", "--count", "HEAD"]), "4");
+    let titles = f.git(["log", "-2", "--format=%s"]);
+    assert!(titles.contains("Write a guide") && titles.contains("Add a lamp"));
+    assert_eq!(f.git(["status", "--porcelain"]), "?? scratch/");
+    // The page has done its work.
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("make commits").is_none())
+    });
+    f.dispatch(Undo, cx);
+    assert_eq!(f.git(["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(f.git(["status", "--porcelain"]).lines().count(), 3);
+}
+
+/// A message belongs to its changes, wherever their commit goes.
+#[gpui_kit::test]
+async fn a_new_suggestion_keeps_messages_with_their_changes(cx: &mut TestAppContext) {
+    let dir = repository();
+    for (name, text) in [
+        ("docs/guide.md", "Read this."),
+        ("src/lamp.rs", "fn lamp() {}"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(actions::SplitChanges, cx);
+    cx.run_until_parked();
+    let split = shown(&f, cx, |project, _| project.split().clone());
+    let title_of = |path: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let split = split.read(cx);
+            let all = split.arrangement();
+            let ix = all.iter().position(|one| one.contains(&path)).unwrap();
+            (ix, split.subject(ix).unwrap().read(cx).value().to_string())
+        })
+    };
+    let (ix, _) = title_of("docs/guide.md", cx);
+    assert_eq!(ix, 1, "code comes first");
+    f.in_window(cx, |window, cx| {
+        let subject = split.read(cx).subject(1).unwrap().clone();
+        subject.update(cx, |input, cx| input.set_value("Write a guide", window, cx));
+    });
+    // Escape leaves the message, not the page.
+    f.in_window(cx, |window, cx| {
+        let subject = split.read(cx).subject(1).unwrap().read(cx);
+        let subject = gpui_kit::Focusable::focus_handle(subject, cx);
+        subject.focus(window, cx);
+    });
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+    f.in_window(cx, |window, cx| window.click("earlier 1", cx));
+    assert_eq!(
+        title_of("docs/guide.md", cx),
+        (0, "Write a guide".to_owned())
+    );
+    f.in_window(cx, |window, cx| window.click("propose", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        title_of("docs/guide.md", cx),
+        (1, "Write a guide".to_owned())
+    );
+    assert_eq!(title_of("src/lamp.rs", cx), (0, String::new()));
+}
+
+#[gpui_kit::test]
+async fn a_split_keeps_its_plan_when_files_change(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("first"), "other").unwrap();
+    std::fs::write(dir.path().join("new"), "new").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    f.dispatch(actions::SplitChanges, cx);
+    cx.run_until_parked();
+    let split = shown(&f, cx, |project, _| project.split().clone());
+    f.in_window(cx, |window, cx| {
+        let subject = split.read(cx).subject(0).unwrap().clone();
+        subject.update(cx, |input, cx| input.set_value("A plan", window, cx));
+    });
+    let before = shown(&f, cx, |_, cx| split.read(cx).keys(0));
+    std::fs::write(f.dir.path().join("third"), "third").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    cx.run_until_parked();
+    let (after, all) = cx.update(|cx| {
+        let split = split.read(cx);
+        (split.keys(0), split.arrangement().concat().len())
+    });
+    assert_eq!(before, after);
+    assert_eq!(all, 2, "what is new waits for a decision");
+    // Escape leaves, and the plan is there again.
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("make commits").is_none())
+    });
+    f.dispatch(actions::SplitChanges, cx);
+    cx.run_until_parked();
+    let title = cx.update(|cx| {
+        let subject = split.read(cx).subject(0).unwrap().read(cx);
+        subject.value().to_string()
+    });
+    assert_eq!(title, "A plan");
+}
+
+#[gpui_kit::test]
+async fn an_overwritten_file_comes_back(cx: &mut TestAppContext) {
+    let dir = repository();
+    let file = dir.path().join("first");
+    std::fs::write(&file, "an hour of work").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    let wait = |cx: &mut TestAppContext| {
+        // Whatever the timer has begun has to end before the next look.
+        for _ in 0..12 {
+            cx.executor().advance_clock(Duration::from_secs(4));
+            cx.run_until_parked();
+        }
+    };
+    wait(cx);
+    // Some program was faster than the user.
+    std::fs::write(&file, "nothing").unwrap();
+    f.dispatch(actions::Refresh, cx);
+    f.dispatch(actions::SnapshotsOf("first".into()), cx);
+    cx.run_until_parked();
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.click("bring back files", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "an hour of work");
+    f.in_window(cx, |window, cx| window.close_dialog(cx));
+    f.dispatch(Undo, cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "nothing");
+}
+
+#[gpui_kit::test]
+async fn no_copies_are_made_when_they_are_not_wanted(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("first"), "changed").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.snapshot_minutes = 0));
+    for _ in 0..12 {
+        cx.executor().advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+    }
+    assert!(!f.dir.path().join(".git/rgit/snapshots.json").exists());
+}
+
+#[gpui_kit::test]
+async fn the_issue_of_the_branch_goes_into_the_message(cx: &mut TestAppContext) {
+    let dir = repository();
+    git(dir.path(), ["checkout", "-b", "feature/ENG-42-login"]);
+    std::fs::write(dir.path().join("new"), "new").unwrap();
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.type_message("Let people in", cx);
+    f.in_window(cx, |window, cx| window.click("issue composer", cx));
+    assert_eq!(f.message(cx), "ENG-42 Let people in");
+    f.in_window(cx, |window, cx| window.click("issue composer", cx));
+    assert_eq!(f.message(cx), "Let people in");
+}
+
+/// Remarks are collected, stay after a restart, and go along when the request changes.
+#[gpui_kit::test]
+async fn a_review_is_written_as_a_draft(cx: &mut TestAppContext) {
+    let dir = repository();
+    let at = dir.path().to_owned();
+    let save = |text: &str, title: &str| {
+        std::fs::write(at.join("a.txt"), text).unwrap();
+        git(&at, ["add", "."]);
+        git(&at, ["commit", "-m", title]);
+    };
+    let send = || {
+        for name in ["main", "work"] {
+            let there = format!("refs/remotes/origin/{name}");
+            git(&at, ["update-ref", &there, name]);
+        }
+    };
+    let host = hangs_up();
+    let address = format!("https://{host}/ada/engine.git");
+    git(&at, ["remote", "add", "origin", &address]);
+    git(&at, ["checkout", "-b", "work"]);
+    save("one\ntwo\nthree\n", "lines");
+    send();
+    let file = dir.path().join(".git/session.json");
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            session.accounts.push(Account { host, ..nowhere() });
+        });
+    });
+    cx.run_until_parked();
+    let open = |f: &Fixture, cx: &mut TestAppContext| {
+        let request = Request {
+            number: 7,
+            title: "Lines".into(),
+            author: "bob".into(),
+            from: "work".into(),
+            into: "main".into(),
+            head: f.git(["rev-parse", "work"]),
+            page: String::new(),
+            is_draft: false,
+        };
+        f.dispatch(actions::Refresh, cx);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let requests = f.project(cx).requests().clone();
+            requests.update(cx, |requests, cx| {
+                requests.arrived(Ok((vec![request], HashMap::new())), cx);
+            });
+        });
+        cx.run_until_parked();
+        f.dispatch(actions::OnRequest(7, actions::RequestStep::Show), cx);
+        cx.run_until_parked();
+    };
+    let talk = |f: &Fixture, cx: &mut TestAppContext| {
+        shown(f, cx, |project, cx| project.diff().read(cx).talk())
+    };
+    let place = |line| Place {
+        path: "a.txt".into(),
+        from: None,
+        old: None,
+        new: Some(line),
+    };
+    open(&f, cx);
+    for (line, text) in [(2, "Why two?"), (3, "And three")] {
+        f.dispatch(actions::Say(actions::Saying::Remark(Some(place(line)))), cx);
+        f.in_window(cx, |window, cx| window.input(text, cx));
+        // The second time it is chosen already.
+        if line == 2 {
+            f.in_window(cx, |window, cx| window.click("option", cx));
+        }
+        f.in_window(cx, |window, cx| window.click("submit", cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(talk(&f, cx), ["Why two?", "And three"]);
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("finish review").is_some());
+        assert!(window.try_find("approve").is_none());
+    });
+
+    let f = f.restart(&file, cx).await;
+    // The third line is another one now, and the second one has moved.
+    save("zero\none\ntwo\nother\n", "more");
+    send();
+    open(&f, cx);
+    f.in_window(cx, |window, cx| {
+        if window.try_find("All changes").is_some() {
+            window.click("All changes", cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(talk(&f, cx), ["Why two?"]);
+    let draft = shown(&f, cx, |project, cx| {
+        project.discussion().read(cx).draft().cloned().unwrap()
+    });
+    let lines: Vec<_> = draft.remarks.iter().map(|note| note.new).collect();
+    assert_eq!(lines, [Some(3), None]);
+    assert_eq!(draft.summary(), "`a.txt`: And three");
+
+    // Nothing arrives there, so nothing is lost.
+    f.in_window(cx, |window, cx| window.click("finish review", cx));
+    f.in_window(cx, |window, cx| window.click("submit", cx));
+    cx.run_until_parked();
+    let left = shown(&f, cx, |project, cx| {
+        project.discussion().read(cx).draft().cloned().unwrap()
+    });
+    assert_eq!(left.remarks, draft.remarks);
+    assert_eq!(left.summary(), draft.summary());
+}

@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     ops::Range,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -41,7 +41,7 @@ use crate::{
     actions::{
         Ask, Browse, Commit, CommitAndPush, ExtendNext, ExtendPrevious, FoldItem, LIST, OpenFile,
         OpenPath, Perform, Question, RevealCommit, SelectAllFiles, SelectNext, SelectPrevious,
-        ShowFile, ToggleAllFiles, ToggleFile, UnfoldItem,
+        ShowFile, SnapshotsOf, SplitChanges, ToggleAllFiles, ToggleFile, UnfoldItem,
     },
     additions::DraggedFiles,
     authors::{self, Person},
@@ -53,7 +53,7 @@ use crate::{
     repository::{CONTEXT_LINES, Repository, RepositoryEvent},
     session,
     state::ProjectState,
-    theme, time,
+    theme, time, wording,
 };
 
 mod branch;
@@ -63,7 +63,7 @@ mod request;
 pub use branch::Added;
 use folders::{Line, List, Opening};
 pub use folders::{List as FileList, guides};
-pub use request::settle_button;
+pub use request::{draft_buttons, settle_button};
 
 /// The text of a commit comes in this many rows after its title.
 const TEXT_AFTER: usize = 6;
@@ -101,6 +101,9 @@ pub struct FilePanel {
     amended: Option<String>,
     /// The commit that runs now is followed by a push.
     push_after: bool,
+    /// People and templates for the message, and when they were read.
+    offers: wording::Offers,
+    offered: Option<Instant>,
     /// The author changes first, then this commit is made.
     after_author: Option<(Operation, bool)>,
     /// What goes into the next commit is being looked through.
@@ -348,6 +351,8 @@ impl FilePanel {
             amend: false,
             amended: None,
             push_after: false,
+            offers: wording::Offers::default(),
+            offered: None,
             after_author: None,
             inspecting: None,
             is_merging: false,
@@ -657,6 +662,9 @@ impl FilePanel {
         if *event == RepositoryEvent::ContentRead {
             return self.content_read(cx);
         }
+        if *event == RepositoryEvent::HistoryReplaced {
+            self.read_offers(cx);
+        }
         let RepositoryEvent::Performed { operation, .. } = event else {
             if matches!(
                 event,
@@ -689,6 +697,37 @@ impl FilePanel {
             if std::mem::take(&mut self.push_after) {
                 cx.emit(FilesEvent::Push);
             }
+        }
+    }
+
+    fn read_offers(&mut self, cx: &mut Context<Self>) {
+        // They hardly change, and Git has to look through many commits for them.
+        const FRESH: Duration = Duration::from_secs(600);
+        if self.offered.is_some_and(|at| at.elapsed() < FRESH) {
+            return;
+        }
+        self.offered = Some(Instant::now());
+        let look = |repo: &Repo| Ok((repo.colleagues()?, repo.message_template()));
+        let read = self.repository.read(cx).read(look, cx);
+        cx.spawn(async move |this, cx| {
+            let Ok((people, template)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.offers = wording::Offers {
+                    people: people.into(),
+                    template: template.map(Into::into),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fields(&self) -> wording::Fields {
+        wording::Fields {
+            subject: self.subject.clone(),
+            body: self.body.clone(),
         }
     }
 
@@ -1056,12 +1095,23 @@ impl FilePanel {
     }
 
     /// Looks for accidents in a commit, and makes it when there are none.
-    fn inspect(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
+    pub fn inspect(&mut self, operation: Operation, push: bool, cx: &mut Context<Self>) {
         let settings = session::settings(cx);
         let (inspects, rules) = (settings.inspects, settings.rules);
         let repository = self.repository.read(cx);
+        if self.inspecting.is_some() {
+            return;
+        }
+        let only: Option<HashSet<String>> = match &operation {
+            Operation::Split { portions } => {
+                let shares = portions.iter().flat_map(|portion| &portion.shares);
+                Some(shares.map(|share| share.path.clone()).collect())
+            }
+            _ => None,
+        };
         let (all, amend) = match operation {
             Operation::Commit { all, amend, .. } => (all, amend),
+            Operation::Split { .. } => (true, false),
             _ => (false, false),
         };
         let expected = authors::expected(
@@ -1078,7 +1128,11 @@ impl FilePanel {
         }
         let look = move |repo: &Repo| {
             if inspects {
-                repo.inspect(all, rules)
+                let mut found = repo.inspect(all, rules)?;
+                if let Some(only) = &only {
+                    found.retain(|one| only.contains(&one.path));
+                }
+                Ok(found)
             } else {
                 Ok(Vec::new())
             }
@@ -1868,6 +1922,16 @@ impl FilePanel {
             is_busy,
             cx,
         );
+        let branch = repository.refs().and_then(|refs| refs.head.branch());
+        let help = wording::menu(&self.fields(), &self.offers, cx);
+        let split = controls::tool("split changes")
+            .h(theme::FILTER_HEIGHT)
+            .px_1p5()
+            .icon(IconName::Split)
+            .tooltip_with_action("Make several commits out of this", &SplitChanges, None)
+            .disabled(is_busy || progress.is_some() || self.rows.is_empty() || self.amend)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitChanges), cx));
+        let extras = h_flex().flex_none().gap_1().child(help).child(split);
         let needs_message = progress.is_none_or(|progress| progress == Progress::Merge);
         let amend = progress.is_none().then(|| {
             Checkbox::new("amend")
@@ -1888,7 +1952,8 @@ impl FilePanel {
                     .child(
                         Input::new(&self.subject)
                             .h(theme::CONTROL_HEIGHT)
-                            .font_medium(),
+                            .font_medium()
+                            .suffix(wording::suffix("composer", &self.fields(), branch, cx)),
                     )
                     .child(Textarea::new(&self.body).h(theme::DESCRIPTION_HEIGHT))
             })
@@ -1897,7 +1962,7 @@ impl FilePanel {
                     composer.child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().children(amend))
+                            .child(h_flex().flex_1().gap_2().children(amend).child(extras))
                             .child(author)
                             .child(buttons.gap_2()),
                     )
@@ -1908,6 +1973,7 @@ impl FilePanel {
                                 .gap_2()
                                 .justify_between()
                                 .children(amend.map(|amend| div().flex_none().child(amend)))
+                                .child(extras)
                                 .child(div().min_w_0().overflow_hidden().child(author)),
                         )
                         .child(buttons.gap_2())
@@ -2240,6 +2306,7 @@ fn file_menu(
                 })),
                 !is_paused,
             )
+            .menu("Earlier Versions…", Box::new(SnapshotsOf(path.clone())))
             .separator()
         } else {
             menu

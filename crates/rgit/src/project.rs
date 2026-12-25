@@ -24,7 +24,7 @@ use rgit_core::{
     Branch, Choice, Comparison, Editor, Error, FileStatus, Head, LineKind, ObjectId, Operation,
     Planned, PlannedAction, Sent, Side, Since, Step,
 };
-use rgit_hosting::{Merged, Request, RunState, Runs, Stacked};
+use rgit_hosting::{Decision, Merged, Request, RunState, Runs, Stacked, suggestion};
 
 use crate::{
     actions::{
@@ -59,6 +59,7 @@ use crate::{
     services,
     session::{self, EditorChoice},
     sidebar::{Sidebar, SidebarEvent},
+    split::{SplitEvent, SplitView},
     stacks::{
         self, StackEvent, StackView,
         send::{self, Agreed},
@@ -75,7 +76,10 @@ use crate::{
 /// A pull request that was on the screen for this long counts as looked at.
 const LOOK: Duration = Duration::from_secs(4);
 /// How often an open repository looks for changes made elsewhere, while its window is in front.
-const LOOK_AROUND: Duration = Duration::from_secs(4);
+const LOOK_SECONDS: u32 = 4;
+const LOOK_AROUND: Duration = Duration::from_secs(LOOK_SECONDS as u64);
+/// So many looks after a repository was opened its uncommitted files are copied for the first time.
+const FIRST_COPY: u32 = 8;
 /// Commits that are marked because they have changed the same files.
 const RELATED: usize = 50;
 
@@ -121,10 +125,10 @@ pub struct Project {
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
     /// The page with the changes, or the one with the stack.
-    was_on: [bool; 2],
+    was_on: [bool; 3],
     /// Whether it is the page with the changes, whether a conflict has it all, and whether it is
     /// the page with the stack.
-    entrance: motion::Entrance<[bool; 3]>,
+    entrance: motion::Entrance<[bool; 4]>,
     screen_entrance: motion::Entrance<Screen>,
     /// The mark of the shown screen in the bar.
     slider: motion::Slider,
@@ -133,6 +137,11 @@ pub struct Project {
     shows_stack: bool,
     /// The stack of this branch is shown as soon as it is known.
     awaited_stack: Option<String>,
+    split: Entity<SplitView>,
+    /// The page that makes several commits has the place of the graph.
+    shows_split: bool,
+    /// After so many looks the uncommitted files are copied.
+    copy_in: u32,
     /// The conflicts of this stack are being settled. After that it is on the screen again.
     unsettled_stack: Option<String>,
     /// What follows after the branches were pushed.
@@ -166,7 +175,11 @@ impl Project {
                 cx,
             )
         });
-        let discussion = cx.new(|_| Discussion::default());
+        let discussion = cx.new(|_| {
+            let mut discussion = Discussion::default();
+            discussion.restore(state.drafts.clone());
+            discussion
+        });
         let files = cx.new(|cx| FilePanel::new(repository.clone(), discussion.clone(), window, cx));
         let diff = cx.new(|cx| {
             let mut diff = DiffView::new(repository.clone(), cx);
@@ -178,6 +191,7 @@ impl Project {
         let terminal = cx.new(|cx| Terminal::new(repository.clone(), window, cx));
         let stack =
             cx.new(|cx| StackView::new(repository.clone(), requests.clone(), watch.clone(), cx));
+        let split = cx.new(|cx| SplitView::new(repository.clone(), window, cx));
         let awaited_stack = state.stack.clone();
         let commit = state.commit.as_ref().and_then(|id| id.parse().ok());
         let author = state.author.clone().map(Into::into);
@@ -216,6 +230,17 @@ impl Project {
                 }
                 StackEvent::Send => this.ask_to_send(window, cx),
                 StackEvent::Close => this.leave_stack(cx),
+            }),
+            cx.subscribe_in(&split, window, |this, _, event, window, cx| match event {
+                SplitEvent::Make(operation) => {
+                    let operation = operation.clone();
+                    this.files
+                        .update(cx, |files, cx| files.inspect(operation, false, cx));
+                }
+                SplitEvent::Close => {
+                    this.leave_split(cx);
+                    this.focus_handle(cx).focus(window, cx);
+                }
             }),
             cx.subscribe_in(&repository, window, Self::repository_event),
             cx.subscribe(&history, |this, _, event, cx| {
@@ -344,6 +369,7 @@ impl Project {
                     if window.is_window_active() {
                         this.look_around(cx);
                     }
+                    this.copy_changes(cx);
                     // Somebody may watch a run while they work in another window.
                     if window.is_visible() && this.is_on_screen {
                         let is_open = this.shows_runs;
@@ -392,10 +418,14 @@ impl Project {
             slider: motion::Slider::default(),
             stack,
             shows_stack: false,
+            split,
+            shows_split: false,
+            // Soon, but not while everything is still being read.
+            copy_in: FIRST_COPY,
             awaited_stack,
             unsettled_stack: None,
             sending: None,
-            was_on: [false; 2],
+            was_on: [false; 3],
             _subscriptions: subscriptions,
             _looking: looking,
             looking_at: None,
@@ -430,6 +460,7 @@ impl Project {
                 self.awaited_stack.clone()
             },
             looks: self.requests.read(cx).looks().to_vec(),
+            drafts: self.discussion.read(cx).drafts().to_vec(),
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
@@ -476,7 +507,7 @@ impl Project {
     /// The keys go with the page: its list gets them, whatever was clicked to turn it.
     fn page_turned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_on_changes = self.is_on_changes(cx);
-        let is_on = [is_on_changes, self.is_on_stack(cx)];
+        let is_on = [is_on_changes, self.is_on_stack(cx), self.shows_split];
         if std::mem::replace(&mut self.was_on, is_on) == is_on {
             return;
         }
@@ -760,8 +791,65 @@ impl Project {
         &self.stack
     }
 
+    /// Copies the uncommitted files from time to time, so that nothing gets lost that was not
+    /// committed. Other tabs and a window in the background are no exception.
+    fn copy_changes(&mut self, cx: &mut Context<Self>) {
+        let minutes = session::settings(cx).snapshot_minutes;
+        let wanted = minutes.saturating_mul(60) / LOOK_SECONDS;
+        // A shorter time that was just chosen counts at once.
+        self.copy_in = self.copy_in.min(wanted).saturating_sub(1);
+        let repository = self.repository.read(cx);
+        let is_free = repository.running().is_none() && repository.distrusted().is_none();
+        if minutes == 0 || self.copy_in > 0 || !is_free {
+            return;
+        }
+        self.copy_in = wanted;
+        let copy = repository.read(|repo| repo.take_snapshot(), cx);
+        cx.background_spawn(async move {
+            if let Err(error) = copy.await {
+                tracing::warn!(%error, "could not copy the local changes");
+            }
+        })
+        .detach();
+    }
+
+    pub fn split(&self) -> &Entity<SplitView> {
+        &self.split
+    }
+
+    /// The page that makes several commits out of the uncommitted changes.
+    pub fn show_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let refusal = if let Some(progress) = repository.progress() {
+            Some(format!(
+                "Finish the {} first",
+                progress.title().to_lowercase()
+            ))
+        } else if repository.status().files.is_empty() {
+            Some("There is nothing to commit".to_owned())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return window.push_notification(Notification::info(refusal), cx);
+        }
+        self.close_page(window, cx);
+        self.leave_stack(cx);
+        self.shows_split = true;
+        self.split.update(cx, |split, cx| split.open(window, cx));
+        self.split.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn leave_split(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.shows_split) {
+            cx.notify();
+        }
+    }
+
     /// Back to the graph, or to the changes: whatever was chosen there.
     pub fn leave_stack(&mut self, cx: &mut Context<Self>) {
+        self.leave_split(cx);
         self.awaited_stack = None;
         self.unsettled_stack = None;
         if !std::mem::take(&mut self.shows_stack) {
@@ -778,6 +866,7 @@ impl Project {
         let was_shown = std::mem::replace(&mut self.shows_stack, true);
         let is_there = self.stack.update(cx, |stack, cx| stack.open(branch, cx));
         if is_there {
+            self.shows_split = false;
             self.awaited_stack = None;
             self.unsettled_stack = None;
             self.stack.focus_handle(cx).focus(window, cx);
@@ -1010,8 +1099,9 @@ impl Project {
                     }
                     Err(problem) => {
                         let text = format!(
-                            "{problem} The branches are on the server. Send again to finish the \
-                             requests."
+                            "{}. The branches are on the server. Send again to finish the \
+                             requests.",
+                            problem.trim_end_matches('.')
                         );
                         fail("Not all requests are done", text.into(), window, cx);
                     }
@@ -1069,7 +1159,6 @@ impl Project {
             .update(cx, |repository, cx| repository.perform(operation, cx));
     }
 
-    /// Takes back so many steps. What they have changed on a server is asked about first.
     /// Takes back this step and no other. A notification stays for a while, and by then the newest
     /// step may be a different one.
     fn undo_only(&mut self, step: &Step, window: &mut Window, cx: &mut Context<Self>) {
@@ -1086,6 +1175,7 @@ impl Project {
         window.push_notification(note, cx);
     }
 
+    /// Takes back so many steps. What they have changed on a server is asked about first.
     pub fn undo(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.repository.read(cx);
         let on_server = repository.undo_on_server(count);
@@ -1983,6 +2073,7 @@ impl Project {
                             discussion.begin(about, cx);
                             discussion.read(cx);
                         });
+                        this.follow_draft(base, head, cx);
                     }
                     let showing = Showing::Request {
                         request: Box::new(request),
@@ -2002,6 +2093,29 @@ impl Project {
                     Notification::warning("Fetch first: its commits are not on this computer yet."),
                     cx,
                 ),
+            });
+        })
+        .detach();
+    }
+
+    /// The request has other commits than when remarks were written: they go along to their lines.
+    fn follow_draft(&mut self, base: ObjectId, head: ObjectId, cx: &mut Context<Self>) {
+        let draft = self.discussion.read(cx).draft().cloned();
+        let Some(draft) = draft.filter(|draft| !draft.is_about(base, head)) else {
+            return;
+        };
+        let before = draft.clone();
+        let read = self
+            .repository
+            .read(cx)
+            .read(move |repo| Ok(draft.follow(repo, base, head)), cx);
+        cx.spawn(async move |this, cx| {
+            let Ok(now) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.discussion
+                    .update(cx, |discussion, cx| discussion.moved(&before, now, cx));
             });
         })
         .detach();
@@ -2034,8 +2148,17 @@ impl Project {
             return;
         };
         let number = about.request.number;
-        if let (Saying::Remark(Some(place)), true) = (saying, discussion.is_news(comparison)) {
-            return self.remark_on_news(place.clone(), about.comparison, window, cx);
+        let (meant, is_news) = (about.comparison, discussion.is_news(comparison));
+        let (saying, begun) = match saying {
+            Saying::Suggest(place, line) => (
+                Saying::Remark(Some(place.clone())),
+                suggestion(about.project.service, line),
+            ),
+            saying => (saying.clone(), String::new()),
+        };
+        let saying = &saying;
+        if let (Saying::Remark(Some(place)), true) = (saying, is_news) {
+            return self.remark_on_news(place.clone(), begun, meant, window, cx);
         }
         let (title, verb) = match saying {
             Saying::Approve | Saying::Settle(..) => {
@@ -2056,14 +2179,20 @@ impl Project {
                 let whom = last.map_or("the remark", |remark| &remark.author);
                 (format!("Reply to {whom}"), "Reply")
             }
+            Saying::Edit(id) => return self.edit_note(*id, window, cx),
+            Saying::Discard(id) => return self.discard_note(*id, window, cx),
+            Saying::Finish => return self.finish_review(window, cx),
+            // It has become a remark above.
+            Saying::Suggest(..) => return,
         };
-        self.ask_for_words(title, verb, saying.clone(), None, window, cx);
+        self.ask_for_words(title, verb, saying.clone(), (begun, None), window, cx);
     }
 
     /// The service wants to know the line by its place among all changes of the request.
     fn remark_on_news(
         &mut self,
         place: rgit_hosting::Place,
+        begun: String,
         comparison: Comparison,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2100,7 +2229,7 @@ impl Project {
                 };
                 let title = title_of(&place);
                 let saying = Saying::Remark(Some(place));
-                this.ask_for_words(title, "Comment", saying, None, window, cx);
+                this.ask_for_words(title, "Comment", saying, (begun, None), window, cx);
             });
         })
         .detach();
@@ -2111,14 +2240,17 @@ impl Project {
         title: String,
         verb: &'static str,
         saying: Saying,
-        refused: Option<(String, SharedString)>,
+        (text, problem): (String, Option<SharedString>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (text, problem) = refused.unzip();
         let hint = "Everybody who can see the request can read it";
+        let is_remark = matches!(saying, Saying::Remark(Some(_)));
+        // Whoever has begun a review goes on with it.
+        let has_draft = self.discussion.read(cx).draft().is_some();
         let questions = Questions {
-            fields: vec![Field::new("Text", hint, text.unwrap_or_default()).long()],
+            fields: vec![Field::new("Text", hint, text).long()],
+            option: is_remark.then_some(("Keep it for my review, to send all at once", has_draft)),
             problem,
             ..Questions::default()
         };
@@ -2136,6 +2268,17 @@ impl Project {
                         "Another request is open by now. Copy your text and go back.".into(),
                     );
                 }
+                if let (Saying::Remark(Some(place)), true) = (&saying, answers.option) {
+                    let discussion = view.read(cx).discussion.clone();
+                    let is_kept = discussion.update(cx, |discussion, cx| {
+                        discussion.keep(place.clone(), text.clone(), cx)
+                    });
+                    return if is_kept {
+                        Ok(())
+                    } else {
+                        Err("Your other remarks are still being prepared. Try again.".into())
+                    };
+                }
                 let (saying, title, meant) = (saying.clone(), title.clone(), meant.clone());
                 view.update(cx, |this, cx| {
                     let sent = this.discussion.update(cx, |discussion, cx| {
@@ -2152,7 +2295,7 @@ impl Project {
                                 if !window.has_active_dialog(cx)
                                     && this.discussion.read(cx).subject() == meant =>
                             {
-                                let refused = Some((text, problem));
+                                let refused = (text, Some(problem));
                                 this.ask_for_words(title, verb, saying, refused, window, cx);
                             }
                             Err(problem) => {
@@ -2172,6 +2315,110 @@ impl Project {
     }
 
     /// Sends what needs no words.
+    fn edit_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.discussion.read(cx).note(id).cloned() else {
+            return;
+        };
+        let questions = Questions {
+            fields: vec![
+                Field::new("Text", "Sent together with your review", note.text.clone()).long(),
+            ],
+            ..Questions::default()
+        };
+        let discussion = self.discussion.clone();
+        let save = move |answers: &Answers, _: &mut Window, cx: &mut App| {
+            let text = answers.required(0, "Write something first.")?;
+            discussion.update(cx, |discussion, cx| discussion.rewrite(id, Some(text), cx));
+            Ok(())
+        };
+        dialogs::ask(title_of(&note.place()), "Save", questions, save, window, cx);
+    }
+
+    fn discard_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.discussion.read(cx).note(id).cloned() else {
+            return;
+        };
+        let discussion = self.discussion.clone();
+        dialogs::confirm_text(
+            "Discard this remark".to_owned(),
+            note.text,
+            true,
+            move |_, cx| {
+                discussion.update(cx, |discussion, cx| discussion.rewrite(id, None, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Sends the remarks that wait, with a verdict and maybe some words about the whole.
+    fn finish_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let discussion = self.discussion.read(cx);
+        let comparison = self.files.read(cx).showing().comparison();
+        let Some(about) = discussion.about(comparison) else {
+            return;
+        };
+        let draft = discussion.draft().cloned().unwrap_or_default();
+        let count = draft.remarks.len();
+        // The others go with the summary, and that may have been emptied.
+        let has_lines = draft.remarks.iter().any(crate::drafts::Note::has_line);
+        let mut verdicts = vec![
+            (Decision::Comment, "Only comment"),
+            (Decision::Approve, "Approve"),
+        ];
+        if rgit_hosting::Client::can_refuse(about.project.service) {
+            verdicts.push((Decision::Refuse, "Request changes"));
+        }
+        let title = format!(
+            "Send {} on #{}",
+            stacks::counted(count, "remark"),
+            about.request.number
+        );
+        let meant = discussion.subject();
+        let hint = "About the whole request (optional)";
+        let questions = Questions {
+            fields: vec![Field::new("Summary", hint, draft.summary()).long()],
+            choices: verdicts.iter().map(|(_, label)| (*label).into()).collect(),
+            ..Questions::default()
+        };
+        let view = cx.entity();
+        let submit = move |answers: &Answers, window: &mut Window, cx: &mut App| {
+            let verdict = verdicts
+                .get(answers.choice)
+                .map_or(Decision::Comment, |one| one.0);
+            let text = answers.text(0).to_owned();
+            if text.is_empty() && (verdict == Decision::Refuse || !has_lines) {
+                return Err("Write what this is about.".into());
+            }
+            if view.read(cx).discussion.read(cx).subject() != meant {
+                return Err("Another request is open by now.".into());
+            }
+            view.update(cx, |this, cx| {
+                let sent = this.discussion.update(cx, |discussion, cx| {
+                    discussion.finish(text.clone(), verdict, cx)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = sent.await;
+                    let _ = this.update_in(cx, |_, window, cx| match result {
+                        Ok(()) => {
+                            window.push_notification(Notification::success("Review sent"), cx);
+                        }
+                        Err(problem) => {
+                            let text = format!(
+                                "{}. What did not arrive is still here.",
+                                problem.trim_end_matches('.')
+                            );
+                            fail("Not all of the review was sent", text.into(), window, cx);
+                        }
+                    });
+                })
+                .detach();
+            });
+            Ok(())
+        };
+        dialogs::ask(title, "Send review", questions, submit, window, cx);
+    }
+
     fn send(&mut self, saying: Saying, window: &mut Window, cx: &mut Context<Self>) {
         let done = match saying {
             Saying::Settle(_, true) => "Resolved",
@@ -3158,6 +3405,13 @@ fn done(operation: &Operation) -> Option<String> {
         Operation::SetAuthor { name, email } => {
             format!("Commits here are from {name}, {email}")
         }
+        Operation::Split { portions } => {
+            format!("Made {}", stacks::counted(portions.len(), "commit"))
+        }
+        Operation::BringBack { paths, .. } => {
+            format!("Brought back {}", stacks::counted(paths.len(), "file"))
+        }
+        Operation::Suggest(_) => "Suggestion applied. It is not committed yet".into(),
         Operation::UnsetAuthor { .. } => "Commits here carry your usual name again".to_owned(),
         _ => return None,
     })
@@ -3177,6 +3431,7 @@ impl Focusable for Project {
         match &self.overview {
             // One that folds away has nothing more to say.
             Some(overview) if overview.read(cx).is_open() => overview.focus_handle(cx),
+            _ if self.shows_split => self.split.focus_handle(cx),
             _ if self.is_on_stack(cx) => self.stack.focus_handle(cx),
             _ if self.merge.read(cx).is_active() => self.merge.focus_handle(cx),
             _ if self.is_on_changes(cx) => self.files.focus_handle(cx),
@@ -3203,11 +3458,15 @@ impl Render for Project {
         self.diff.update(cx, |diff, _| diff.set_alone(is_wide));
         let screen = self.screen();
         let is_on_stack = self.is_on_stack(cx);
-        self.entrance
-            .update([is_on_changes, is_wide, is_on_stack], window, cx);
+        self.entrance.update(
+            [is_on_changes, is_wide, is_on_stack, self.shows_split],
+            window,
+            cx,
+        );
         self.screen_entrance.update(screen, window, cx);
-        self.sidebar
-            .update(cx, |sidebar, _| sidebar.set_on_changes(is_on_changes));
+        self.sidebar.update(cx, |sidebar, _| {
+            sidebar.set_on_changes(is_on_changes || self.shows_split);
+        });
         let branch = self.stack.read(cx).branch().filter(|_| is_on_stack);
         let branch = branch.map(|branch| SharedString::from(branch.to_owned()));
         self.sidebar
@@ -3222,7 +3481,9 @@ impl Render for Project {
         } else if self.shows_runs {
             self.runs.clone().into_any_element()
         } else {
-            let panels = if is_on_stack {
+            let panels = if self.shows_split {
+                self.split.clone().into_any_element()
+            } else if is_on_stack {
                 self.render_stack(cx)
             } else if is_on_changes {
                 self.render_changes(window, cx)

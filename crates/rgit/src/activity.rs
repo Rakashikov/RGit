@@ -106,8 +106,10 @@ pub enum Mark {
 
 impl Activity {
     pub fn begin(&mut self, doing: Doing, cx: &mut Context<Self>) {
-        // It has waited for its turn: for the user it began with the click.
-        let has_waited = self.doing.as_ref().is_some_and(|before| before.waits);
+        // It has waited for its turn, or gets its name only now: for the user it began with the
+        // click.
+        let before = self.doing.as_ref().filter(|_| self.ended.is_none());
+        let has_waited = before.is_some_and(|before| before.waits || !before.is_shown);
         if !has_waited || self.since.is_none() {
             self.since = Some(Instant::now());
         }

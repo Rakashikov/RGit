@@ -25,6 +25,11 @@ installed when you close RGit. You can switch this off in the settings.
 - **Branch graph first.** History, branches and uncommitted work in one picture. A hollow commit
   is only on your computer, a dashed one is not committed yet.
 - **Commit exactly what you want.** Stage files, whole folders, blocks or single lines, amend, commit and push.
+- **One heap, several commits.** RGit suggests how to split your changes: files and lines that belong together, tests with their code,
+  changes of spaces apart. Drag pieces between the commits, write the messages, and make all of them with one button.
+- **A safety net for work that is not committed.** Every few minutes RGit copies your local changes on this computer. When an editor or a
+  command has overwritten something, bring a file back as it was then.
+- **Help with the message.** The issue from the name of the branch, co-authors, templates, and a hint when the title gets too long.
 - **Undo for everything.** Commits, merges, rebases, hard resets, stashes, discarded files, deleted branches, answers
   to conflicts, even a push. Go back one step or many, also after a restart. Only ignored files and merged pull requests stay as they are.
 - **Conflicts without markers.** Both files side by side, the result below, all at the same place.
@@ -42,6 +47,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Connect your service.** GitHub, GitLab, Bitbucket, Azure DevOps, Codeberg, Gitea, Forgejo, or a server of your own:
   RGit finds out what runs there.
 - **Review pull requests.** Read and write comments between the lines, reply, resolve, approve or request changes, and merge, without a browser.
+- **A review in one go.** Collect your remarks as a draft and send them together with your verdict. The draft stays when RGit is closed, and its
+  remarks follow their lines when new commits arrive. Suggest a change right in the code, and apply the suggestions of others with a click.
 - **Only what is new.** A pull request you have looked at before opens with what has come since. What was merged from the target branch,
   or came with a rebase, does not count.
 - **Pictures before and after.** Both versions in one place with a curtain between them, or side by side.
@@ -115,6 +122,7 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `Shift+click` / `Ctrl+click` | Select several files |
 | `Space` / `Shift+Space` | Stage or unstage the selected files / all files |
 | `Ctrl+Enter` / `Ctrl+Shift+Enter` | Commit / commit and push |
+| `Ctrl+Shift+D` | Split the changes into several commits |
 | `Ctrl+Shift+P` / `Ctrl+Shift+L` | Push / pull |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | Hold `Shift` | Buttons offer more: Stage all, Commit and push, push with tags, Redo |

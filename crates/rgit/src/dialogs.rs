@@ -276,7 +276,7 @@ impl Render for Form {
                             .h(theme::CONTROL_HEIGHT)
                             .into_any_element(),
                         Entry::Text(input) => Textarea::new(input)
-                            .h(theme::DESCRIPTION_HEIGHT)
+                            .h(theme::WORDS_HEIGHT)
                             .into_any_element(),
                     })
             }))

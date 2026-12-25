@@ -195,6 +195,15 @@ among the objects without a name until Git tidies up. When both sides have chang
 the panel says so. `Requests` holds the `Looked` versions, which are saved with the `ProjectState`. Among only the new changes the old side
 is not that of the request: remarks are matched by their new line, and a new remark first looks for its line among all changes.
 
+## A review as a draft
+
+- `rgit/src/drafts.rs` keeps remarks with the version of the request they were written for. `Repo::follow` finds their lines in another
+  version. A remark whose line has gone moves into the summary, so no words are lost.
+- `Client::submit` (`rgit-hosting/src/draft.rs`) sends everything in one call where the service can do that. `Sent` says what has arrived, and
+  only that leaves the draft.
+- `passages` finds suggestions in a remark, `Operation::Suggest` puts one into the file. It is refused when the lines are not those that were
+  looked at.
+
 ## A picture, before and after
 
 `Repo::picture` gives both sides of any comparison, also from the disk, from Git LFS and from the new files of a stash. `DiffView` unpacks
@@ -255,6 +264,19 @@ repository. Changing it is `Operation::SetAuthor`, which writes only to the conf
 - `lost.rs` reads the reflogs with `gix`, and `git fsck` only when asked. Bringing something back is an `Operation` like any other.
 - `inspect.rs` gets the patch that is about to be committed and has rules that are pure functions. When it fails, the commit goes on.
 - `editor.rs` finds editors and builds their arguments. `command.rs` starts them, directly and never through a shell.
+
+## Several commits out of one heap
+
+- `Repo::pieces` cuts the changes into pieces, whole files or single hunks. `propose` sorts them into groups: a plain function with tests.
+- `Operation::Split` makes all commits or none. Every piece says what it was when the user saw it, so a file that has changed since then
+  is refused instead of committed half. It is one step of the undo.
+- `rgit/src/split.rs` is the page. Pieces are known by their content, so the plan survives when the files are read again.
+
+## Copies of uncommitted files
+
+- `Repo::take_snapshot` writes a tree with an index of its own: neither the index of the user nor a name in the repository changes. The list
+  is in `.git/rgit/snapshots.json`. Git throws the trees away by itself after they have left the list.
+- `Project` asks for a copy in the same loop that looks at the files, for every open tab. `Operation::BringBack` restores files.
 
 ## A conflict, from Git to the result
 

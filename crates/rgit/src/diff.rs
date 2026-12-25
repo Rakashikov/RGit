@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell as Shared,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::{Range, RangeInclusive},
     rc::Rc,
     sync::Arc,
@@ -110,6 +110,8 @@ pub struct DiffView {
     added: Rc<HashSet<u32>>,
     links: Links,
     curtain: Curtain,
+    /// Threads that have just come between the lines, and when.
+    told: HashMap<String, Instant>,
     discussion: Option<Entity<Discussion>>,
     discussing: Option<Subscription>,
     /// A thread to go to once its file is there.
@@ -488,6 +490,7 @@ impl DiffView {
             added: Rc::default(),
             links: Links::default(),
             curtain: Curtain::default(),
+            told: HashMap::new(),
             discussion: None,
             discussing: None,
             wanted: None,
@@ -1253,7 +1256,11 @@ impl DiffView {
                     .context_menu(move |menu, _, cx| {
                         Self::with_story(&view, Self::with_links(&view, menu, cx), cx)
                             .when_some(remark.clone(), |menu, remark| {
+                                let suggest = view.read(cx).suggest_on_row(ix, cx);
                                 menu.menu("Comment on This Line…", Box::new(remark))
+                                    .when_some(suggest, |menu, suggest| {
+                                        menu.menu("Suggest a Change…", Box::new(suggest))
+                                    })
                                     .separator()
                             })
                             .when(is_working, |menu| {
@@ -2055,6 +2062,10 @@ impl Render for DiffView {
         }
         self.move_links(window, cx);
         self.curtain.go_on(window);
+        self.told.retain(|_, at| at.elapsed() < talk::TELLING);
+        if !self.told.is_empty() {
+            window.request_animation_frame();
+        }
         let is_split = match &self.content {
             Content::Diff(prepared) if prepared.is_split => {
                 self.aside.set_text(prepared.length(window, cx));

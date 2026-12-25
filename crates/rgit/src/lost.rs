@@ -21,17 +21,16 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     uniform_list,
 };
-use rgit_core::{Comparison, FileDiff, LineKind, Lost, ObjectId, Operation, Stop};
+use rgit_core::{Comparison, Lost, ObjectId, Operation, Stop};
 
 use crate::{
     actions::{OpenSelected, Perform, SelectNext, SelectPrevious},
     controls,
     dialogs::{self, Field, Questions},
-    diff::colored,
     files::selected,
+    patch::{self, Row, rows_of},
     project::Project,
     repository::{Repository, RepositoryEvent},
-    syntax::Language,
     theme, time,
 };
 
@@ -39,21 +38,6 @@ use crate::{
 pub const KEYS: &str = "Lost";
 /// Files of a commit that are shown.
 const FILES: usize = 200;
-/// Lines of a commit that are shown.
-const LINES: usize = 5_000;
-
-/// A row of what a commit has changed.
-enum Row {
-    File(SharedString),
-    Line {
-        kind: LineKind,
-        number: Option<u32>,
-        text: Box<str>,
-        language: Option<Language>,
-    },
-    Gap,
-}
-
 pub struct LostView {
     repository: Entity<Repository>,
     project: WeakEntity<Project>,
@@ -139,30 +123,6 @@ fn title(lost: &Lost) -> &str {
     } else {
         summary
     }
-}
-
-fn rows_of(files: Vec<(String, FileDiff)>) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (path, diff) in files {
-        let language = Language::of(&path);
-        rows.push(Row::File(path.into()));
-        for (ix, hunk) in diff.hunks.into_iter().enumerate() {
-            if ix > 0 {
-                rows.push(Row::Gap);
-            }
-            rows.extend(hunk.lines.into_iter().map(|line| Row::Line {
-                kind: line.kind,
-                number: line.new.or(line.old),
-                text: line.text,
-                language,
-            }));
-        }
-        if rows.len() > LINES {
-            rows.truncate(LINES);
-            break;
-        }
-    }
-    rows
 }
 
 impl LostView {
@@ -416,54 +376,6 @@ impl LostView {
         rows.collect()
     }
 
-    fn render_changes(rows: &[Row], range: Range<usize>, cx: &App) -> Vec<AnyElement> {
-        let colors = cx.theme();
-        let rows = range.filter_map(|ix| {
-            let row = h_flex().id(ix).min_w_full().h(theme::code_row_height());
-            Some(match rows.get(ix)? {
-                Row::File(path) => row
-                    .px_2()
-                    .bg(colors.muted)
-                    .text_size(theme::SMALL_TEXT)
-                    .font_semibold()
-                    .whitespace_nowrap()
-                    .child(path.clone())
-                    .into_any_element(),
-                Row::Gap => row
-                    .pl(theme::LINE_NUMBER_WIDTH)
-                    .text_color(colors.muted_foreground)
-                    .child("…")
-                    .into_any_element(),
-                Row::Line {
-                    kind,
-                    number,
-                    text,
-                    language,
-                } => row
-                    .when(*kind != LineKind::Context, |row| {
-                        row.bg(theme::changed(*kind == LineKind::Added, false))
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(theme::LINE_NUMBER_WIDTH)
-                            .pr_2()
-                            .text_right()
-                            .text_size(theme::SMALL_TEXT)
-                            .text_color(colors.muted_foreground)
-                            .children(number.map(|number| number.to_string())),
-                    )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .child(colored(text, *language, None)),
-                    )
-                    .into_any_element(),
-            })
-        });
-        rows.collect()
-    }
-
     fn render_chosen(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let lost = self.lost().cloned();
         let muted = cx.theme().muted_foreground;
@@ -557,7 +469,7 @@ impl LostView {
                     .children(changes.map(|rows| {
                         let count = rows.len();
                         uniform_list("lost changes", count, move |range, _, cx| {
-                            Self::render_changes(&rows, range, cx)
+                            patch::render(&rows, range, |_| None, cx)
                         })
                         .track_scroll(&self.changes_scroll)
                         .size_full()

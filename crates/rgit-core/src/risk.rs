@@ -210,6 +210,9 @@ impl Repo {
             | Operation::Checkout { .. }
             | Operation::CherryPick { .. }
             | Operation::Commit { .. }
+            | Operation::Split { .. }
+            | Operation::BringBack { .. }
+            | Operation::Suggest(_)
             | Operation::Continue(_)
             | Operation::CreateBranch { .. }
             | Operation::CreateTag { .. }

@@ -111,24 +111,7 @@ impl Client {
         match self.service {
             Service::GitLab => {
                 let found = self.get(&path)?;
-                let id = |name: &str| found.pointer(&format!("/diff_refs/{name}"));
-                if id("head_sha").and_then(Value::as_str) != Some(&*request.head) {
-                    return Err(moved());
-                }
-                let mut position = json!({
-                    "position_type": "text",
-                    "base_sha": id("base_sha"),
-                    "start_sha": id("start_sha"),
-                    "head_sha": id("head_sha"),
-                    "old_path": place.from.as_ref().unwrap_or(&place.path),
-                    "new_path": place.path,
-                });
-                // An unchanged line needs both numbers, any other one only its own.
-                for (key, line) in [("old_line", place.old), ("new_line", place.new)] {
-                    if let Some(line) = line {
-                        position[key] = line.into();
-                    }
-                }
+                let position = Self::gitlab_position(&found, request, place)?;
                 let body = json!({ "body": text, "position": position });
                 self.post(&format!("{path}/discussions"), &body)
             }
@@ -145,6 +128,33 @@ impl Client {
                 &gitea_remark(&request.head, place, text),
             ),
         }
+    }
+
+    /// Where a line is, for GitLab. `found` is what it says about the request now.
+    pub(crate) fn gitlab_position(
+        found: &Value,
+        request: &Request,
+        place: &Place,
+    ) -> Result<Value> {
+        let id = |name: &str| found.pointer(&format!("/diff_refs/{name}"));
+        if id("head_sha").and_then(Value::as_str) != Some(&*request.head) {
+            return Err(moved());
+        }
+        let mut position = json!({
+            "position_type": "text",
+            "base_sha": id("base_sha"),
+            "start_sha": id("start_sha"),
+            "head_sha": id("head_sha"),
+            "old_path": place.from.as_ref().unwrap_or(&place.path),
+            "new_path": place.path,
+        });
+        // An unchanged line needs both numbers, any other one only its own.
+        for (key, line) in [("old_line", place.old), ("new_line", place.new)] {
+            if let Some(line) = line {
+                position[key] = line.into();
+            }
+        }
+        Ok(position)
     }
 
     /// Answers in a thread.
@@ -304,9 +314,22 @@ impl Client {
         let mut review = Review::default();
         let mut threads: HashMap<u64, usize> = HashMap::new();
         for value in self.all(&format!("{path}/comments"), "per_page", 100)? {
-            let (Some(id), Some(remark)) = (number(&value, "/id"), remark(&value)) else {
+            let (Some(id), Some(mut remark)) = (number(&value, "/id"), remark(&value)) else {
                 continue;
             };
+            // It says beside the text how many lines a proposal replaces, others say it inside.
+            let (first, last) = (line(&value, "/start_line"), line(&value, "/line"));
+            if let Some(above) = first
+                .zip(last)
+                .and_then(|(first, last)| last.checked_sub(first))
+            {
+                // Texts from a browser have the line ends of Windows.
+                for end in ["\n", "\r\n"] {
+                    let opening = format!("```suggestion:-{above}+0{end}");
+                    let plain = format!("```suggestion{end}");
+                    remark.text = remark.text.replace(&plain, &opening);
+                }
+            }
             let first = number(&value, "/in_reply_to_id").unwrap_or(id);
             if let Some(ix) = threads.get(&first) {
                 review.threads[*ix].remarks.push(remark);
@@ -543,7 +566,7 @@ fn gitea_remark(head: &str, place: &Place, text: &str) -> Value {
 }
 
 /// An unchanged line is one of the new file.
-fn side(place: &Place) -> (&'static str, Option<u32>) {
+pub(crate) fn side(place: &Place) -> (&'static str, Option<u32>) {
     match place.new {
         Some(line) => ("RIGHT", Some(line)),
         None => ("LEFT", place.old),

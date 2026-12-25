@@ -313,7 +313,7 @@ impl Repo {
         let goes_on = matches!(operation, Operation::Continue(_) | Operation::Skip(_));
         let mut kind = Kind {
             rewind: match operation {
-                Operation::Commit { .. } => Rewind::Name,
+                Operation::Commit { .. } | Operation::Split { .. } => Rewind::Name,
                 _ => Rewind::Files,
             },
             has_tags: !matches!(
@@ -331,6 +331,11 @@ impl Repo {
         };
         if let (Operation::StartBisect { .. }, true) = (operation, self.bisect()?.is_some()) {
             return Err(Error::Unfinished);
+        }
+        if let Operation::Split { portions } = operation {
+            self.split(portions, watch)?;
+            let step = self.step(operation.title(), kind, before, false)?;
+            return Ok(Outcome::Done(step));
         }
         let is_deep = was_paused || !operation.only_commits();
         // Staging comes first here. Without the commit it was not asked for.

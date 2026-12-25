@@ -23,6 +23,7 @@ use crate::{
     state::{self, ProjectState, WindowPlace},
     summary::Period,
     theme::{self, Look},
+    wording::IssuePlace,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -119,6 +120,15 @@ pub struct Settings {
     /// How far back the summary of a project goes.
     #[serde(deserialize_with = "state::lenient")]
     pub summary_period: Period,
+    /// Copy the uncommitted files every so many minutes. 0 is never.
+    #[serde(deserialize_with = "snapshot_minutes")]
+    pub snapshot_minutes: u32,
+    /// Where the issue goes that the branch is named after.
+    #[serde(deserialize_with = "state::lenient")]
+    pub issue_place: IssuePlace,
+    /// Messages to begin a commit with.
+    #[serde(deserialize_with = "state::lenient_list")]
+    pub templates: Vec<String>,
     /// Look for accidents before a commit, and for which.
     pub inspects: bool,
     #[serde(deserialize_with = "state::lenient")]
@@ -142,6 +152,14 @@ pub enum EditorChoice {
     Own(Editor),
 }
 
+const SNAPSHOT_MINUTES: u32 = 3;
+
+/// What cannot be read must not turn the copies off.
+fn snapshot_minutes<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    let minutes: Option<u32> = state::lenient(from)?;
+    Ok(minutes.unwrap_or(SNAPSHOT_MINUTES))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -160,6 +178,9 @@ impl Default for Settings {
             shows_timeline: true,
             updates: true,
             summary_period: Period::default(),
+            snapshot_minutes: SNAPSHOT_MINUTES,
+            issue_place: IssuePlace::default(),
+            templates: Vec::new(),
             inspects: true,
             rules: Rules::default(),
             editor: EditorChoice::default(),

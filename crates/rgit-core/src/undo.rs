@@ -378,7 +378,7 @@ impl Repo {
 }
 
 /// Git says no to single files and goes on with the others.
-fn skip_refusals(result: Result<Vec<u8>>) -> Result<()> {
+pub(crate) fn skip_refusals(result: Result<Vec<u8>>) -> Result<()> {
     match result {
         Ok(_) | Err(Error::Command { .. }) => Ok(()),
         Err(error) => Err(error),
@@ -425,7 +425,7 @@ impl Drop for Lock {
 }
 
 /// Writes the whole file or nothing.
-fn replace(place: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(place: &Path, bytes: &[u8]) -> Result<()> {
     let mut beside = place.as_os_str().to_owned();
     beside.push(".rgit");
     std::fs::write(&beside, bytes).map_err(read)?;

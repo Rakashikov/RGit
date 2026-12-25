@@ -4,7 +4,7 @@
 mod common;
 
 use common::setup;
-use rgit_hosting::{Error, Place, Remark, Request, Service, Thread};
+use rgit_hosting::{Decision, Draft, Error, Place, Remark, Request, Service, Thread};
 use serde_json::{Value, json};
 
 fn request() -> Request {
@@ -384,4 +384,130 @@ fn a_token_that_may_not_ask_for_threads_still_reads_the_remarks() {
     assert_eq!(review.threads.len(), 1);
     let error = client.settle(&project, &request(), &review.threads[0], true);
     assert!(matches!(error, Err(Error::Refused { .. })));
+}
+
+fn draft(decision: Decision) -> Draft {
+    let old = Place {
+        path: "b.txt".into(),
+        ..place(Some(2), None)
+    };
+    Draft {
+        remarks: vec![(place(None, Some(3)), "One".into()), (old, "Two".into())],
+        text: "All in all".into(),
+        verdict: decision,
+    }
+}
+
+#[test]
+fn a_draft_arrives_in_one_piece_where_the_service_can_do_that() {
+    let path = "POST /repos/ada/engine/pulls/7/reviews";
+    let (client, project, asked) = setup(Service::GitHub, vec![("POST ", json!({}))]);
+    let sent = client.submit(&project, &request(), &draft(Decision::Refuse));
+    assert!(sent.trouble.is_none() && sent.has_text);
+    assert_eq!(sent.remarks, 2);
+    let (line, body) = asked.lock().unwrap().remove(0);
+    assert_eq!(line, path);
+    assert_eq!(
+        body,
+        json!({
+            "commit_id": "abc", "event": "REQUEST_CHANGES", "body": "All in all", "comments": [
+                { "path": "a.txt", "body": "One", "side": "RIGHT", "line": 3 },
+                { "path": "b.txt", "body": "Two", "side": "LEFT", "line": 2 },
+            ],
+        })
+    );
+
+    let (client, project, asked) = setup(Service::Gitea, vec![("POST ", json!({}))]);
+    client.submit(&project, &request(), &draft(Decision::Approve));
+    let (line, body) = asked.lock().unwrap().remove(0);
+    assert_eq!((&*line, &body["event"]), (path, &json!("APPROVED")));
+    assert_eq!(body["comments"][1]["old_position"], json!(2));
+
+    let (client, project, _) = setup(Service::GitHub, vec![]);
+    let sent = client.submit(&project, &request(), &draft(Decision::Comment));
+    assert!(sent.trouble.is_some() && !sent.has_text);
+    assert_eq!(sent.remarks, 0);
+}
+
+#[test]
+fn gitlab_gets_a_draft_first_and_publishes_only_that() {
+    let refs = json!({ "diff_refs": { "base_sha": "b", "start_sha": "s", "head_sha": "abc" } });
+    let notes = "/projects/ada%2Fengine/merge_requests/7/draft_notes";
+    let get = "GET /projects/ada%2Fengine/merge_requests/7/draft_notes";
+    let lines = |others: Value, post: Value| {
+        let answers = vec![
+            (get, others),
+            ("GET ", refs.clone()),
+            ("POST ", post),
+            ("PUT ", json!({})),
+            ("DELETE ", json!({})),
+        ];
+        let (client, project, asked) = setup(Service::GitLab, answers);
+        let sent = client.submit(&project, &request(), &draft(Decision::Approve));
+        let asked: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(2)
+            .map(|(line, _)| line.clone())
+            .collect();
+        (sent, asked)
+    };
+    let (sent, asked) = lines(json!([]), json!({ "id": 5 }));
+    assert!(sent.trouble.is_none());
+    assert_eq!(sent.remarks, 2);
+    let post = format!("POST {notes}");
+    assert_eq!(
+        asked,
+        [
+            post.clone(),
+            post.clone(),
+            post.clone(),
+            format!("POST {notes}/bulk_publish"),
+            "POST /projects/ada%2Fengine/merge_requests/7/approve".into(),
+        ]
+    );
+    // What was begun in the browser stays a draft there.
+    let (_, asked) = lines(json!([{ "id": 1 }]), json!({ "id": 5 }));
+    let publish = format!("PUT {notes}/5/publish");
+    assert_eq!(asked[3..6], [publish.clone(), publish.clone(), publish]);
+    // Nothing is left behind when it cannot be written.
+    let (sent, asked) = lines(json!([]), json!({}));
+    assert!(sent.trouble.is_some());
+    assert_eq!((sent.remarks, asked.len()), (0, 1));
+}
+
+#[test]
+fn a_service_without_drafts_gets_one_remark_after_the_other() {
+    let now = json!({ "source": { "commit": { "hash": "abc" } } });
+    let answers = vec![("GET ", now), ("POST ", json!({}))];
+    let (client, project, asked) = setup(Service::Bitbucket, answers);
+    let sent = client.submit(&project, &request(), &draft(Decision::Approve));
+    assert!(sent.trouble.is_none(), "{:?}", sent.trouble);
+    assert_eq!((sent.remarks, sent.has_text), (2, true));
+    let asked = asked.lock().unwrap();
+    let posts = asked.iter().filter(|(line, _)| line.starts_with("POST"));
+    assert_eq!(posts.count(), 4);
+}
+
+#[test]
+fn a_proposal_over_several_lines_is_read_the_same_everywhere() {
+    // Texts from a browser have the line ends of Windows.
+    for end in ["\n", "\r\n"] {
+        let text = ["```suggestion", "x", "```"].join(end);
+        let answers = vec![
+            (
+                "GET /repos/ada/engine/pulls/7/comments?",
+                json!([{ "id": 1, "path": "a.txt", "start_line": 2, "line": 4, "side": "RIGHT",
+                         "body": text, "user": { "login": "bob" } }]),
+            ),
+            ("GET ", json!([])),
+        ];
+        let (client, project, _) = setup(Service::GitHub, answers);
+        let review = client.review(&project, &request()).unwrap();
+        assert_eq!(
+            review.threads[0].remarks[0].text,
+            "```suggestion:-2+0\nx\n```"
+        );
+    }
 }

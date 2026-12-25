@@ -8,7 +8,7 @@ use gpui_kit::WindowBounds;
 use rgit_core::{Choice, Seen};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
-use crate::{actions::Scope, files::FileList};
+use crate::{actions::Scope, drafts::Draft, files::FileList};
 
 /// Where the window is when it is not maximized, in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +77,9 @@ pub struct ProjectState {
     /// Which versions of pull requests were looked at. The last one was looked at last.
     #[serde(deserialize_with = "lenient_list")]
     pub looks: Vec<Looked>,
+    /// Remarks on pull requests that were not sent yet.
+    #[serde(deserialize_with = "lenient_list")]
+    pub drafts: Vec<Draft>,
 }
 
 /// A look at a pull request.

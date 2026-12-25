@@ -98,6 +98,13 @@ pub const AUTHOR_CHIP_WIDTH: Pixels = px(180.);
 pub const WIDE_DIALOG_WIDTH: Pixels = px(760.);
 pub const HISTORY_DIALOG_WIDTH: Pixels = px(860.);
 pub const HISTORY_DIALOG_HEIGHT: Pixels = px(560.);
+/// Splitting changes into commits: a commit, the way to the next one, and the line above them.
+pub const SPLIT_WIDTH: Pixels = px(290.);
+pub const SPLIT_NEW_WIDTH: Pixels = px(130.);
+pub const SPLIT_GAP: Pixels = px(12.);
+pub const SPLIT_NODE_HEIGHT: Pixels = px(30.);
+pub const SPLIT_NODE_LEFT: Pixels = px(18.);
+pub const SPLIT_PREVIEW_HEIGHT: Pixels = px(230.);
 /// Lost commits: two lines of text in a row, beside what the chosen one has changed.
 pub const LOST_ROW_HEIGHT: Pixels = px(46.);
 /// The search above the log of a job.
@@ -238,6 +245,8 @@ pub const CONTROL_HEIGHT: Pixels = px(32.);
 pub const FILTER_HEIGHT: Pixels = px(26.);
 pub const ICON_BUTTON: Pixels = px(28.);
 pub const SEGMENT_HEIGHT: Pixels = px(22.);
+/// Several lines of text in a dialog.
+pub const WORDS_HEIGHT: Pixels = px(116.);
 pub const DESCRIPTION_HEIGHT: Pixels = px(58.);
 /// Fits "Commit all 999 files": the button beside it stays where it is.
 pub const COMMIT_WIDTH: Pixels = px(172.);

@@ -59,7 +59,7 @@ use crate::{
     repository::{self, folder_name},
     runs::watch::WatchEvent,
     search::Mode,
-    session, settings,
+    session, settings, snapshots,
     start::{Start, commits},
     state::WindowPlace,
     theme, time, update,
@@ -1334,6 +1334,13 @@ impl Render for Workspace {
             actions::FindLost => |project, _, window, cx| {
                 lost::open(project.repository().clone(), window, cx);
             },
+            actions::ShowSnapshots => |project, _, window, cx| {
+                snapshots::open(project.repository().clone(), None, window, cx);
+            },
+            actions::SnapshotsOf => |project, path, window, cx| {
+                snapshots::open(project.repository().clone(), Some(&path.0), window, cx);
+            },
+            actions::SplitChanges => |project, _, window, cx| project.show_split(window, cx),
             actions::OpenInEditor => |project, _, window, cx| project.open_in_editor(window, cx),
             OnRequest => |project, action, window, cx| project.on_request(action, window, cx),
             actions::Say => |project, action, window, cx| project.say(action, window, cx),

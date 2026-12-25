@@ -375,6 +375,28 @@ impl Repo {
         })
     }
 
+    /// Where these lines of `path` in `from` are in `to`. `None` for those that have changed.
+    ///
+    /// # Errors
+    ///
+    /// When one of the commits is not on this computer.
+    pub fn follow(
+        &self,
+        path: &str,
+        lines: &[u32],
+        from: ObjectId,
+        to: ObjectId,
+    ) -> Result<Vec<Option<u32>>> {
+        if from == to {
+            return Ok(lines.iter().copied().map(Some).collect());
+        }
+        let command = GitCommand::literal(["diff"]).args(PLAIN);
+        let command = command.args(["--no-renames", "-U0"]);
+        let command = command.arg(from.to_string()).arg(to.to_string());
+        let patch = command.arg("--").arg(path).run(&self.root())?;
+        Ok(lines.iter().map(|line| followed(&patch, *line)).collect())
+    }
+
     pub(crate) fn is_tracked(&self, path: &str) -> Result<bool> {
         let command = GitCommand::literal(["ls-files", "-z", "--"]).arg(path);
         Ok(!command.run(&self.root())?.is_empty())
@@ -501,6 +523,14 @@ impl Working {
         })
     }
 
+    /// Only the changes, without a look at what is staged.
+    pub(crate) fn of(patch: Vec<u8>) -> Self {
+        Self {
+            patch,
+            marks: StagedMarks::parse(&[], &[]),
+        }
+    }
+
     pub(crate) fn seen(&self) -> u64 {
         fingerprint(&self.patch)
     }
@@ -564,6 +594,44 @@ fn push_line(content: &mut Vec<u8>, line: &[u8]) {
         content.push(b'\n');
     }
     content.extend_from_slice(line);
+}
+
+/// The exact changes of these files against the last commit, from one look at all of them.
+pub(crate) fn exact_diffs(repo: &Repo, paths: &[String]) -> Result<HashMap<String, Vec<u8>>> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let command = working(&[&repo.head_tree()?, "-U0"]);
+    // Windows cuts longer commands. Then all changes are read, and most of them for nothing.
+    let command = if paths.iter().map(String::len).sum::<usize>() < 20_000 {
+        command.arg("--").args(paths.iter().cloned())
+    } else {
+        command
+    };
+    let patch = command.run(&repo.root())?;
+    let parts = by_name(&patch).into_iter();
+    Ok(parts.map(|(name, part)| (name, part.to_vec())).collect())
+}
+
+/// Where lines of `path` in `from` are in `to`. `None` for those that are not there any more.
+pub(crate) fn followed(patch: &[u8], line: u32) -> Option<u32> {
+    let mut shift = 0_i64;
+    for hunk in Patch::parse(patch).hunks {
+        // Without context an insertion names the line it comes after.
+        let first = hunk.old_start + u32::from(hunk.old_count == 0);
+        if line < first {
+            break;
+        }
+        if line < first + hunk.old_count {
+            return None;
+        }
+        let added = hunk
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Added);
+        shift += i64::try_from(added.count()).ok()? - i64::from(hunk.old_count);
+    }
+    u32::try_from(i64::from(line) + shift).ok()
 }
 
 /// The patch of one file.

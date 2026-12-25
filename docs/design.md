@@ -68,6 +68,23 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - Whoever is led to a file sees it: folders around it open. In every commit all folders are open at first. What was closed
   among the local changes stays closed, also after a restart.
 
+## Several commits at once
+
+- Every future commit is a plate with its message and its changes. A line with dots above them is the graph to come: a dot is hollow until
+  its commit has a message.
+- RGit suggests the plates, but never invents a message. Only commits that change nothing but spaces are named by themselves.
+- The button says how many commits it makes. While a message is missing it leads there, and the line beside the title says so.
+- What nobody has placed yet lies in "Stays uncommitted". New changes come there, too: a plan is never rearranged behind the user's back.
+- Another suggestion moves changes, not messages: each message stays with the changes it was written for.
+- The plates come one after the other, and the line grows with them. Those that change places glide past each other. A dot fills
+  when its commit gets a message. Escape leaves a message first, then the page.
+
+## The message
+
+- At the end of the title stand only things that matter now: the issue to add, and the length from 50 letters on. It turns to the warning
+  colour after 72.
+- The issue is offered, not added. A second click takes it out again.
+
 ## Undo
 
 - The button takes back the last step. The arrow beside it lists all steps with their age: a click takes back everything
@@ -171,6 +188,13 @@ names its line. Over a line number a sign for a new remark appears, and nothing 
 A dot in the accent beside a request says that something has come to it since the last look. It opens with "New", and "All changes" stands
 beside it. Without a look before, or without anything new, there is no switch. A look counts after four seconds, a glance does not.
 
+## A review as a draft
+
+- A remark that was not sent looks like the others, with a line in the warning colour and the words "Not sent yet".
+- A remark that comes in while the file is open appears in its place once. Those that were there do not move with it.
+- While there is a draft, its button takes the place of Approve: the verdict belongs to all remarks.
+- A suggestion is shown as code, never as the signs a service writes it with. "Apply" says why when it cannot be used.
+
 ## Pictures
 
 - The old one is on the left of the curtain, the new one on the right. The line and its grip are the only accent.
@@ -229,6 +253,12 @@ Only what was added is looked at. No findings, no window. "Back" has the focus, 
 
 The quick look reads what Git remembers of every name. "Look deeper" goes through everything and can be stopped. The window
 says that Git throws such things away in the end.
+
+## Earlier versions of local changes
+
+- A time on the left, what bringing it back would do on the right: green lines come back, red lines go. All files, or a single one.
+- The times hang on a line like commits, the chosen one filled. A copy that cannot be read says so and leaves the others alone.
+- The copies are silent. Nothing on the screen moves when one is made.
 
 ## Terminal
 

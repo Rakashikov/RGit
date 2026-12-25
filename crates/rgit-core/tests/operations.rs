@@ -9,8 +9,8 @@ mod common;
 
 use common::Fixture;
 use rgit_core::{
-    Error, GitCommand, Journal, Link, Moving, On, Operation, Outcome, ResetMode, Risk, Verdict,
-    Watch, WorktreeFrom,
+    Error, GitCommand, Journal, Link, Moving, ObjectId, On, Operation, Outcome, Portion, ResetMode,
+    Risk, Share, Suggestion, Verdict, Watch, WorktreeFrom,
 };
 
 fn perform(f: &Fixture, journal: &mut Journal, operation: &Operation) {
@@ -192,6 +192,65 @@ fn a_search_for_a_broken_commit_can_be_undone_and_redone() {
             Operation::EndBisect,
         ],
     );
+}
+
+#[test]
+fn every_new_way_to_change_files_can_be_undone_and_redone() {
+    let f = forked();
+    f.git(["switch", "main"]);
+    f.write("code.txt", "one\ntwo\nthree\n");
+    f.git(["add", "."]);
+    f.git(["commit", "-m", "code"]);
+    let head = f.id("HEAD");
+    f.write("code.txt", "one\ntwo\nTHREE\n");
+    f.write("new.txt", "new\n");
+    f.git(["add", "."]);
+    let whole = |path: &str| Share {
+        path: path.into(),
+        from: None,
+        added: Vec::new(),
+        removed: Vec::new(),
+        seen: 0,
+    };
+    let portion = |message: &str, path| Portion {
+        message: message.into(),
+        shares: vec![whole(path)],
+    };
+    there_and_back(
+        &f,
+        &[
+            Operation::Suggest(Suggestion {
+                path: "code.txt".into(),
+                head,
+                first: 1,
+                last: 1,
+                text: Some("ONE".into()),
+            }),
+            Operation::Stage {
+                paths: vec!["code.txt".into()],
+            },
+            Operation::BringBack {
+                paths: vec!["base.txt".into()],
+                tree: head_tree_with(&f, "base.txt", "older"),
+            },
+            Operation::Discard {
+                paths: vec!["base.txt".into()],
+            },
+            Operation::Split {
+                portions: vec![portion("first", "new.txt"), portion("second", "code.txt")],
+            },
+        ],
+    );
+}
+
+/// A tree in which this file has another content.
+fn head_tree_with(f: &Fixture, path: &str, text: &str) -> ObjectId {
+    let was = f.read(path);
+    f.write(path, text);
+    let kept = f.git(["stash", "create"]);
+    f.write(path, &was);
+    f.git(["add", path]);
+    f.id(&format!("{kept}^{{tree}}"))
 }
 
 /// `here` is where `main` is, so the first merge finds nothing to do.

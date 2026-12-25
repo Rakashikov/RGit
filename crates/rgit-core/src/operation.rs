@@ -1,6 +1,9 @@
 use gix::ObjectId;
 
-use crate::{Choice, Error, GitCommand, Link, Moving, On, Result, Seen, Sending, Side, Verdict};
+use crate::{
+    Choice, Error, GitCommand, Link, Moving, On, Portion, Result, Seen, Sending, Side, Suggestion,
+    Verdict, split::commit,
+};
 
 /// A change the user can ask for, as plain data.
 ///
@@ -84,6 +87,17 @@ pub enum Operation {
     RestoreFile {
         path: String,
         commit: ObjectId,
+    },
+    /// These files as they were in a copy of the uncommitted work. What is staged stays staged.
+    BringBack {
+        paths: Vec<String>,
+        tree: ObjectId,
+    },
+    /// Puts a change that somebody has proposed into the file.
+    Suggest(Suggestion),
+    /// Several commits out of what is not committed, from the first to the last one.
+    Split {
+        portions: Vec<Portion>,
     },
     Commit {
         message: String,
@@ -393,6 +407,15 @@ impl Operation {
                 let name = files(std::slice::from_ref(path));
                 format!("Restore {name} from {}", short(commit))
             }
+            Self::BringBack { paths, .. } => format!("Bring back {}", files(paths)),
+            Self::Suggest(wanted) => {
+                let path = std::slice::from_ref(&wanted.path);
+                format!("Apply suggestion to {}", files(path))
+            }
+            Self::Split { portions } => match portions.len() {
+                1 => "Commit".into(),
+                count => format!("Make {count} commits"),
+            },
             Self::Commit { amend: false, .. } => "Commit".into(),
             Self::Commit { amend: true, .. } => "Amend commit".into(),
             Self::Merge { branch } => format!("Merge {branch}"),
@@ -471,6 +494,9 @@ impl Operation {
     pub fn describe(&self) -> String {
         if let Self::Ignore { patterns } = self {
             return format!("# {} in .gitignore", patterns.join(", "));
+        }
+        if let Self::Suggest(wanted) = self {
+            return format!("# line {} of {}", wanted.first, wanted.path);
         }
         match self.commands() {
             Ok(commands) => {
@@ -572,6 +598,16 @@ impl Operation {
             Self::EndBisect => GitCommand::new(["bisect", "reset"]),
             Self::RestoreFile { path, commit } => {
                 restore(&commit.to_string(), std::slice::from_ref(path))
+            }
+            Self::BringBack { paths, tree } => {
+                GitCommand::literal(["restore", "--worktree", &format!("--source={tree}")])
+                    .paths(paths)
+            }
+            // Git has no command for it.
+            Self::Suggest(_) => return Ok(Vec::new()),
+            Self::Split { portions } => {
+                let commits = portions.iter().map(|portion| commit(&portion.message));
+                return Ok(commits.collect());
             }
             Self::Commit {
                 message,
@@ -822,6 +858,7 @@ impl Operation {
             | Self::CreateTag { .. }
             | Self::DeleteTag { .. }
             | Self::Commit { .. }
+            | Self::Split { .. }
             | Self::DropStash { .. }
             | Self::StoreStash { .. }
             | Self::Fetch
@@ -842,6 +879,8 @@ impl Operation {
             | Self::StageLines(_)
             | Self::Discard { .. }
             | Self::RestoreFile { .. }
+            | Self::BringBack { .. }
+            | Self::Suggest(_)
             | Self::Ignore { .. }
             | Self::TrackLarge { .. }
             | Self::PullLarge
@@ -932,6 +971,8 @@ impl Operation {
                 | Self::Ignore { .. }
                 | Self::TrackLarge { .. }
                 | Self::RestoreFile { .. }
+                | Self::BringBack { .. }
+                | Self::Suggest(_)
         )
     }
 }

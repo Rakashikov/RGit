@@ -1,23 +1,34 @@
 //! What people say about the lines of a pull request, between these lines.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, scroll::ScrollbarHandle as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, StyledExt as _, h_flex, scroll::ScrollbarHandle as _,
+};
 use gpui_kit::{Styled as _, prelude::FluentBuilder as _, *};
-use rgit_core::{Line, LineKind};
-use rgit_hosting::{Place, Thread};
+use rgit_core::{Comparison, Line, LineKind, Operation, Suggestion};
+use rgit_hosting::{Client, Passage, Place, Proposal, Thread, passages};
 
 use super::{Cell, Content, DiffView, Prepared, Row, Target};
 use crate::{
-    actions::{Say, Saying},
+    actions::{Perform, Say, Saying},
     controls,
     discussion::Discussion,
-    files::settle_button,
-    graph, session, theme, time,
+    drafts,
+    files::{draft_buttons, settle_button},
+    graph, motion, session,
+    syntax::Language,
+    theme, time,
 };
 
 /// Letters in a line of a remark. All rows of the list are equally high, so a remark takes several.
 const LETTERS: usize = 88;
+/// A remark that has just come takes so long to get visible.
+pub(super) const TELLING: Duration = Duration::from_millis(320);
 
 /// One row of a thread.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +46,11 @@ enum Part {
     /// Who has said something, and when.
     Head(usize),
     Text(SharedString),
+    /// Which lines a proposal is for.
+    Instead(SharedString),
+    Proposed(SharedString),
+    /// Puts the proposal into the file.
+    Take(Rc<Proposal>),
     /// What can be done with the thread.
     Steps,
 }
@@ -107,10 +123,9 @@ fn is_at(line: &Line, place: &Place) -> bool {
 fn told(thread: usize, said: &Thread, is_away: bool) -> impl Iterator<Item = Talk> {
     let remarks = said.remarks.iter().enumerate();
     let parts = remarks.flat_map(|(ix, remark)| {
-        let lines = wrapped(&remark.text).into_iter().map(Part::Text);
-        std::iter::once(Part::Head(ix)).chain(lines)
+        std::iter::once(Part::Head(ix)).chain(said_in(&remark.text, said))
     });
-    let has_steps = said.can_reply || said.key.is_some();
+    let has_steps = said.can_reply || said.key.is_some() || drafts::id_of(said).is_some();
     let parts: Vec<_> = parts.chain(has_steps.then_some(Part::Steps)).collect();
     parts.into_iter().enumerate().map(move |(at, part)| Talk {
         thread,
@@ -118,6 +133,42 @@ fn told(thread: usize, said: &Thread, is_away: bool) -> impl Iterator<Item = Tal
         part,
         is_away,
     })
+}
+
+/// The rows of one remark, with its proposals as code.
+fn said_in(text: &str, thread: &Thread) -> Vec<Part> {
+    let line = thread.place.as_ref().and_then(|place| place.new);
+    let mut parts = Vec::new();
+    for passage in passages(text) {
+        match passage {
+            Passage::Text(text) => {
+                let text = text.trim_matches('\n');
+                parts.extend(wrapped(text).into_iter().map(Part::Text));
+            }
+            Passage::Proposal(proposal) => {
+                let what = match &proposal.text {
+                    Some(_) => "Suggested for",
+                    None => "Suggests to remove",
+                };
+                let (above, below) = (proposal.above, proposal.below);
+                let which = match line {
+                    None => "these lines".to_owned(),
+                    Some(line) if above + below == 0 => format!("line {line}"),
+                    Some(line) => {
+                        let first = line.saturating_sub(above).max(1);
+                        format!("lines {first} to {}", line.saturating_add(below))
+                    }
+                };
+                parts.push(Part::Instead(format!("{what} {which}").into()));
+                let lines = proposal.text.iter().flat_map(|text| text.split('\n'));
+                parts.extend(lines.map(|line| Part::Proposed(line.to_owned().into())));
+                if line.is_some() && drafts::id_of(thread).is_none() {
+                    parts.push(Part::Take(Rc::new(proposal)));
+                }
+            }
+        }
+    }
+    parts
 }
 
 /// Breaks a text between its words. A word that is too long is cut.
@@ -169,15 +220,13 @@ impl DiffView {
             return Threads::default();
         };
         let discussion = discussion.read(cx);
-        let Some(review) = discussion.review(target.comparison) else {
-            return Threads::default();
-        };
-        let threads = review.threads.iter().filter(|thread| {
+        let mut threads = discussion.threads(target.comparison);
+        threads.retain(|thread| {
             let place = thread.place.as_ref();
             place.is_some_and(|place| place.path == target.path)
         });
         Threads {
-            list: threads.cloned().collect(),
+            list: threads.into(),
             is_news: discussion.is_news(target.comparison),
         }
     }
@@ -188,6 +237,12 @@ impl DiffView {
         if let Content::Diff(old) = &self.content
             && old.threads != threads
         {
+            if motion::is_on(cx) {
+                let is_new = |one: &&Thread| old.threads.iter().all(|known| known.id != one.id);
+                let new = threads.iter().filter(is_new);
+                self.told
+                    .extend(new.map(|thread| (thread.id.clone(), Instant::now())));
+            }
             let path = self.drawn.as_deref().unwrap_or_default();
             let is_split = session::settings(cx).split_diff;
             let new = Prepared::new(old.diff.clone(), path, is_split, threads);
@@ -258,8 +313,57 @@ impl DiffView {
         Some(Say(Saying::Remark(Some(place))))
     }
 
+    /// The step that begins with the line as it is, to write it differently.
+    pub(super) fn suggest_on_row(&self, ix: usize, cx: &App) -> Option<Say> {
+        let Say(Saying::Remark(Some(place))) = self.remark_on_row(ix, cx)? else {
+            return None;
+        };
+        let target = self.shown.as_ref()?;
+        let discussion = self.discussion.as_ref()?.read(cx);
+        let about = discussion.about(target.comparison)?;
+        if !Client::can_suggest(about.project.service) {
+            return None;
+        }
+        // What is not there any more cannot be written differently.
+        let line = self.line_at(ix).filter(|line| line.new.is_some())?;
+        Some(Say(Saying::Suggest(place, line.text.to_string())))
+    }
+
+    /// Puts a proposal into the file of the user. An error says what is in the way.
+    fn take(&self, thread: &Thread, wanted: &Proposal, cx: &App) -> Result<Perform, SharedString> {
+        let gone = || SharedString::from("The line is not there any more");
+        let place = thread.place.as_ref().ok_or_else(gone)?;
+        let line = place.new.ok_or_else(gone)?;
+        let target = self.shown.as_ref().ok_or_else(gone)?;
+        let discussion = self.discussion.as_ref().ok_or_else(gone)?.read(cx);
+        let about = discussion.about(target.comparison).ok_or_else(gone)?;
+        let Comparison::Between(_, head) = about.comparison else {
+            return Err(gone());
+        };
+        let refs = self.repository.read(cx).refs();
+        let now = refs.map(|refs| &refs.head);
+        let from = &about.request.from;
+        let is_here = now.is_some_and(|now| {
+            now.id() == Some(head) || now.branch().is_some_and(|name| name == from.as_str())
+        });
+        if !is_here {
+            return Err(format!("Check out {from} first").into());
+        }
+        Ok(Perform(Operation::Suggest(Suggestion {
+            path: place.path.clone(),
+            head,
+            first: line.saturating_sub(wanted.above).max(1),
+            last: line.saturating_add(wanted.below),
+            text: wanted.text.clone(),
+        })))
+    }
+
     /// The same for the row under the mouse.
     pub(super) fn remark_on_row(&self, ix: usize, cx: &App) -> Option<Say> {
+        self.remark_on(self.line_at(ix), cx)
+    }
+
+    fn line_at(&self, ix: usize) -> Option<&Line> {
         let Content::Diff(prepared) = &self.content else {
             return None;
         };
@@ -268,7 +372,7 @@ impl DiffView {
             Row::Two(old, new) => new.as_ref().or(old.as_ref()),
             _ => None,
         };
-        self.remark_on(prepared.line(cell?), cx)
+        prepared.line(cell?)
     }
 
     /// The texts of all remarks on the screen, for tests.
@@ -312,6 +416,8 @@ impl DiffView {
             .border_l_2()
             .border_color(if thread.is_resolved {
                 colors.border
+            } else if drafts::id_of(thread).is_some() {
+                colors.warning
             } else {
                 colors.primary
             })
@@ -334,6 +440,43 @@ impl DiffView {
                     row.text_color(colors.muted_foreground)
                 })
                 .child(text.clone()),
+            Part::Instead(text) => row.child(dim(text.to_string())),
+            Part::Proposed(text) => {
+                let path = self.shown.as_ref().map_or("", |target| &target.path);
+                row.child(
+                    h_flex()
+                        .size_full()
+                        .px_2()
+                        .font_family(colors.mono_font_family.clone())
+                        .text_size(colors.mono_font_size)
+                        .bg(theme::changed(true, false))
+                        .child(super::colored(text, Language::of(path), None)),
+                )
+            }
+            Part::Take(proposal) => {
+                let take = self.take(thread, proposal, cx);
+                let hint = match &take {
+                    Ok(_) => "Changes the file. Nothing is committed yet".into(),
+                    Err(problem) => problem.clone(),
+                };
+                let id = SharedString::from(format!("apply {} {}", thread.id, talk.at));
+                let button = controls::text(id, true, cx)
+                    .h_full()
+                    .icon(IconName::Check)
+                    .label("Apply")
+                    .tooltip(hint)
+                    .disabled(take.is_err());
+                row.pl_1().child(match take {
+                    Ok(take) => button.on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(take.clone()), cx);
+                    }),
+                    Err(_) => button,
+                })
+            }
+            Part::Steps if drafts::id_of(thread).is_some() => {
+                let id = drafts::id_of(thread)?;
+                row.pl_1().child(draft_buttons(id, cx).h_full())
+            }
             Part::Steps => {
                 let answer = Say(Saying::Answer(thread.id.clone()));
                 let reply = thread.can_reply.then(|| {
@@ -350,7 +493,14 @@ impl DiffView {
                 row.pl_1().children(reply).children(settle)
             }
         };
-        let (light, aside) = self.entry(ix);
+        let (mut light, mut aside) = self.entry(ix);
+        if let Some(at) = self.told.get(&thread.id) {
+            let part = motion::settle(motion::part(at.elapsed(), TELLING));
+            light *= part;
+            if motion::is_smooth(cx) {
+                aside += theme::ENTRY * (1. - part);
+            }
+        }
         Some(
             h_flex()
                 .id(SharedString::from(format!(

@@ -23,7 +23,7 @@ struct Divisions(HashMap<&'static str, Entity<ResizableState>>);
 impl Global for Divisions {}
 
 /// The groups, and which of their two panels has a size. The other one takes what is left.
-const GROUPS: [(&str, usize); 13] = [
+const GROUPS: [(&str, usize); 14] = [
     ("columns", 0),
     ("changes", 0),
     ("merging", 0),
@@ -37,6 +37,7 @@ const GROUPS: [(&str, usize); 13] = [
     ("jobs", 0),
     ("stack", 1),
     ("stack files", 0),
+    ("split", 1),
 ];
 
 /// All repositories share the sizes: another tab finds every panel where the last one had it.

@@ -5,6 +5,7 @@
 mod azure;
 mod bitbucket;
 mod client;
+mod draft;
 mod mine;
 mod project;
 mod review;
@@ -12,6 +13,7 @@ mod runs;
 mod stack;
 
 pub use client::{Checks, Client, Error, Listed, Request, Result, detect, detect_at};
+pub use draft::{Decision, Draft, Passage, Proposal, Sent, passages, suggestion};
 pub use mine::{Matter, Role, Verdict};
 pub use project::{Project, Service, host_of};
 pub use review::{Place, Remark, Review, Thread, seconds};

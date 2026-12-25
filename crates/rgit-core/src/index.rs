@@ -81,11 +81,16 @@ impl Repo {
                     trees: Trees { before, after },
                 });
             }
-            Operation::Ignore { .. } | Operation::TrackLarge { .. } => {
-                let paths = vec![match operation {
-                    Operation::Ignore { .. } => ignore::FILE.to_owned(),
-                    _ => large::ATTRIBUTES.to_owned(),
-                }];
+            Operation::Ignore { .. }
+            | Operation::TrackLarge { .. }
+            | Operation::BringBack { .. }
+            | Operation::Suggest(_) => {
+                let paths = match operation {
+                    Operation::Ignore { .. } => vec![ignore::FILE.to_owned()],
+                    Operation::BringBack { paths, .. } => paths.clone(),
+                    Operation::Suggest(wanted) => vec![wanted.path.clone()],
+                    _ => vec![large::ATTRIBUTES.to_owned()],
+                };
                 // Through the index the undo gets to know both versions. It stays as it was.
                 let saved = if before.is_some() {
                     self.add_all(&paths, "--force")?;
@@ -95,6 +100,9 @@ impl Repo {
                 };
                 let written = match operation {
                     Operation::Ignore { patterns } => self.ignore(patterns),
+                    Operation::Suggest(wanted) => self.suggested(wanted).and_then(|content| {
+                        std::fs::write(self.root().join(&wanted.path), content).map_err(read)
+                    }),
                     operation => operation.commands().and_then(|commands| {
                         commands
                             .iter()

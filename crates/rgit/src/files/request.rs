@@ -11,14 +11,14 @@ use gpui_kit::{
         v_flex,
     },
 };
-use rgit_hosting::{Checks, Client, Place, Request, Review, Runs, Thread};
+use rgit_hosting::{Checks, Client, Passage, Place, Request, Review, Runs, Thread, passages};
 
 use super::{FilePanel, FilesEvent, News, Showing};
 use crate::{
     actions::{OnRequest, OpenPage, Page, RequestStep, Say, Saying, ShowRunsOf},
     controls::{self, OnPick},
     discussion::Discussion,
-    theme, time,
+    drafts, stacks, theme, time,
 };
 
 /// The part of the panel that remarks may take. The files need the rest.
@@ -194,6 +194,31 @@ impl FilePanel {
                 window.dispatch_action(Box::new(Say(saying.clone())), cx);
             })
         };
+        let waiting = discussion.draft().map(|draft| draft.remarks.len());
+        if let Some(count) = waiting {
+            let label = match count {
+                0 => "Send review".to_owned(),
+                count => format!("Send {}", stacks::counted(count, "remark")),
+            };
+            return Some(
+                h_flex()
+                    .gap_2()
+                    .child(say(
+                        controls::main_action("finish review")
+                            .icon(IconName::Send)
+                            .label(label)
+                            .tooltip("With a verdict: comment, approve or request changes")
+                            .disabled(is_sending),
+                        Saying::Finish,
+                    ))
+                    .child(say(
+                        controls::action("comment")
+                            .icon(IconName::MessageSquare)
+                            .label("Comment"),
+                        Saying::Remark(None),
+                    )),
+            );
+        }
         let buttons = h_flex()
             .gap_2()
             .child(say(
@@ -242,10 +267,11 @@ impl FilePanel {
         });
         let review = review.cloned().unwrap_or_default();
         let Review {
-            threads,
             approved_by,
             refused_by,
+            ..
         } = &review;
+        let threads = discussion.threads(comparison);
         if trouble.is_none()
             && threads.is_empty()
             && approved_by.is_empty()
@@ -343,7 +369,7 @@ impl FilePanel {
                         .when(thread.is_resolved, |text| {
                             text.text_color(colors.muted_foreground)
                         })
-                        .child(remark.text.clone()),
+                        .child(plain(&remark.text)),
                 )
         });
         let more = match (answers, thread.is_resolved) {
@@ -356,6 +382,10 @@ impl FilePanel {
         };
         let target = there.map(|place| (place.path.clone(), thread.id.clone()));
         let answer = Say(Saying::Answer(thread.id.clone()));
+        let note = drafts::id_of(thread);
+        let steps = note
+            .filter(|_| there.is_none())
+            .map(|id| draft_buttons(id, cx));
         let can_reply = thread.can_reply && there.is_none();
         let settle = thread.key.is_some() && there.is_none();
         let settle = settle.then(|| settle_button(thread, self.discussion.read(cx), cx));
@@ -367,7 +397,11 @@ impl FilePanel {
             .gap_1()
             .text_sm()
             .border_l_2()
-            .border_color(colors.border)
+            .border_color(if note.is_some() {
+                colors.warning
+            } else {
+                colors.border
+            })
             .when_some(target, |row, (path, id)| {
                 row.cursor_pointer()
                     .hover(|row| row.bg(colors.list_hover).border_color(colors.primary))
@@ -378,6 +412,7 @@ impl FilePanel {
             })
             .children(remarks)
             .children(more.map(dim))
+            .children(steps)
             .when(can_reply, |row| {
                 row.child(
                     h_flex()
@@ -401,8 +436,8 @@ impl FilePanel {
 
     /// How much is said about a file.
     pub(super) fn render_remarks(&self, path: &str, cx: &Context<Self>) -> Option<Div> {
-        let review = self.discussion.read(cx).review(self.showing.comparison())?;
-        let threads = review.threads.iter().filter(|thread| {
+        let threads = self.discussion.read(cx).threads(self.showing.comparison());
+        let threads = threads.iter().filter(|thread| {
             let place = thread.place.as_ref();
             !thread.is_resolved && place.is_some_and(|place| place.path == path)
         });
@@ -417,6 +452,34 @@ impl FilePanel {
                 .child(count.to_string())
         })
     }
+}
+
+/// A remark without the signs that a service needs for a proposal.
+fn plain(text: &str) -> SharedString {
+    let parts = passages(text).into_iter().map(|part| match part {
+        Passage::Text(text) => text.trim().to_owned(),
+        Passage::Proposal(proposal) => match proposal.text {
+            Some(text) => format!("Suggests: {}", text.trim()),
+            None => "Suggests to remove this".to_owned(),
+        },
+    });
+    let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
+    parts.join("\n").into()
+}
+
+/// What can be done with a remark that was not sent yet.
+pub fn draft_buttons(id: u64, cx: &App) -> Div {
+    let step = |name: &str, label: &'static str, saying: Saying| {
+        controls::text(SharedString::from(format!("{name} draft {id}")), true, cx)
+            .h_full()
+            .label(label)
+            .on_click(move |_, window, cx| {
+                window.dispatch_action(Box::new(Say(saying.clone())), cx);
+            })
+    };
+    h_flex()
+        .child(step("edit", "Edit", Saying::Edit(id)))
+        .child(step("discard", "Discard", Saying::Discard(id)))
 }
 
 /// Resolves a thread, or opens it again.

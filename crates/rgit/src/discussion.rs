@@ -2,9 +2,15 @@
 
 use gpui_kit::{Context, SharedString, Task};
 use rgit_core::Comparison;
-use rgit_hosting::{Project, Request, Result, Review, Thread};
+use rgit_hosting::{Decision, Place, Project, Request, Result, Review, Thread};
 
-use crate::{actions::Saying, hosting, session::Account, time};
+use crate::{
+    actions::Saying,
+    drafts::{self, Draft, Note},
+    hosting,
+    session::Account,
+    time,
+};
 
 /// Remarks are read again when they are older than this, in seconds.
 const FRESH: i64 = 60;
@@ -28,6 +34,8 @@ pub struct Discussion {
     trouble: Option<SharedString>,
     read_at: i64,
     reading: Option<Task<()>>,
+    /// Remarks that wait. The last one was written last.
+    drafts: Vec<Draft>,
     /// Something is on its way to the service.
     is_sending: bool,
 }
@@ -103,6 +111,197 @@ impl Discussion {
         self.review.as_ref()
     }
 
+    /// Everything that is said, with what was not sent yet.
+    pub fn threads(&self, comparison: Comparison) -> Vec<Thread> {
+        let said = self.review(comparison).map(|review| review.threads.iter());
+        let said = said.into_iter().flatten().cloned();
+        // The lines of another version would be other lines.
+        let draft = self.about(comparison).and_then(|about| {
+            let Comparison::Between(base, head) = about.comparison else {
+                return None;
+            };
+            self.draft().filter(|draft| draft.is_about(base, head))
+        });
+        said.chain(draft.into_iter().flat_map(Draft::threads))
+            .collect()
+    }
+
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+
+    pub fn restore(&mut self, drafts: Vec<Draft>) {
+        self.drafts = drafts;
+    }
+
+    fn draft_ix(&self) -> Option<usize> {
+        let about = self.about.as_ref()?;
+        let page = about.project.page();
+        self.drafts
+            .iter()
+            .position(|draft| draft.project == page && draft.number == about.request.number)
+    }
+
+    /// What waits for the request on the screen.
+    pub fn draft(&self) -> Option<&Draft> {
+        self.drafts.get(self.draft_ix()?)
+    }
+
+    pub fn note(&self, id: u64) -> Option<&Note> {
+        self.draft()?.remarks.iter().find(|note| note.id == id)
+    }
+
+    /// Keeps a remark for later. `false` when the lines it is about are those of another version.
+    pub fn keep(&mut self, place: Place, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(about) = &self.about else {
+            return false;
+        };
+        let Comparison::Between(base, head) = about.comparison else {
+            return false;
+        };
+        let mut draft = match self.draft_ix() {
+            Some(ix) if !self.drafts[ix].is_about(base, head) => return false,
+            Some(ix) => self.drafts.remove(ix),
+            None => Draft {
+                project: about.project.page(),
+                number: about.request.number,
+                base: base.to_string(),
+                head: head.to_string(),
+                ..Draft::default()
+            },
+        };
+        draft.add(place, text);
+        self.drafts.push(draft);
+        let surplus = self.drafts.len().saturating_sub(drafts::KEPT);
+        self.drafts.drain(..surplus);
+        cx.notify();
+        true
+    }
+
+    /// Another text for a remark, or none at all.
+    pub fn rewrite(&mut self, id: u64, text: Option<String>, cx: &mut Context<Self>) {
+        let Some(ix) = self.draft_ix() else {
+            return;
+        };
+        let draft = &mut self.drafts[ix];
+        match text {
+            Some(text) => {
+                let note = draft.remarks.iter_mut().find(|note| note.id == id);
+                if let Some(note) = note {
+                    note.text = text;
+                }
+            }
+            None => draft.remarks.retain(|note| note.id != id),
+        }
+        if draft.remarks.is_empty() && draft.text.is_empty() {
+            self.drafts.remove(ix);
+        }
+        cx.notify();
+    }
+
+    /// The draft was carried over to another version, unless it has changed since then.
+    pub fn moved(&mut self, before: &Draft, now: Draft, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.iter_mut().find(|draft| *draft == before) {
+            *draft = now;
+            cx.notify();
+        }
+    }
+
+    /// Sends all remarks with a verdict. What did not arrive stays in the draft.
+    pub fn finish(
+        &mut self,
+        text: String,
+        verdict: Decision,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), SharedString>> {
+        let Some(About {
+            project,
+            account,
+            request,
+            comparison,
+            ..
+        }) = self.about.clone()
+        else {
+            return Task::ready(Err("The request is closed".into()));
+        };
+        let draft = self.draft().cloned().unwrap_or_default();
+        let is_ready = match comparison {
+            Comparison::Between(base, head) => draft.number == 0 || draft.is_about(base, head),
+            _ => false,
+        };
+        if !is_ready || self.is_sending {
+            return Task::ready(Err(
+                "Your remarks are still being prepared. Try again".into()
+            ));
+        }
+        // Those without a line are in the text by now.
+        let notes = draft.remarks.iter().filter(|note| note.has_line());
+        let notes: Vec<_> = notes.cloned().collect();
+        let whole = rgit_hosting::Draft {
+            remarks: notes
+                .iter()
+                .map(|note| (note.place(), note.text.clone()))
+                .collect(),
+            text: text.clone(),
+            verdict,
+        };
+        // Told by the commit the lines were read in, not by what the request has become since.
+        let request = Request {
+            head: match comparison {
+                Comparison::Between(_, head) => head.to_string(),
+                _ => request.head,
+            },
+            ..request
+        };
+        let (page, number) = (project.page(), request.number);
+        let sent = hosting::call(account, cx, move |client| {
+            Ok(client.submit(&project, &request, &whole))
+        });
+        self.is_sending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = sent.await;
+            let (count, has_text, result) = match sent {
+                Ok(sent) => (
+                    sent.remarks,
+                    sent.has_text,
+                    sent.trouble
+                        .map_or(Ok(()), |error| Err(error.to_string().into())),
+                ),
+                Err(problem) => (0, false, Err(problem)),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.is_sending = false;
+                let mut drafts = this.drafts.iter();
+                let ix = drafts.position(|one| one.project == page && one.number == number);
+                if let Some(ix) = ix {
+                    let draft = &mut this.drafts[ix];
+                    let arrived: Vec<_> = notes.iter().take(count).map(|note| note.id).collect();
+                    draft.remarks.retain(|note| {
+                        !arrived.contains(&note.id) && (note.has_line() || !has_text)
+                    });
+                    draft.text = if has_text {
+                        String::new()
+                    } else {
+                        // Remarks without a line are added to it again the next time.
+                        let own = draft.remarks.iter().all(Note::has_line);
+                        if own {
+                            text
+                        } else {
+                            std::mem::take(&mut draft.text)
+                        }
+                    };
+                    if draft.remarks.is_empty() && draft.text.is_empty() {
+                        this.drafts.remove(ix);
+                    }
+                }
+                this.read(cx);
+                cx.notify();
+            });
+            result
+        })
+    }
+
     /// Why the remarks could not be read.
     pub fn trouble(&self) -> Option<&SharedString> {
         self.trouble.as_ref()
@@ -154,7 +353,8 @@ impl Discussion {
             }
             (_, Some(thread)) => client.reply(&project, &request, thread, &text),
             (Saying::Remark(place), _) => client.comment(&project, &request, place.as_ref(), &text),
-            (Saying::Answer(_) | Saying::Settle(..), None) => Ok(()),
+            // These are settled on this computer, or sent another way.
+            _ => Ok(()),
         });
         self.is_sending = true;
         cx.notify();

@@ -33,6 +33,7 @@ use crate::{
     session::{self, EditorChoice, Settings},
     syntax::Token,
     theme::{self, Accent, Look, TextSize, Tone},
+    wording::IssuePlace,
 };
 
 /// Fonts for code that many people have. Only those on this computer are offered.
@@ -643,7 +644,38 @@ impl SettingsView {
                 settings.fetch_minutes = minutes
             })
         });
+        let copies = [(0, "Never"), (3, "3 min"), (5, "5 min"), (15, "15 min")];
+        let copies = copies.map(|(minutes, label)| {
+            choice(
+                label,
+                settings.snapshot_minutes == minutes,
+                move |settings| settings.snapshot_minutes = minutes,
+            )
+        });
+        let places = [
+            ("In front", IssuePlace::Before),
+            ("After", IssuePlace::After),
+            ("Below", IssuePlace::Below),
+            ("Off", IssuePlace::Nowhere),
+        ];
+        let places = places.map(|(label, place)| {
+            choice(label, settings.issue_place == place, move |settings| {
+                settings.issue_place = place
+            })
+        });
         let mut rows = vec![
+            setting(
+                "Copy local changes",
+                "Brings a file back that was overwritten before it was committed",
+                controls::segments(copies, cx),
+                cx,
+            ),
+            setting(
+                "Issue in the message",
+                "Offers the one that the branch is named after, like ABC-12",
+                controls::segments(places, cx),
+                cx,
+            ),
             setting(
                 "Fetch in the background",
                 "Looks for new commits on the remote",

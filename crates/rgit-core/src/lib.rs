@@ -34,18 +34,23 @@ mod operation;
 mod overlap;
 mod passage;
 mod people;
+mod proposal;
 mod refs;
 mod repo;
 mod risk;
 mod search;
 mod since;
+mod snapshot;
+mod split;
 mod stack;
 mod stash;
 mod statistics;
 mod status;
+mod suggestion;
 mod tree;
 mod typed;
 mod undo;
+mod wording;
 
 /// Seconds east of UTC on this computer, now.
 pub fn local_offset() -> i32 {
@@ -78,12 +83,15 @@ pub use operation::{
 pub use overlap::Overlap;
 pub use passage::Story;
 pub use people::{Identity, Unsent};
+pub use proposal::propose;
 pub use refs::{Branch, Head, Refs, RemoteBranch, Tag, Upstream, Worktree};
 pub use repo::{Divergence, Outcome, Repo};
 pub use rgit_symbols::Kind;
 pub use risk::Risk;
 pub use search::{Found, Search, Sought};
 pub use since::Since;
+pub use snapshot::Snapshot;
+pub use split::{Piece, Portion, Share};
 pub use stack::{Floor, Link, Moving, On, Outlook, Own, Sending, Sent, Stack};
 pub use stash::Stash;
 pub use statistics::{
@@ -91,5 +99,7 @@ pub use statistics::{
     Touched, WEEKS,
 };
 pub use status::{Change, Counts, FileStatus, Status};
+pub use suggestion::Suggestion;
 pub use tree::{FileBody, FileContent, Node, NodeKind, Tree, TwoSides};
 pub use typed::{Answer, Refusal, Typed};
+pub use wording::{Colleague, issue_of};

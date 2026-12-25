@@ -85,6 +85,11 @@ pub struct RedoSteps(pub usize);
 #[action(namespace = rgit, no_json)]
 pub struct OpenStack(pub SharedString);
 
+/// Earlier versions of one uncommitted file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = rgit, no_json)]
+pub struct SnapshotsOf(pub String);
+
 /// Compares two commits, named the way the user chose them.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = rgit, no_json)]
@@ -257,6 +262,13 @@ pub enum Saying {
     Approve,
     /// Something has to change first.
     Refuse,
+    /// Another text for this line, which has this one now.
+    Suggest(Place, String),
+    /// Changes a remark that was not sent yet, or throws it away.
+    Edit(u64),
+    Discard(u64),
+    /// Sends all of them, with a verdict.
+    Finish,
 }
 
 /// Clones from this address, once the user has said where to.
@@ -348,6 +360,13 @@ gpui_kit::actions!(
         ShowRuns,
         /// The stack of the current branch, or a way to begin one.
         ShowStack,
+        /// Makes several commits out of the uncommitted changes.
+        SplitChanges,
+        /// The chosen changes go to the commit before or after theirs.
+        MoveEarlier,
+        MoveLater,
+        /// The uncommitted files as they were some time ago.
+        ShowSnapshots,
         /// The chosen branch goes one place up or down in its stack.
         FloorUp,
         FloorDown,
@@ -447,6 +466,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-m", ShowSummary, everywhere),
         KeyBinding::new("ctrl-shift-u", ShowRuns, everywhere),
         KeyBinding::new("ctrl-shift-k", ShowStack, everywhere),
+        KeyBinding::new("ctrl-shift-d", SplitChanges, everywhere),
+        KeyBinding::new("down", SelectNext, Some("Split && !Input")),
+        KeyBinding::new("up", SelectPrevious, Some("Split && !Input")),
+        KeyBinding::new("ctrl-a", SelectAllFiles, Some("Split && !Input")),
+        KeyBinding::new("alt-left", MoveEarlier, Some("Split && !Input")),
+        KeyBinding::new("alt-right", MoveLater, Some("Split && !Input")),
         KeyBinding::new("down", SelectNext, Some("Stack")),
         KeyBinding::new("up", SelectPrevious, Some("Stack")),
         KeyBinding::new("alt-down", FloorDown, Some("Stack")),
@@ -642,6 +667,17 @@ pub fn shortcuts() -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)>
         ("Stack of branches", Box::new(ShowStack), all),
         ("Stack: branch up", Box::new(FloorUp), Some("Stack")),
         ("Stack: branch down", Box::new(FloorDown), Some("Stack")),
+        ("Split changes into commits", Box::new(SplitChanges), all),
+        (
+            "Split: to the commit before",
+            Box::new(MoveEarlier),
+            Some("Split"),
+        ),
+        (
+            "Split: to the next commit",
+            Box::new(MoveLater),
+            Some("Split"),
+        ),
         ("Overview", Box::new(ToggleOverview), list),
         ("Summary and back", Box::new(ToggleSummary), list),
         ("Files and back", Box::new(ToggleExplorer), list),
@@ -753,6 +789,7 @@ fn menus() -> [Menu; 7] {
             line(),
             MenuItem::action("Stash Changes…", StashAll),
             MenuItem::action("Add Remote…", AddRemote),
+            MenuItem::action("Earlier Versions of Local Changes…", ShowSnapshots),
             MenuItem::action("Find Lost Commits…", FindLost),
             MenuItem::action("Open in Browser", OpenOnline),
             line(),
@@ -774,6 +811,7 @@ fn menus() -> [Menu; 7] {
         Menu::new("Commit").items([
             MenuItem::action("Commit", Commit),
             MenuItem::action("Commit and Push", CommitAndPush),
+            MenuItem::action("Split Changes into Commits…", SplitChanges),
             line(),
             MenuItem::action("Find What Broke It…", Ask(Question::Bisect)),
         ]),
