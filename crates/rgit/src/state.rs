@@ -74,6 +74,36 @@ pub struct ProjectState {
     /// Conflicts leave the history its place.
     pub has_narrow_conflicts: bool,
     pub decisions: Vec<Decisions>,
+    /// Which versions of pull requests were looked at. The last one was looked at last.
+    #[serde(deserialize_with = "lenient_list")]
+    pub looks: Vec<Looked>,
+}
+
+/// A look at a pull request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looked {
+    pub number: u64,
+    pub last: Version,
+    /// The version before that one. What has come since can still be found.
+    pub before: Option<Version>,
+}
+
+impl Looked {
+    /// The version to compare `head` with, and whether what came after it was never looked at.
+    pub fn before(&self, head: &str) -> Option<(&Version, bool)> {
+        if self.last.head == head {
+            Some((self.before.as_ref()?, false))
+        } else {
+            Some((&self.last, true))
+        }
+    }
+}
+
+/// The newest commit of a pull request at some time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub head: String,
+    pub seen_at: i64,
 }
 
 /// What was decided in a file with conflicts, and is not in the file yet.

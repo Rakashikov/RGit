@@ -189,6 +189,18 @@ through GraphQL. A token that may not use it still gets the remarks.
 `Say` is the only way to write. A remark and an approval belong to the commit that was looked at: what was pushed since is
 not approved unseen. A text that was refused comes back into its form.
 
+`Repo::since` tells what is new since a version that was looked at. It puts the old version onto the ground the branch stands on now, with
+`git merge-tree`, and compares that with the branch: so neither a merge of the target nor a rebase counts as new. The tree it makes stays
+among the objects without a name until Git tidies up. When both sides have changed the same lines, the old version itself is compared, and
+the panel says so. `Requests` holds the `Looked` versions, which are saved with the `ProjectState`. Among only the new changes the old side
+is not that of the request: remarks are matched by their new line, and a new remark first looks for its line among all changes.
+
+## A picture, before and after
+
+`Repo::picture` gives both sides of any comparison, also from the disk, from Git LFS and from the new files of a stash. `DiffView` unpacks
+them in the background, and lets go of them when another file comes. SVG stays text: unpacking it would open files and addresses that are
+named in it, and it may come from anybody.
+
 ## How far it is
 
 - `GitCommand::run_watched` asks Git for `--progress` and reads its lines while it runs (`rgit-core/src/headway.rs`). A `Watch` holds the

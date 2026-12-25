@@ -168,6 +168,17 @@ files always stay in sight.
 resolved. "Reply" and "Resolve" stand at its end. A thread whose line is not among the changes comes after the last of them and
 names its line. Over a line number a sign for a new remark appears, and nothing moves.
 
+A dot in the accent beside a request says that something has come to it since the last look. It opens with "New", and "All changes" stands
+beside it. Without a look before, or without anything new, there is no switch. A look counts after four seconds, a glance does not.
+
+## Pictures
+
+- The old one is on the left of the curtain, the new one on the right. The line and its grip are the only accent.
+- Two pictures of the same shape cover each other, whatever their size. Others keep their sizes to each other, in the middle.
+- The ground is a grey chequered pattern: neither a black nor a white sign vanishes on it. Icons grow in whole steps.
+- The curtain glides from the edge to the middle when a picture comes in, once. Then it only follows the hand.
+- A picture that is new or deleted stands alone, with its name for it in the line below.
+
 ## Stacks
 
 - A branch is a thin plate seen at an angle, with a line per commit. In the accent it stands where it should. Amber, dashed and pushed

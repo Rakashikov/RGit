@@ -17,8 +17,12 @@ use rgit_hosting::{Checks, Client, Error, Listed, Project, Request, Service};
 use crate::{
     repository::Repository,
     session::{self, Account},
+    state::{Looked, Version},
     time,
 };
+
+/// So many pull requests of a repository are remembered.
+const LOOKS: usize = 200;
 
 /// Pull requests are read again when they are older than this, in seconds.
 const FRESH: i64 = 120;
@@ -296,6 +300,7 @@ pub struct Requests {
     /// Reading is repeated, the same trouble is told once.
     reported: Option<SharedString>,
     reading: Option<Task<()>>,
+    looks: Vec<Looked>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -321,6 +326,7 @@ impl Requests {
             read_at: 0,
             reported: None,
             reading: None,
+            looks: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -350,6 +356,50 @@ impl Requests {
     pub fn checks(&self, request: &Request) -> Checks {
         let checks = self.checks.get(&request.head);
         checks.copied().unwrap_or(Checks::None)
+    }
+
+    pub fn looks(&self) -> &[Looked] {
+        &self.looks
+    }
+
+    pub fn restore_looks(&mut self, looks: Vec<Looked>) {
+        self.looks = looks;
+    }
+
+    /// The user has looked at this version of a request.
+    pub fn looked_at(&mut self, number: u64, head: &str, cx: &mut Context<Self>) {
+        let ix = self.looks.iter().position(|look| look.number == number);
+        let known = ix.map(|ix| self.looks.remove(ix));
+        let last = Version {
+            head: head.to_owned(),
+            seen_at: time::now(),
+        };
+        let before = known.and_then(|known| {
+            if known.last.head == head {
+                known.before
+            } else {
+                Some(known.last)
+            }
+        });
+        self.looks.push(Looked {
+            number,
+            last,
+            before,
+        });
+        let too_many = self.looks.len().saturating_sub(LOOKS);
+        self.looks.drain(..too_many);
+        cx.notify();
+    }
+
+    pub fn look(&self, number: u64) -> Option<&Looked> {
+        self.looks.iter().find(|look| look.number == number)
+    }
+
+    /// Whether something has come to a request since the user has looked at it.
+    pub fn has_news(&self, request: &Request) -> bool {
+        // Bitbucket only tells the beginning of its name.
+        self.look(request.number)
+            .is_some_and(|look| !look.last.head.starts_with(&request.head))
     }
 
     /// The connected account for this repository.
@@ -410,22 +460,30 @@ impl Requests {
         self.reading = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
-                this.reading = None;
-                match result {
-                    Ok((list, checks)) => {
-                        this.list = list;
-                        this.checks = checks;
-                        this.reported = None;
-                    }
-                    Err(problem) => {
-                        if this.reported.as_ref() != Some(&problem) {
-                            this.reported = Some(problem.clone());
-                            cx.emit(RequestsEvent::Failed(problem));
-                        }
-                    }
-                }
-                cx.notify();
+                this.arrived(result, cx);
             });
         }));
+    }
+
+    pub fn arrived(
+        &mut self,
+        result: Result<(Vec<Request>, HashMap<String, Checks>), SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reading = None;
+        match result {
+            Ok((list, checks)) => {
+                self.list = list;
+                self.checks = checks;
+                self.reported = None;
+            }
+            Err(problem) => {
+                if self.reported.as_ref() != Some(&problem) {
+                    self.reported = Some(problem.clone());
+                    cx.emit(RequestsEvent::Failed(problem));
+                }
+            }
+        }
+        cx.notify();
     }
 }

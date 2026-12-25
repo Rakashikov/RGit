@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     authors::Person,
-    diff::FileView,
+    diff::{FileView, PictureView},
     inbox::Wanted,
     motion::{self, Motion},
     state::{self, ProjectState, WindowPlace},
@@ -91,6 +91,8 @@ pub struct Settings {
     #[serde(alias = "motion", deserialize_with = "motion::read")]
     pub animations: Motion,
     pub split_diff: bool,
+    #[serde(deserialize_with = "state::lenient")]
+    pub picture_view: PictureView,
     /// Lines that differ only in spaces count as the same.
     #[serde(deserialize_with = "state::lenient")]
     pub hides_spaces: bool,
@@ -145,6 +147,7 @@ impl Default for Settings {
         Self {
             animations: Motion::default(),
             split_diff: false,
+            picture_view: PictureView::default(),
             hides_spaces: false,
             separate_changes: false,
             files_in_folders: false,

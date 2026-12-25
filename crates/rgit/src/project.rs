@@ -21,8 +21,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use rgit_core::{
-    Branch, Choice, Comparison, Editor, Error, FileStatus, Head, ObjectId, Operation, Planned,
-    PlannedAction, Sent, Side, Step,
+    Branch, Choice, Comparison, Editor, Error, FileStatus, Head, LineKind, ObjectId, Operation,
+    Planned, PlannedAction, Sent, Side, Since, Step,
 };
 use rgit_hosting::{Merged, Request, RunState, Runs, Stacked};
 
@@ -43,7 +43,7 @@ use crate::{
     doubts,
     effects::{self, Cue},
     explorer::{Explorer, ExplorerEvent},
-    files::{FilePanel, FilesEvent, Showing},
+    files::{FilePanel, FilesEvent, News, Showing},
     history::{self, HistoryEvent, HistoryList, Selection},
     hosting::{self, Requests, RequestsEvent},
     hunt,
@@ -53,7 +53,7 @@ use crate::{
     overview::{Overview, OverviewEvent},
     push,
     rail::{Screen, rail},
-    repository::{Repository, RepositoryEvent},
+    repository::{CONTEXT_LINES, Repository, RepositoryEvent},
     runs::{RunsEvent, RunsView, watch::Watch},
     search::{self, Mode, Search},
     services,
@@ -72,6 +72,8 @@ use crate::{
     worktrees,
 };
 
+/// A pull request that was on the screen for this long counts as looked at.
+const LOOK: Duration = Duration::from_secs(4);
 /// How often an open repository looks for changes made elsewhere, while its window is in front.
 const LOOK_AROUND: Duration = Duration::from_secs(4);
 /// Commits that are marked because they have changed the same files.
@@ -136,6 +138,8 @@ pub struct Project {
     /// What follows after the branches were pushed.
     sending: Option<Vec<Stacked>>,
     _subscriptions: Vec<Subscription>,
+    /// Until the request on the screen counts as looked at.
+    looking_at: Option<Task<()>>,
     _looking: Task<()>,
 }
 
@@ -145,7 +149,11 @@ impl Project {
         let state = state.unwrap_or_default();
         let scope = state.scope.clone();
         let repository = cx.new(|cx| Repository::new(path, scope, cx));
-        let requests = cx.new(|cx| Requests::new(repository.clone(), cx));
+        let requests = cx.new(|cx| {
+            let mut requests = Requests::new(repository.clone(), cx);
+            requests.restore_looks(state.looks.clone());
+            requests
+        });
         let watch = cx.new(|cx| Watch::new(requests.clone(), cx));
         let runs = cx.new(|cx| RunsView::new(repository.clone(), watch.clone(), window, cx));
         let history = cx.new(|cx| HistoryList::new(repository.clone(), watch.clone(), window, cx));
@@ -390,6 +398,7 @@ impl Project {
             was_on: [false; 2],
             _subscriptions: subscriptions,
             _looking: looking,
+            looking_at: None,
         };
         if shows_summary {
             this.toggle_summary(window, cx);
@@ -420,6 +429,7 @@ impl Project {
             } else {
                 self.awaited_stack.clone()
             },
+            looks: self.requests.read(cx).looks().to_vec(),
             ..ProjectState::default()
         };
         self.files.read(cx).keep_in(&mut state, cx);
@@ -1905,6 +1915,7 @@ impl Project {
             .account(cx)
             .map(|account| (project.clone(), account));
         let checks = requests.checks(&request);
+        let look = requests.look(request.number).cloned();
         let into = self.remote_branch(&request.into, cx);
         let refs = self.repository.read(cx).refs();
         let into = refs.and_then(|refs| {
@@ -1923,8 +1934,27 @@ impl Project {
                     let Some(head) = repo.commit_named(&head) else {
                         return Ok(None);
                     };
-                    let base = repo.merge_base(into, head)?;
-                    Ok(base.map(|base| (base, head)))
+                    let Some(base) = repo.merge_base(into, head)? else {
+                        return Ok(None);
+                    };
+                    let name = head.to_string();
+                    let before = look.as_ref().and_then(|look| look.before(&name));
+                    let news = before.map(|(version, is_unseen)| {
+                        let seen = repo.commit_named(&version.head);
+                        // All changes can be shown without it.
+                        let since = seen.and_then(|seen| {
+                            let since = repo.since(seen, head, into);
+                            since
+                                .inspect_err(|error| tracing::warn!(%error, "what is new?"))
+                                .ok()
+                        });
+                        let news = News {
+                            seen_at: version.seen_at,
+                            since,
+                        };
+                        (news, is_unseen)
+                    });
+                    Ok(Some((base, head, news)))
                 }
             },
             cx,
@@ -1932,13 +1962,22 @@ impl Project {
         cx.spawn_in(window, async move |this, cx| {
             let found = read.await;
             let _ = this.update_in(cx, |this, window, cx| match found {
-                Ok(Some((base, head))) => {
+                Ok(Some((base, head, news))) => {
+                    let (news, is_unseen) = news.unzip();
+                    let since = news.as_ref().and_then(|news| news.since.as_ref());
+                    let since = since.filter(|since| !since.is_empty);
+                    // The way to a remark may lead to a line that is not new.
+                    let is_only_new =
+                        is_unseen == Some(true) && since.is_some() && this.awaited_remark.is_none();
+                    let news_shown = since.map(Since::comparison);
+                    let number = request.number;
                     if let Some((project, account)) = account {
                         let about = About {
                             project,
                             account,
                             request: request.clone(),
                             comparison: Comparison::Between(base, head),
+                            news: news_shown,
                         };
                         this.discussion.update(cx, |discussion, cx| {
                             discussion.begin(about, cx);
@@ -1951,10 +1990,13 @@ impl Project {
                         base,
                         head,
                         words,
+                        news: news.map(Box::new),
+                        is_only_new,
                     };
                     this.close_page(window, cx);
                     this.leave_stack(cx);
                     this.files.update(cx, |files, cx| files.show(showing, cx));
+                    this.look_at_request(number, head, cx);
                 }
                 _ => window.push_notification(
                     Notification::warning("Fetch first: its commits are not on this computer yet."),
@@ -1965,6 +2007,25 @@ impl Project {
         .detach();
     }
 
+    /// Remembers this version as the one the user knows, once it was on the screen for a moment.
+    fn look_at_request(&mut self, number: u64, version: ObjectId, cx: &mut Context<Self>) {
+        self.looking_at = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOOK).await;
+            let _ = this.update(cx, |this, cx| {
+                let is_there = matches!(
+                    this.files.read(cx).showing(),
+                    Showing::Request { request, head, .. }
+                        if request.number == number && *head == version
+                );
+                if is_there {
+                    this.requests.update(cx, |requests, cx| {
+                        requests.looked_at(number, &version.to_string(), cx);
+                    });
+                }
+            });
+        }));
+    }
+
     /// Asks for the words, and sends them. They come back when the service does not take them.
     pub fn say(&mut self, Say(saying): &Say, window: &mut Window, cx: &mut Context<Self>) {
         let comparison = self.files.read(cx).showing().comparison();
@@ -1973,6 +2034,9 @@ impl Project {
             return;
         };
         let number = about.request.number;
+        if let (Saying::Remark(Some(place)), true) = (saying, discussion.is_news(comparison)) {
+            return self.remark_on_news(place.clone(), about.comparison, window, cx);
+        }
         let (title, verb) = match saying {
             Saying::Approve | Saying::Settle(..) => {
                 if discussion.is_sending() {
@@ -1985,11 +2049,7 @@ impl Project {
                 "Request changes",
             ),
             Saying::Remark(None) => (format!("Comment on #{number}"), "Comment"),
-            Saying::Remark(Some(place)) => {
-                let name = place.path.rsplit('/').next().unwrap_or(&place.path);
-                let line = place.new.or(place.old).unwrap_or_default();
-                (format!("Comment on line {line} of {name}"), "Comment")
-            }
+            Saying::Remark(Some(place)) => (title_of(place), "Comment"),
             Saying::Answer(id) => {
                 let thread = discussion.thread(id);
                 let last = thread.and_then(|thread| thread.remarks.last());
@@ -1998,6 +2058,52 @@ impl Project {
             }
         };
         self.ask_for_words(title, verb, saying.clone(), None, window, cx);
+    }
+
+    /// The service wants to know the line by its place among all changes of the request.
+    fn remark_on_news(
+        &mut self,
+        place: rgit_hosting::Place,
+        comparison: Comparison,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let meant = self.discussion.read(cx).subject();
+        let read = self.repository.read(cx).read(
+            move |repo| {
+                let changes = repo.changes(comparison)?;
+                let Some(file) = changes.into_iter().find(|file| file.path == place.path) else {
+                    return Ok(None);
+                };
+                let from = file.from;
+                let diff = repo.diff(comparison, &file.path, from.as_deref(), CONTEXT_LINES)?;
+                let mut lines = diff.hunks.iter().flat_map(|hunk| &hunk.lines);
+                let line = lines.find(|line| line.new.is_some() && line.new == place.new);
+                Ok(line.map(|line| rgit_hosting::Place {
+                    old: line.old.filter(|_| line.kind != LineKind::Added),
+                    from,
+                    ..place
+                }))
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let found = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.discussion.read(cx).subject() != meant {
+                    return;
+                }
+                let Ok(Some(place)) = found else {
+                    let note = "This line is as it was before the request, so nobody can comment \
+                                on it there.";
+                    return window.push_notification(Notification::warning(note), cx);
+                };
+                let title = title_of(&place);
+                let saying = Saying::Remark(Some(place));
+                this.ask_for_words(title, "Comment", saying, None, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn ask_for_words(
@@ -3352,4 +3458,11 @@ pub fn open_page(page: &str, cx: &App) {
     if page.starts_with("https://") || page.starts_with("http://") {
         cx.open_url(page);
     }
+}
+
+/// Above the words about a line.
+fn title_of(place: &rgit_hosting::Place) -> String {
+    let name = place.path.rsplit('/').next().unwrap_or(&place.path);
+    let line = place.new.or(place.old).unwrap_or_default();
+    format!("Comment on line {line} of {name}")
 }

@@ -63,10 +63,13 @@ const FLASH: Duration = Duration::from_millis(620);
 const ENTERING: usize = 34;
 
 mod links;
+mod picture;
 mod story;
 mod talk;
 
 use links::{Code, Links};
+pub use picture::PictureView;
+use picture::{Curtain, Pictures};
 use story::Story;
 use talk::{Talk, Threads};
 
@@ -106,6 +109,7 @@ pub struct DiffView {
     /// Lines of the whole file that its commit has written.
     added: Rc<HashSet<u32>>,
     links: Links,
+    curtain: Curtain,
     discussion: Option<Entity<Discussion>>,
     discussing: Option<Subscription>,
     /// A thread to go to once its file is there.
@@ -157,6 +161,8 @@ enum Content {
     Empty,
     Text(Rc<Text>),
     Picture(Arc<Image>, u64),
+    /// Before and after a change.
+    Pictures(Rc<Pictures>),
     /// Why there is nothing to see, and how big it is.
     Note(SharedString, u64),
     Diff(Rc<Prepared>),
@@ -481,6 +487,7 @@ impl DiffView {
             hides_spaces: session::settings(cx).hides_spaces,
             added: Rc::default(),
             links: Links::default(),
+            curtain: Curtain::default(),
             discussion: None,
             discussing: None,
             wanted: None,
@@ -622,7 +629,7 @@ impl DiffView {
     fn read(&mut self, cx: &mut Context<Self>) {
         self.is_waiting = false;
         let Some(target) = self.target.clone() else {
-            self.content = Content::Empty;
+            self.put(Content::Empty, cx);
             self.drawn = None;
             self.shown = None;
             self.reading = None;
@@ -635,6 +642,9 @@ impl DiffView {
             Comparison::Commit(id) | Comparison::Between(_, id) => Some(id),
         };
         let path = target.path.clone();
+        if view == FileView::Diff && picture_format(&path).is_some() {
+            return self.read_pictures(target, cx);
+        }
         if let (FileView::Diff, Comparison::Commit(id)) = (view, target.comparison)
             && let Some(content) = self.repository.read(cx).content(id)
             && let Some(diff) = content.diff(&path)
@@ -699,6 +709,40 @@ impl DiffView {
                 this.arrived(result, &path, view, cx);
             });
         }));
+    }
+
+    /// Reads both versions of a picture.
+    fn read_pictures(&mut self, target: Target, cx: &mut Context<Self>) {
+        let renderer = cx.svg_renderer();
+        let path = target.path.clone();
+        let read = self.repository.read(cx).read(
+            move |repo| {
+                let (path, from) = (&*target.path, target.from.as_deref());
+                let sides = repo.picture(target.comparison, path, from)?;
+                Ok(match Pictures::new(sides, path, from, &renderer) {
+                    Some(pictures) => Read::Pictures(pictures),
+                    None => Read::Diff(repo.diff(target.comparison, path, from, CONTEXT_LINES)?),
+                })
+            },
+            cx,
+        );
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reading = None;
+                this.arrived(result, &path, FileView::Diff, cx);
+            });
+        }));
+    }
+
+    /// Changes what is on the screen. A picture that was unpacked takes much memory.
+    fn put(&mut self, content: Content, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.content, content);
+        if let Content::Pictures(pictures) = old {
+            for picture in pictures.drawn() {
+                cx.drop_image(picture, None);
+            }
+        }
     }
 
     /// The repository has read ahead, and maybe what is waited for.
@@ -785,8 +829,22 @@ impl DiffView {
             self.look_at_wanted();
             return cx.notify();
         }
+        if let Ok(Read::Pictures(new)) = &result
+            && self.drawn.as_deref() == Some(path)
+            && matches!(&self.content, Content::Pictures(old) if old.is_same(new))
+        {
+            return cx.notify();
+        }
         self.forget_links();
-        self.content = match result {
+        let content = match result {
+            Ok(Read::Pictures(pictures)) => {
+                self.marked = None;
+                if self.drawn.as_deref() != Some(path) || !self.compares_pictures() {
+                    self.curtain.begin(motion::is_on(cx));
+                }
+                self.drawn = Some(path.to_owned());
+                Content::Pictures(Rc::new(pictures))
+            }
             Ok(Read::Diff(diff)) => {
                 self.marked = None;
                 self.drawn = Some(path.to_owned());
@@ -806,6 +864,7 @@ impl DiffView {
                 Content::Empty
             }
         };
+        self.put(content, cx);
         if self.is_browsing {
             self.find_added(cx);
         }
@@ -1738,6 +1797,7 @@ impl DiffView {
                     )
                     .into_any_element()
             }
+            Content::Pictures(pictures) => self.render_pictures(&pictures.clone(), cx),
             Content::Text(text) if text.lines.is_empty() => note("This file is empty".into()),
             Content::Text(text) => {
                 let text = text.clone();
@@ -1843,6 +1903,7 @@ impl DiffView {
 enum Read {
     Content(FileContent),
     Diff(FileDiff),
+    Pictures(Pictures),
     Blame(Vec<BlameLine>),
     History(Vec<FileVersion>),
     Story(rgit_core::Story),
@@ -1993,6 +2054,7 @@ impl Render for DiffView {
             }
         }
         self.move_links(window, cx);
+        self.curtain.go_on(window);
         let is_split = match &self.content {
             Content::Diff(prepared) if prepared.is_split => {
                 self.aside.set_text(prepared.length(window, cx));

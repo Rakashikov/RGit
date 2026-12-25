@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path};
 use gix::{ObjectId, bstr::ByteSlice as _, objs::tree::EntryKind};
 
 use crate::{
-    FileVersion, GitCommand, Repo, Result,
+    Comparison, FileVersion, GitCommand, Repo, Result,
     diff::{MAX_FILE, display, is_binary},
     error::read,
     large::Pointer,
@@ -158,6 +158,23 @@ pub struct FileContent {
     pub body: FileBody,
 }
 
+impl FileContent {
+    fn missing() -> Self {
+        Self {
+            size: 0,
+            is_large: false,
+            body: FileBody::Missing,
+        }
+    }
+}
+
+/// A file before a change and after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwoSides {
+    pub old: FileContent,
+    pub new: FileContent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileBody {
     Text(Vec<Box<str>>),
@@ -193,11 +210,7 @@ impl Repo {
     pub fn file(&self, path: &str, at: ObjectId, is_picture: bool) -> Result<FileContent> {
         let repo = self.gix();
         let Some((id, kind)) = find(&repo, path, at)? else {
-            return Ok(FileContent {
-                size: 0,
-                is_large: false,
-                body: FileBody::Missing,
-            });
+            return Ok(FileContent::missing());
         };
         if kind == NodeKind::Module {
             return Ok(FileContent {
@@ -215,7 +228,74 @@ impl Repo {
             });
         }
         let mut object = repo.find_object(id).map_err(read)?;
-        let mut data = std::mem::take(&mut object.data);
+        Ok(self.content_of(std::mem::take(&mut object.data), kind, is_picture))
+    }
+
+    /// Both versions of a picture in a comparison. `from` is its old name, when it had another.
+    pub fn picture(
+        &self,
+        comparison: Comparison,
+        path: &str,
+        from: Option<&str>,
+    ) -> Result<TwoSides> {
+        let was = from.unwrap_or(path);
+        let (old, new) = match comparison {
+            Comparison::Working => {
+                let head = self.gix().head_id().ok().map(gix::Id::detach);
+                (head, self.file_on_disk(path)?)
+            }
+            Comparison::Between(from, to) => (Some(from), self.file(path, to, true)?),
+            Comparison::Commit(id) => {
+                let new = self.file(path, id, true)?;
+                if let (FileBody::Missing, Some(Comparison::Commit(id))) =
+                    (&new.body, self.stashed_files(comparison))
+                {
+                    let new = self.file(path, id, true)?;
+                    if new.body != FileBody::Missing {
+                        return Ok(TwoSides {
+                            old: FileContent::missing(),
+                            new,
+                        });
+                    }
+                }
+                let repo = self.gix();
+                let commit = repo.find_commit(id).map_err(read)?;
+                let parent = commit.parent_ids().next().map(gix::Id::detach);
+                (parent, new)
+            }
+        };
+        let old = match old {
+            Some(at) => self.file(was, at, true)?,
+            None => FileContent::missing(),
+        };
+        Ok(TwoSides { old, new })
+    }
+
+    fn file_on_disk(&self, path: &str) -> Result<FileContent> {
+        let file = self.root().join(path);
+        let about = match std::fs::symlink_metadata(&file) {
+            Ok(about) if about.is_file() => about,
+            // A folder in its place, or a link: there is no picture any more.
+            Ok(_) => return Ok(FileContent::missing()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileContent::missing());
+            }
+            Err(error) => return Err(read(error)),
+        };
+        if about.len() > MAX_PICTURE {
+            return Ok(FileContent {
+                size: about.len(),
+                is_large: false,
+                body: FileBody::TooBig,
+            });
+        }
+        let data = std::fs::read(&file).map_err(read)?;
+        Ok(self.content_of(data, NodeKind::File, true))
+    }
+
+    /// What is in a file. Of what stands for a file in Git LFS, that file.
+    fn content_of(&self, mut data: Vec<u8>, kind: NodeKind, is_picture: bool) -> FileContent {
+        let size = data.len() as u64;
         let pointer = Pointer::may_be(size)
             .then(|| Pointer::parse(&data))
             .flatten();
@@ -225,7 +305,7 @@ impl Repo {
             match self.large_file(pointer, limit) {
                 Some(content) => data = content,
                 None => {
-                    return Ok(FileContent {
+                    return FileContent {
                         size,
                         is_large: true,
                         body: if size > limit {
@@ -233,7 +313,7 @@ impl Repo {
                         } else {
                             FileBody::NotHere
                         },
-                    });
+                    };
                 }
             }
         }
@@ -247,11 +327,11 @@ impl Repo {
             let lines = lines.map(|line| display(line.strip_suffix(b"\n").unwrap_or(line)));
             FileBody::Text(lines.collect())
         };
-        Ok(FileContent {
+        FileContent {
             size,
             is_large: pointer.is_some(),
             body,
-        })
+        }
     }
 
     /// How big files are, in bytes.
@@ -336,8 +416,8 @@ impl Repo {
 }
 
 fn find(repo: &gix::Repository, path: &str, at: ObjectId) -> Result<Option<(ObjectId, NodeKind)>> {
-    let commit = repo.find_commit(at).map_err(read)?;
-    let tree = commit.tree().map_err(read)?;
+    let object = repo.find_object(at).map_err(read)?;
+    let tree = object.peel_to_tree().map_err(read)?;
     // Not as a path of this computer: names are bytes, whatever is in them.
     let names = path.split('/').map(str::as_bytes);
     let entry = tree.lookup_entry(names).map_err(read)?;

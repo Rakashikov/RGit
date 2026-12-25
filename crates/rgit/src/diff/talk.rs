@@ -40,12 +40,25 @@ enum Part {
 }
 
 /// The threads of one file.
-pub(super) type Threads = Rc<[Thread]>;
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Threads {
+    list: Rc<[Thread]>,
+    /// The old side is not that of the request, so only the new lines are the same.
+    is_news: bool,
+}
+
+impl std::ops::Deref for Threads {
+    type Target = [Thread];
+
+    fn deref(&self) -> &[Thread] {
+        &self.list
+    }
+}
 
 /// Puts every thread below the row with its line. Those whose lines are not shown come last.
 pub(super) fn weave(
     rows: Vec<Row>,
-    threads: &[Thread],
+    threads: &Threads,
     line: impl Fn(&Cell) -> Option<Line>,
 ) -> Vec<Row> {
     if threads.is_empty() {
@@ -63,7 +76,10 @@ pub(super) fn weave(
         woven.push(row);
         left.retain(|thread| {
             let place = threads[*thread].place.as_ref();
-            let is_here = place.is_some_and(|place| lines.iter().any(|line| is_at(line, place)));
+            let is_here = place.is_some_and(|place| {
+                (!threads.is_news || place.new.is_some())
+                    && lines.iter().any(|line| is_at(line, place))
+            });
             if is_here {
                 woven.extend(told(*thread, &threads[*thread], false).map(Row::Talk));
             }
@@ -149,21 +165,21 @@ impl DiffView {
 
     /// The remarks on one file.
     pub(super) fn threads(&self, target: Option<&Target>, cx: &App) -> Threads {
-        let review = self
-            .discussion
-            .as_ref()
-            .zip(target)
-            .and_then(|(discussion, target)| {
-                Some((discussion.read(cx).review(target.comparison)?, target))
-            });
-        let Some((review, target)) = review else {
+        let Some((discussion, target)) = self.discussion.as_ref().zip(target) else {
+            return Threads::default();
+        };
+        let discussion = discussion.read(cx);
+        let Some(review) = discussion.review(target.comparison) else {
             return Threads::default();
         };
         let threads = review.threads.iter().filter(|thread| {
             let place = thread.place.as_ref();
             place.is_some_and(|place| place.path == target.path)
         });
-        threads.cloned().collect()
+        Threads {
+            list: threads.cloned().collect(),
+            is_news: discussion.is_news(target.comparison),
+        }
     }
 
     /// The remarks have changed. The lines on the screen stay where they are.
@@ -232,7 +248,14 @@ impl DiffView {
     /// The step that begins a remark on this line.
     pub(super) fn remark_on(&self, line: Option<&Line>, cx: &App) -> Option<Say> {
         let target = self.shown.as_ref().filter(|_| self.is_discussed(cx))?;
-        Some(Say(Saying::Remark(Some(place(target, line?)))))
+        let mut place = place(target, line?);
+        let discussion = self.discussion.as_ref()?.read(cx);
+        if discussion.is_news(target.comparison) {
+            // The line may have another number in the old file of the request, or not be there.
+            place.old = None;
+            place.new?;
+        }
+        Some(Say(Saying::Remark(Some(place))))
     }
 
     /// The same for the row under the mouse.

@@ -166,6 +166,8 @@ struct Name {
     stash: Option<usize>,
     /// Its number, and how its checks went.
     request: Option<(u64, Checks)>,
+    /// Something has come to it since the user has looked at it.
+    has_news: bool,
     upstream: Upstream,
     /// The files a merge into the current branch would stop at.
     clashes: usize,
@@ -455,6 +457,7 @@ impl Sidebar {
                     is_nested: false,
                     stash: None,
                     request: Some((request.number, requests.checks(request))),
+                    has_news: requests.has_news(request),
                     upstream: Upstream::Same,
                     // It goes into a branch of its own, not into the current one.
                     clashes: 0,
@@ -490,6 +493,7 @@ impl Sidebar {
                 is_nested: false,
                 stash: None,
                 request: None,
+                has_news: false,
                 upstream: Upstream::Same,
                 clashes: 0,
                 folder: None,
@@ -878,6 +882,24 @@ impl Sidebar {
                     .when(is_unsent, |row| row.child(note("↑".into()))),
                 None => row,
             })
+            .when_some(request.filter(|_| name.has_news), |row, (number, _)| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("news {number}")))
+                        .test_support()
+                        .flex_none()
+                        .p_1()
+                        .child(
+                            div()
+                                .size(theme::STACK_DOT * 1.5)
+                                .rounded_full()
+                                .bg(colors.link),
+                        )
+                        .tooltip(|window, cx| {
+                            Tooltip::new("New since you looked at it").build(window, cx)
+                        }),
+                )
+            })
             .when_some(request, |row, (number, _)| {
                 row.child(
                     div()
@@ -987,6 +1009,7 @@ fn names(section: Section, repository: &Repository) -> Vec<Name> {
         is_nested: false,
         stash: None,
         request: None,
+        has_news: false,
         upstream: Upstream::Same,
         clashes: repository.clashes(id).len(),
         folder: None,

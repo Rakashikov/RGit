@@ -88,13 +88,18 @@ impl Repo {
             .env(
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                 repo.objects.store_ref().path().to_string_lossy(),
-            )
-            // Nobody has asked, so nothing is loaded for it.
-            .env("GIT_NO_LAZY_FETCH", "1");
+            );
+        self.unasked(command)
+    }
+
+    /// For a merge that nobody has asked for.
+    pub(crate) fn unasked(&self, command: GitCommand) -> GitCommand {
+        // Nothing is loaded for it.
+        let command = command.env("GIT_NO_LAZY_FETCH", "1");
         // A tool of the user that merges files may do anything, and here it would run unasked.
         // Without the attributes nothing leads to it.
         if self.has_merge_tools() {
-            let nothing = ObjectId::empty_tree(repo.object_hash());
+            let nothing = ObjectId::empty_tree(self.gix().object_hash());
             command.env("GIT_ATTR_SOURCE", nothing.to_string())
         } else {
             command

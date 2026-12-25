@@ -5,8 +5,8 @@
 use std::{borrow::Cow, cell::RefCell, ops::Range, sync::Arc};
 
 use gpui_kit::{
-    Anchor, App, Background, Bounds, DisplayId, FontFeatures, Hsla, Pixels, SharedString, TextRun,
-    Window, WindowBounds,
+    Anchor, App, Background, Bounds, DisplayId, FontFeatures, Hsla, Pixels, SharedString, Size,
+    TextRun, Window, WindowBounds,
     component::{ActiveTheme as _, Theme, ThemeMode},
     font, hsla, pattern_slash, point, px, rgb, rgba, size,
 };
@@ -256,6 +256,16 @@ pub const LINE_NUMBER_WIDTH: Pixels = px(44.);
 pub const SIGN_WIDTH: Pixels = px(20.);
 /// A remark between the lines.
 pub const TALK_WIDTH: Pixels = px(660.);
+/// The line between two versions of a picture, and what it is moved by.
+pub const CURTAIN_WIDTH: Pixels = px(2.);
+pub const CURTAIN_GRIP: Size<Pixels> = Size {
+    width: px(8.),
+    height: px(36.),
+};
+/// Smaller pictures grow to about this many pixels.
+pub const SMALL_PICTURE: f32 = 256.;
+/// What transparent places of a picture show.
+pub const PICTURE_SQUARE: f32 = 8.;
 /// Free space behind the longest line.
 pub const CODE_END: Pixels = px(16.);
 /// The place of the bar that scrolls code to the side.
@@ -280,6 +290,8 @@ pub const FILES_RANGE: Range<Pixels> = px(220.)..px(620.);
 
 const TEXT: u32 = 0xeceff4;
 const TEXT_DIM: u32 = 0x939aa8;
+const PICTURE_BACK: u32 = 0x5b616d;
+const PICTURE_SQUARES: u32 = 0x696f7c;
 const LINE: u32 = 0xdfe8ff17;
 const LINE_STRONG: u32 = 0xdfe8ff2b;
 const TRANSPARENT: u32 = 0x0000_0000;
@@ -557,6 +569,15 @@ pub fn light(part: f32) -> Hsla {
 /// The grid on the background.
 pub fn dot() -> Hsla {
     rgba(LINE).into()
+}
+
+/// Behind a picture. Neither black nor white ones may vanish on it.
+pub fn picture_back() -> Hsla {
+    rgb(PICTURE_BACK).into()
+}
+
+pub fn picture_square() -> Hsla {
+    rgb(PICTURE_SQUARES).into()
 }
 
 /// Around the selected commit, and everything else that says "here".

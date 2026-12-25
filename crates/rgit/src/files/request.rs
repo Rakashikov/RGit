@@ -13,10 +13,10 @@ use gpui_kit::{
 };
 use rgit_hosting::{Checks, Client, Place, Request, Review, Runs, Thread};
 
-use super::{FilePanel, FilesEvent};
+use super::{FilePanel, FilesEvent, News, Showing};
 use crate::{
     actions::{OnRequest, OpenPage, Page, RequestStep, Say, Saying, ShowRunsOf},
-    controls,
+    controls::{self, OnPick},
     discussion::Discussion,
     theme, time,
 };
@@ -106,6 +106,76 @@ impl FilePanel {
                             })
                     })),
             )
+    }
+
+    /// What is new since the last look, and the way between that and everything.
+    pub(super) fn render_news(
+        &self,
+        news: &News,
+        into: &str,
+        is_only_new: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let when = time::ago(news.seen_at);
+        let row = h_flex()
+            .pt_1()
+            .flex_wrap()
+            .gap_x_3()
+            .gap_y_1()
+            .text_size(theme::SMALL_TEXT)
+            .text_color(cx.theme().muted_foreground);
+        let Some(since) = &news.since else {
+            let text = format!(
+                "New commits since you looked {when}. That version is not on this computer any \
+                 more, so all changes are shown."
+            );
+            return row.child(text);
+        };
+        let what = match since.commits {
+            None => "Written anew".to_owned(),
+            Some(1) => "1 commit".to_owned(),
+            Some(count) => format!("{count} commits"),
+        };
+        if since.is_empty {
+            return row.child(format!(
+                "{what} since you looked {when}, but no new changes"
+            ));
+        }
+        let choice = |label: &'static str, only_new| -> (SharedString, bool, OnPick) {
+            let pick = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                this.show_only_new(only_new, cx);
+            });
+            (label.into(), is_only_new == only_new, Box::new(pick))
+        };
+        row.child(controls::segments(
+            [choice("All changes", false), choice("New", true)],
+            cx,
+        ))
+        .child(
+            div()
+                .id("since when")
+                .child(format!("{what} since {when}"))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(format!("You looked at it {when}")).build(window, cx)
+                }),
+        )
+        .when(since.is_mixed && is_only_new, |row| {
+            let text = format!("Changes from {into} are among them: both changed the same lines");
+            row.child(div().text_color(cx.theme().warning).child(text))
+        })
+    }
+
+    /// Shows only what is new in the request, or everything. The file stays, if it is in both.
+    fn show_only_new(&mut self, only_new: bool, cx: &mut Context<Self>) {
+        let mut showing = self.showing.clone();
+        let Showing::Request { is_only_new, .. } = &mut showing else {
+            return;
+        };
+        *is_only_new = only_new;
+        if let Some(path) = self.selected.clone() {
+            self.restored = Some((showing.clone(), path));
+        }
+        self.show(showing, cx);
     }
 
     /// The buttons that answer the request. Only for somebody who has signed in.

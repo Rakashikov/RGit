@@ -33,7 +33,7 @@ use gpui_kit::{
 };
 use rgit_core::{
     Change, Comparison, Counts, Details, FileChange, FileStatus, ObjectId, Operation, Overlap,
-    Progress, Repo, Side,
+    Progress, Repo, Side, Since,
 };
 use rgit_hosting::{Checks, Request};
 
@@ -144,13 +144,38 @@ pub enum Showing {
         head: ObjectId,
         /// What its service calls it, and the service.
         words: (&'static str, &'static str),
+        news: Option<Box<News>>,
+        /// Only what came after the last look is shown.
+        is_only_new: bool,
     },
     /// What a branch of a stack adds to the one below it.
     Branch(Box<Added>),
 }
 
+/// What has come to a pull request since the user has looked at it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct News {
+    pub seen_at: i64,
+    /// `None` when the version of that time is not on this computer any more.
+    pub since: Option<Since>,
+}
+
 impl Showing {
+    fn since(&self) -> Option<&Since> {
+        match self {
+            Self::Request {
+                news: Some(news),
+                is_only_new: true,
+                ..
+            } => news.since.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn comparison(&self) -> Comparison {
+        if let Some(since) = self.since() {
+            return since.comparison();
+        }
         match self {
             Self::Working => Comparison::Working,
             Self::Commit(id) => Comparison::Commit(*id),
@@ -1626,10 +1651,15 @@ impl FilePanel {
                     request,
                     checks,
                     words,
+                    news,
+                    is_only_new,
                     ..
                 },
                 _,
-            ) => self.render_request(request, *checks, *words, cx),
+            ) => self.render_request(request, *checks, *words, cx).children(
+                news.as_ref()
+                    .map(|news| self.render_news(news, &request.into, *is_only_new, cx)),
+            ),
             (Showing::Branch(added), _) => self.render_branch(added, cx),
             (_, Some(details)) => {
                 let id = details.id;

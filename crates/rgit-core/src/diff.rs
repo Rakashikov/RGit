@@ -220,7 +220,7 @@ impl Repo {
     }
 
     /// Git keeps the new files of a stash in a commit of their own.
-    fn stashed_files(&self, comparison: Comparison) -> Option<Comparison> {
+    pub(crate) fn stashed_files(&self, comparison: Comparison) -> Option<Comparison> {
         let Comparison::Commit(id) = comparison else {
             return None;
         };

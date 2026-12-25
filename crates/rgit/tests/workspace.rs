@@ -7,6 +7,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -3185,6 +3186,7 @@ async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
         },
         request: request.clone(),
         comparison: Comparison::Between(base, head),
+        news: None,
     };
     let discussion = cx.update(|cx| f.project(cx).discussion().clone());
     let files = cx.update(|cx| f.project(cx).files().clone());
@@ -3196,6 +3198,8 @@ async fn remarks_stand_between_the_lines_of_a_request(cx: &mut TestAppContext) {
             base,
             head,
             words: ("pull request", "GitHub"),
+            news: None,
+            is_only_new: false,
         };
         files.update(cx, |files, cx| files.show(showing, cx));
     });
@@ -3584,6 +3588,14 @@ fn nowhere() -> Account {
     }
 }
 
+/// A server that ends every call at once. A port where nobody listens takes seconds to say so.
+fn hangs_up() -> String {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.incoming().for_each(drop));
+    host
+}
+
 fn matter(number: u64, role: Role) -> Matter {
     Matter {
         project: rgit_hosting::Project {
@@ -3864,4 +3876,232 @@ async fn an_open_stack_is_there_again_after_a_restart(cx: &mut TestAppContext) {
     f.dispatch(actions::OpenStack("two".into()), cx);
     let f = f.restart(&file, cx).await;
     assert_eq!(on_stack(&f, cx).unwrap().0, "two");
+}
+
+/// The request goes from `work` into `main`, and both are on the server as they are here.
+#[gpui_kit::test]
+async fn a_request_shows_what_is_new_since_the_last_look(cx: &mut TestAppContext) {
+    let dir = repository();
+    let at = dir.path().to_owned();
+    let save = |name: &str, text: &str| {
+        std::fs::write(at.join(name), text).unwrap();
+        git(&at, ["add", "."]);
+        git(&at, ["commit", "-m", name]);
+    };
+    let send = || {
+        for name in ["main", "work"] {
+            let there = format!("refs/remotes/origin/{name}");
+            git(&at, ["update-ref", &there, name]);
+        }
+    };
+    let host = hangs_up();
+    let address = format!("https://{host}/ada/engine.git");
+    git(&at, ["remote", "add", "origin", &address]);
+    git(&at, ["checkout", "-b", "work"]);
+    save("a.txt", "one\ntwo\n");
+    send();
+    let file = dir.path().join(".git/session.json");
+    let f = Fixture::open_saving(dir, Some(file.clone()), cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            session.accounts.push(Account { host, ..nowhere() });
+        });
+    });
+    cx.run_until_parked();
+
+    let list = |f: &Fixture, cx: &mut TestAppContext| {
+        let request = Request {
+            number: 7,
+            title: "Lines".into(),
+            author: "bob".into(),
+            from: "work".into(),
+            into: "main".into(),
+            head: f.git(["rev-parse", "work"]),
+            page: String::new(),
+            is_draft: false,
+        };
+        cx.update(|cx| {
+            let repository = f.project(cx).repository().clone();
+            repository.update(cx, |repository, cx| repository.refresh(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let requests = f.project(cx).requests().clone();
+            requests.update(cx, |requests, cx| {
+                requests.arrived(Ok((vec![request], HashMap::new())), cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    let open = |f: &Fixture, cx: &mut TestAppContext| {
+        f.dispatch(actions::OnRequest(7, actions::RequestStep::Show), cx);
+        cx.run_until_parked();
+    };
+    let names = |f: &Fixture, cx: &mut TestAppContext| -> Vec<String> {
+        cx.update(|cx| {
+            let files = f.project(cx).files().read(cx);
+            files.rows().iter().map(|row| row.path.clone()).collect()
+        })
+    };
+    let has = |f: &Fixture, id: &'static str, cx: &mut TestAppContext| {
+        let mut found = false;
+        f.in_window(cx, |window, _| found = window.try_find(id).is_some());
+        found
+    };
+    list(&f, cx);
+    open(&f, cx);
+    assert_eq!(names(&f, cx), ["a.txt"]);
+    assert!(!has(&f, "New", cx), "nothing to compare with yet");
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+
+    // The author goes on, and takes over what is new in the target.
+    save("b.txt", "new");
+    git(&at, ["checkout", "main"]);
+    save("theirs.txt", "not of the request");
+    git(&at, ["checkout", "work"]);
+    git(&at, ["merge", "--no-edit", "main"]);
+    send();
+    list(&f, cx);
+    assert!(has(&f, "news 7", cx));
+    open(&f, cx);
+    assert_eq!(names(&f, cx), ["b.txt"]);
+    f.in_window(cx, |window, cx| window.click("All changes", cx));
+    cx.run_until_parked();
+    assert_eq!(names(&f, cx), ["a.txt", "b.txt"]);
+    // The file on the screen stays.
+    f.in_window(cx, |window, cx| window.click("New", cx));
+    cx.run_until_parked();
+    assert_eq!(names(&f, cx), ["b.txt"]);
+
+    // A remark is about the line among all changes.
+    let place = |new| Place {
+        path: "b.txt".into(),
+        from: None,
+        old: None,
+        new: Some(new),
+    };
+    let remark = |line| actions::Say(actions::Saying::Remark(Some(place(line))));
+    for (line, is_there) in [(1, true), (900, false)] {
+        f.dispatch(remark(line), cx);
+        cx.run_until_parked();
+        f.in_window(cx, |window, cx| {
+            assert_eq!(window.has_active_dialog(cx), is_there, "line {line}");
+            if is_there {
+                window.click("cancel", cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    // A glance does not count: the news are still there after a restart.
+    f.dispatch(GoToChanges, cx);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(has(&f, "news 7", cx));
+    let f = f.restart(&file, cx).await;
+    list(&f, cx);
+    assert!(has(&f, "news 7", cx));
+    open(&f, cx);
+    assert_eq!(names(&f, cx), ["b.txt"]);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(!has(&f, "news 7", cx));
+
+    // Now it is known. Everything comes first, and the news can still be seen.
+    f.dispatch(GoToChanges, cx);
+    open(&f, cx);
+    assert_eq!(names(&f, cx), ["a.txt", "b.txt"]);
+    assert!(has(&f, "New", cx));
+
+    // Only rewritten: there is nothing to choose.
+    git(&at, ["commit", "--amend", "-m", "other words"]);
+    send();
+    list(&f, cx);
+    f.dispatch(GoToChanges, cx);
+    open(&f, cx);
+    assert_eq!(names(&f, cx), ["a.txt", "b.txt"]);
+    assert!(!has(&f, "New", cx));
+}
+
+/// A picture of one colour.
+fn bitmap(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let line = (width * 3).next_multiple_of(4);
+    let mut bytes = b"BM".to_vec();
+    for number in [54 + line * height, 0, 54, 40, width, height] {
+        bytes.extend(number.to_le_bytes());
+    }
+    bytes.extend([1, 0, 24, 0]);
+    bytes.extend([0; 24]);
+    for _ in 0..height {
+        let mut row = color.repeat(width as usize);
+        row.resize(line as usize, 0);
+        bytes.extend(row);
+    }
+    bytes
+}
+
+#[gpui_kit::test]
+async fn two_versions_of_a_picture_have_a_curtain_between_them(cx: &mut TestAppContext) {
+    let dir = repository();
+    let at = dir.path().to_owned();
+    let save = |name: &str, bytes: &[u8]| std::fs::write(at.join(name), bytes).unwrap();
+    save("a.bmp", &bitmap(64, 32, [200, 20, 20]));
+    git(&at, ["add", "."]);
+    git(&at, ["commit", "-m", "picture"]);
+    save("a.bmp", &bitmap(128, 64, [20, 20, 200]));
+    save("b.bmp", &bitmap(8, 8, [20, 200, 20]));
+    save("c.bmp", b"BM\0 broken");
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.animations = Motion::Off));
+    f.dispatch(GoToChanges, cx);
+    let select = |name: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let files = f.project(cx).files().clone();
+            files.update(cx, |files, cx| files.select_path(name, cx));
+        });
+        cx.run_until_parked();
+    };
+    let curtain = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let diff = f.project(cx).diff().read(cx);
+            diff.compares_pictures().then(|| diff.curtain())
+        })
+    };
+    select("a.bmp", cx);
+    assert_eq!(curtain(cx), Some(0.5));
+    f.in_window(cx, |window, cx| {
+        let place = window.find("curtain").bounds();
+        let from = place.center();
+        window.drag(from, point(place.right() + px(40.), from.y), cx);
+    });
+    assert_eq!(curtain(cx), Some(1.));
+    // The same picture is read again: the curtain stays where it was put.
+    cx.update(|cx| {
+        let repository = f.project(cx).repository().clone();
+        repository.update(cx, |repository, cx| repository.refresh(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(curtain(cx), Some(1.));
+    f.in_window(cx, |window, cx| window.click("Side by side", cx));
+    f.in_window(cx, |window, cx| {
+        assert!(window.try_find("curtain").is_none());
+        window.click("Curtain", cx);
+    });
+    f.in_window(cx, |window, _| {
+        assert!(window.try_find("curtain").is_some())
+    });
+
+    // A new one has nothing to be compared with, and a broken one breaks nothing.
+    for name in ["b.bmp", "c.bmp"] {
+        select(name, cx);
+        assert_eq!(curtain(cx), None, "{name}");
+        f.in_window(cx, |window, _| {
+            assert!(window.try_find("curtain").is_none());
+        });
+    }
+    // Another picture begins in the middle.
+    select("a.bmp", cx);
+    assert_eq!(curtain(cx), Some(0.5));
 }

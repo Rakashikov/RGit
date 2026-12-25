@@ -42,6 +42,9 @@ installed when you close RGit. You can switch this off in the settings.
 - **Connect your service.** GitHub, GitLab, Bitbucket, Azure DevOps, Codeberg, Gitea, Forgejo, or a server of your own:
   RGit finds out what runs there.
 - **Review pull requests.** Read and write comments between the lines, reply, resolve, approve or request changes, and merge, without a browser.
+- **Only what is new.** A pull request you have looked at before opens with what has come since. What was merged from the target branch,
+  or came with a rebase, does not count.
+- **Pictures before and after.** Both versions in one place with a curtain between them, or side by side.
 - **Browse any commit.** All its files in a tree: search by name, read, compare, blame.
 - **Time machine.** Drag along the history, or press play, and the files change before your eyes.
 - **Search everything.** Any class, function, file or line of text in any commit, with the code around it at once. `UC` finds

@@ -17,6 +17,8 @@ pub struct About {
     pub request: Request,
     /// Its changes on this computer.
     pub comparison: Comparison,
+    /// Only what is new in it since the last look.
+    pub news: Option<Comparison>,
 }
 
 #[derive(Default)]
@@ -81,7 +83,13 @@ impl Discussion {
     /// The request whose changes these are.
     pub fn about(&self, comparison: Comparison) -> Option<&About> {
         let about = self.about.as_ref();
-        about.filter(|about| about.comparison == comparison)
+        about.filter(|about| about.comparison == comparison || about.news == Some(comparison))
+    }
+
+    /// Whether these are only its new changes. Their old lines are not those of the request.
+    pub fn is_news(&self, comparison: Comparison) -> bool {
+        let about = self.about(comparison);
+        about.is_some_and(|about| about.comparison != comparison)
     }
 
     /// Which request it is about.
