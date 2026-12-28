@@ -50,13 +50,14 @@ use crate::{
     effects::{self, Effects},
     hosting,
     inbox::{self, Inbox, InboxEvent, News, Pipelines, Target},
+    intro::Intro,
     logo::logo,
     lost,
     mine::Mine,
     motion, palette,
     project::{Project, open_page},
     rail::Screen,
-    repository::{self, folder_name},
+    repository::{self, Repository, RepositoryEvent, folder_name},
     runs::watch::WatchEvent,
     search::Mode,
     session, settings, snapshots,
@@ -95,6 +96,7 @@ pub struct Workspace {
     /// The mark of the open tab, and the page that comes in under it.
     slider: motion::Slider,
     effects: Entity<Effects>,
+    intro: Entity<Intro>,
     focus: FocusHandle,
     /// Where the window is, when it is not maximized.
     place: WindowPlace,
@@ -107,7 +109,7 @@ pub struct Workspace {
 struct Tab {
     path: PathBuf,
     project: Entity<Project>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Tab {
@@ -150,8 +152,10 @@ impl Workspace {
                     this.look_around(cx);
                 }
             }),
-            cx.observe_window_bounds(window, |this, window, _| {
-                this.place = window.window_bounds().into();
+            cx.observe_window_bounds(window, |this, window, cx| {
+                if let Some(place) = WindowPlace::of(window, cx) {
+                    this.place = place;
+                }
             }),
             // The window can go alone, or with the whole program.
             cx.on_release(|this, cx| this.remember(cx)),
@@ -160,7 +164,10 @@ impl Workspace {
                 session::flush(cx);
                 async {}
             }),
-            cx.observe_keystrokes(|_, _, _, cx| motion::touch(cx)),
+            cx.observe_keystrokes(|this, _, _, cx| {
+                motion::touch(cx);
+                this.intro.update(cx, Intro::skip);
+            }),
             // The panel with the focus has gone, with a page or a dialog: shortcuts would go nowhere.
             cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(project) = this.project().cloned() {
@@ -221,6 +228,7 @@ impl Workspace {
             told: HashMap::new(),
             slider: motion::Slider::default(),
             effects: Effects::install(cx),
+            intro: cx.new(|_| Intro::new()),
             menu_bar: AppMenuBar::new(cx),
             focus,
             place: window.window_bounds().into(),
@@ -237,8 +245,14 @@ impl Workspace {
                 this.tell(news, window, cx);
             }),
         ]);
-        for path in paths {
-            this.open(path, window, cx);
+        // The last one is shown. The others wait until it is there, and come one by one.
+        let mut paths = paths.into_iter().peekable();
+        while let Some(path) = paths.next() {
+            if paths.peek().is_some() {
+                this.open_behind(path, window, cx);
+            } else {
+                this.open(path, window, cx);
+            }
         }
         if this.tabs.is_empty() {
             this.start.update(cx, |start, cx| start.opened(cx));
@@ -262,11 +276,25 @@ impl Workspace {
         this
     }
 
+    /// The window has just opened, and may show it.
+    pub fn introduce(&self, cx: &mut Context<Self>) {
+        self.intro.update(cx, Intro::begin);
+    }
+
+    pub fn intro(&self) -> &Entity<Intro> {
+        &self.intro
+    }
+
     /// The repository on the screen.
     pub fn project(&self) -> Option<&Entity<Project>> {
         self.active
             .and_then(|ix| self.tabs.get(ix))
             .map(|tab| &tab.project)
+    }
+
+    /// All tabs, from left to right.
+    pub fn projects(&self) -> impl Iterator<Item = &Entity<Project>> {
+        self.tabs.iter().map(|tab| &tab.project)
     }
 
     pub fn len(&self) -> usize {
@@ -441,10 +469,40 @@ impl Workspace {
         if let Some(ix) = known {
             return self.activate(Some(ix), window, cx);
         }
-        let project = cx.new(|cx| Project::new(path.clone(), window, cx));
+        self.add(path, false, window, cx);
+        self.activate(Some(self.tabs.len() - 1), window, cx);
+    }
+
+    /// Opens a tab behind the others, which is read later.
+    fn open_behind(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if !self.tabs.iter().any(|tab| tab.is_in(&path, cx)) {
+            self.add(path, true, window, cx);
+        }
+    }
+
+    /// Reads the next tab that nobody has looked at yet, so that it is there at once.
+    fn wake_next(&self, cx: &mut Context<Self>) {
+        let mut tabs = self
+            .tabs
+            .iter()
+            .map(|tab| tab.project.read(cx).repository());
+        if let Some(next) = tabs.find(|one| one.read(cx).is_asleep()).cloned() {
+            next.update(cx, Repository::refresh);
+        }
+    }
+
+    fn add(&mut self, path: PathBuf, is_asleep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let project = cx.new(|cx| Project::new(path.clone(), is_asleep, window, cx));
+        let repository = project.read(cx).repository().clone();
         self.tabs.push(Tab {
             _subscriptions: [
                 cx.observe(&project, |_, _, cx| cx.notify()),
+                cx.subscribe(&repository, |this, _, event, cx| {
+                    if matches!(event, RepositoryEvent::Opened) {
+                        this.wake_next(cx);
+                    }
+                }),
                 cx.subscribe(
                     &project.read(cx).watch().clone(),
                     |this, watch, event, cx| {
@@ -463,7 +521,6 @@ impl Workspace {
             path,
             project,
         });
-        self.activate(Some(self.tabs.len() - 1), window, cx);
     }
 
     fn activate(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,10 +563,8 @@ impl Workspace {
         let projects = self.tabs.iter();
         let projects: Vec<_> = projects.map(|tab| tab.project.read(cx).state(cx)).collect();
         let source = self.start.read(cx).source_to_keep();
-        let sizes = controls::sizes(cx);
         session::note(cx, |session| {
             session.window = Some(self.place);
-            session.panels.extend(sizes);
             session.closed.clone_from(&self.closed);
             if let Some(source) = source {
                 session.source = source;
@@ -1489,7 +1544,9 @@ impl Render for Workspace {
                                 div()
                                     .flex_none()
                                     .size(theme::LOGO_SIZE)
-                                    .child(logo(1., cx.theme().background).size_full()),
+                                    .relative()
+                                    .child(logo(1., cx.theme().background).size_full())
+                                    .child(self.intro.read(cx).target()),
                             )
                             .tooltip("Repositories")
                             .on_click(|_, window, cx| {
@@ -1512,6 +1569,7 @@ impl Render for Workspace {
         )
         .child(self.render_status(cx))
         .child(self.effects.clone())
+        .child(self.intro.clone())
     }
 }
 

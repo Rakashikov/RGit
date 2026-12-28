@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     hash::{BuildHasher as _, Hasher as _, RandomState},
     path::PathBuf,
 };
@@ -57,14 +58,29 @@ impl Repo {
     pub fn forecast(&self, head: ObjectId, others: &[ObjectId]) -> Result<Forecast> {
         let mut forecast = Vec::with_capacity(others.len());
         let mut tried = Vec::new();
-        let repo = self.gix();
+        let mut pairs = String::new();
+        let mut repo = self.gix();
+        repo.object_cache_size_if_unset(16 * 1024 * 1024);
+        // Shared by all of them: most of the history is the same, and is read only once.
+        let cache = repo.commit_graph_if_enabled().map_err(read)?;
+        let mut graph = repo.revision_graph(cache.as_ref());
         for other in others {
-            match repo.merge_base(head, *other).map_err(read)? {
-                // One contains the other: there is nothing to disagree about.
-                Some(base) if base == head || base == *other => forecast.push((*other, Vec::new())),
-                Some(_) => tried.push(*other),
+            let bases = repo.merge_bases_many_with_graph(head, &[*other], &mut graph);
+            match &*bases.map_err(read)? {
                 // Without a common commit Git refuses.
-                None => {}
+                [] => {}
+                // One contains the other: there is nothing to disagree about.
+                [base] if *base == head || *base == *other => forecast.push((*other, Vec::new())),
+                [base] => {
+                    tried.push(*other);
+                    // Git need not look for it again.
+                    let _ = writeln!(pairs, "{base} -- {head} {other}");
+                }
+                // Git first merges these with each other.
+                _ => {
+                    tried.push(*other);
+                    let _ = writeln!(pairs, "{head} {other}");
+                }
             }
         }
         if tried.is_empty() {
@@ -72,7 +88,6 @@ impl Repo {
         }
         // The merged files go to a folder of their own, so that the repository does not grow.
         let trial = Trial::new().map_err(read)?;
-        let pairs: String = tried.iter().map(|id| format!("{head} {id}\n")).collect();
         let command =
             GitCommand::new(["merge-tree", "--stdin", "--name-only", "--no-messages"]).input(pairs);
         let output = self.on_trial(command, &trial).run(&self.root())?;

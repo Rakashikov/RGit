@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+#[cfg(windows)]
+use std::{ffi::OsStr, path::PathBuf, sync::LazyLock};
+
 use crate::{Error, Result, Watch};
 
 /// One call of the user's `git`, as data: it can be shown, compared and logged before it runs.
@@ -73,6 +76,65 @@ fn end(id: u32) {
     let ended = ending.stdout(Stdio::null()).stderr(Stdio::null()).status();
     if let Err(error) = ended {
         tracing::warn!(%error, "could not stop a command");
+    }
+}
+
+/// The user's Git, without a detour.
+#[cfg(not(windows))]
+fn git() -> Command {
+    Command::new("git")
+}
+
+/// The user's Git, without a detour. What stands in the search path on Windows is a small program
+/// that prepares the surroundings and starts the real one. Every start costs time, so RGit does
+/// both itself. Any other Git is started as it is.
+#[cfg(windows)]
+fn git() -> Command {
+    static REAL: LazyLock<Option<RealGit>> =
+        LazyLock::new(|| RealGit::find(&std::env::var_os("PATH")?));
+    let Some(real) = &*REAL else {
+        return Command::new("git");
+    };
+    let mut git = Command::new(&real.program);
+    git.env("PATH", &real.path);
+    for (name, value) in [("MSYSTEM", &*real.system), ("MSYS", "disable_pcon")] {
+        if std::env::var_os(name).is_none() {
+            git.env(name, value);
+        }
+    }
+    git
+}
+
+#[cfg(windows)]
+struct RealGit {
+    program: PathBuf,
+    /// The search path for hooks and helpers.
+    path: OsString,
+    system: String,
+}
+
+#[cfg(windows)]
+impl RealGit {
+    fn find(path: &OsStr) -> Option<Self> {
+        let mut dirs = std::env::split_paths(path);
+        let found = dirs.find(|dir| dir.join("git.exe").is_file())?;
+        let root = found.parent()?;
+        ["mingw64", "clangarm64", "mingw32"]
+            .into_iter()
+            .find_map(|system| {
+                let bin = root.join(system).join("bin");
+                let program = bin.join("git.exe");
+                if !program.is_file() {
+                    return None;
+                }
+                let own = [bin, root.join("usr").join("bin")];
+                let path = std::env::join_paths(own.into_iter().chain(std::env::split_paths(path)));
+                Some(Self {
+                    program,
+                    path: path.ok()?,
+                    system: system.to_uppercase(),
+                })
+            })
     }
 }
 
@@ -369,7 +431,7 @@ impl GitCommand {
 
     fn prepare(&self, dir: &Path, settings: &[&str]) -> Command {
         tracing::debug!(command = %self, "run");
-        let mut git = Command::new("git");
+        let mut git = git();
         git.current_dir(dir)
             .args(settings.iter().flat_map(|setting| ["-c", setting]))
             .args(&self.args)

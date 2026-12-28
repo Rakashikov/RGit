@@ -1373,12 +1373,7 @@ impl Render for Explorer {
                 .min_h_0()
                 .child(
                     controls::columns("explorer", cx)
-                        .child(
-                            resizable_panel()
-                                .size(controls::size("explorer", theme::FILES_WIDTH, cx))
-                                .size_range(theme::FILES_RANGE)
-                                .child(self.render_tree(cx)),
-                        )
+                        .child(controls::panel("explorer", cx).child(self.render_tree(cx)))
                         .child(resizable_panel().child(file)),
                 )
                 .into_any_element()

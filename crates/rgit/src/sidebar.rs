@@ -37,6 +37,7 @@ use crate::{
     clashes, controls,
     files::{header, selected},
     hosting::Requests,
+    loading::{self, Shape},
     motion,
     repository::Repository,
     runs::{self, watch::Watch},
@@ -1443,6 +1444,8 @@ impl Render for Sidebar {
             Some(turning) if turning.since.elapsed() < TURN => window.request_animation_frame(),
             _ => self.turning = None,
         }
+        let repository = self.repository.read(cx);
+        let awaits = repository.opening().filter(|_| repository.refs().is_none());
         v_flex()
             .id("branches")
             .test_support()
@@ -1483,6 +1486,7 @@ impl Render for Sidebar {
                         .size_full()
                         .py_1(),
                     )
+                    .children(awaits.map(|since| loading::rows(Shape::Names, since, window, cx)))
                     .vertical_scrollbar(&self.scroll),
             )
     }

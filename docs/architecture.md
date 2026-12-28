@@ -318,7 +318,7 @@ Split a crate off when a part has its own state and lifecycle, not because a fil
 
 ## Speed
 
-Measured with `just measure` on 2026-12-22: release build, 12 threads, a generated repository with
+Measured with `just measure` on 2026-12-28: release build, 12 threads, a generated repository with
 100,000 commits, 100 branches and one file in the working tree.
 
 | Step | Time | Budget |
@@ -326,6 +326,17 @@ Measured with `just measure` on 2026-12-22: release build, 12 threads, a generat
 | Names | 12–16 ms | 50 ms |
 | First page of the history | 3–4 ms | 50 ms |
 | All 100,000 commits with their graph | 430–450 ms | 1 s |
-| Status | 50–54 ms | depends on the working tree |
+| Status | 65–75 ms | depends on the working tree |
+| Conflicts with 8 branches, in the background | 315 ms | 1 s |
+
+What keeps it fast:
+
+- **One way down.** `Repo::read_history` finds out on the way which commits the servers have. Asking for that first walked through
+  the whole history before the first row was there.
+- **Starting Git is the slow part on Windows**, about 50 ms without any work. `command.rs` starts the real `git.exe` and not the
+  small program in the search path that starts it, which saves 23 ms each time. What `gix` can read needs no start at all.
+- **One graph for all branches.** `Repo::forecast` reads the history once and tells Git where the lines have parted.
+- **The tab on the screen comes first.** After the start the others are `Repository::asleep` until it is there, and then are read one
+  after the other. Whoever opens one of them wakes it at once.
 
 Scrolling is not measured yet. The target is 60 frames per second.

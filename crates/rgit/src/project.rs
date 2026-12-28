@@ -107,8 +107,6 @@ pub struct Project {
     /// A commit in the explorer that has no row in the history, such as one of a hidden branch, and
     /// the commit that was selected then. Another selection ends it.
     apart: Option<(ObjectId, Option<ObjectId>)>,
-    /// The history has folded into the list once.
-    has_appeared: bool,
     /// Its tab is the chosen one.
     is_on_screen: bool,
     terminal: Entity<Terminal>,
@@ -138,6 +136,8 @@ pub struct Project {
     /// The stack of this branch is shown as soon as it is known.
     awaited_stack: Option<String>,
     split: Entity<SplitView>,
+    /// Clicked before the repository was there.
+    postponed: Option<Postponed>,
     /// The page that makes several commits has the place of the graph.
     shows_split: bool,
     /// After so many looks the uncommitted files are copied.
@@ -152,12 +152,31 @@ pub struct Project {
     _looking: Task<()>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Postponed {
+    Fetch,
+    Pull,
+    Push { force: bool, tags: bool },
+}
+
 impl Project {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// With `is_asleep` nothing is read before somebody looks at it, or its turn has come.
+    pub fn new(
+        path: PathBuf,
+        is_asleep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let state = session::session(cx).project(&path).cloned();
         let state = state.unwrap_or_default();
         let scope = state.scope.clone();
-        let repository = cx.new(|cx| Repository::new(path, scope, cx));
+        let repository = cx.new(|cx| {
+            if is_asleep {
+                Repository::asleep(path, scope, cx)
+            } else {
+                Repository::new(path, scope, cx)
+            }
+        });
         let requests = cx.new(|cx| {
             let mut requests = Requests::new(repository.clone(), cx);
             requests.restore_looks(state.looks.clone());
@@ -404,7 +423,6 @@ impl Project {
             shows_runs: false,
             trail: Trail::default(),
             apart: None,
-            has_appeared: false,
             is_on_screen: false,
             terminal,
             terminal_entrance: motion::Entrance::default(),
@@ -420,6 +438,7 @@ impl Project {
             shows_stack: false,
             split,
             shows_split: false,
+            postponed: None,
             // Soon, but not while everything is still being read.
             copy_in: FIRST_COPY,
             awaited_stack,
@@ -600,6 +619,7 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         let note = match event {
+            RepositoryEvent::Opened => return self.catch_up(window, cx),
             RepositoryEvent::ContentRead => {
                 self.explorer.update(cx, Explorer::content_read);
                 return self.diff.update(cx, DiffView::content_read);
@@ -611,16 +631,6 @@ impl Project {
             }
             RepositoryEvent::HistoryReplaced => {
                 self.lead_explorer(cx);
-                if !self.has_appeared {
-                    self.has_appeared = true;
-                    // One read behind another tab is simply there when its turn comes.
-                    if self.is_on_screen && self.screen() == Screen::Git && motion::is_smooth(cx) {
-                        let repository = self.repository.clone();
-                        let overview = cx.new(|cx| Overview::folding(repository, cx));
-                        self.show_overview(overview, window, cx);
-                        cx.notify();
-                    }
-                }
                 let commit = self
                     .history
                     .update(cx, |history, cx| history.change_arrived(cx));
@@ -1128,6 +1138,9 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         let operation = operation.clone();
+        if operation == Operation::Fetch && self.postpone(Postponed::Fetch, cx) {
+            return;
+        }
         let risks = self
             .repository
             .read_with(cx, |repository, cx| repository.risks(operation.clone(), cx));
@@ -1247,6 +1260,9 @@ impl Project {
     }
 
     fn push_as(&mut self, force: bool, tags: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.postpone(Postponed::Push { force, tags }, cx) {
+            return;
+        }
         if !force && let Some(branch) = self.moved_branch(cx) {
             self.show_stack(Some(&branch), window, cx);
             return self.ask_to_send(window, cx);
@@ -1315,7 +1331,50 @@ impl Project {
         push::open(sources, remotes, chosen.unwrap_or(0), window, cx);
     }
 
+    /// What needs the branches and servers waits until they are known, and says so. `false` when
+    /// they are.
+    fn postpone(&mut self, what: Postponed, cx: &mut Context<Self>) -> bool {
+        if self.repository.read(cx).opening().is_none() {
+            return false;
+        }
+        let (kind, words) = match what {
+            Postponed::Fetch => (Kind::Fetch, "Fetching"),
+            Postponed::Pull => (Kind::Pull, "Pulling"),
+            Postponed::Push { .. } => (Kind::Push, "Pushing"),
+        };
+        self.postponed = Some(what);
+        self.repository.update(cx, |repository, cx| {
+            repository.promise(kind, words.into(), cx);
+        });
+        true
+    }
+
+    /// The repository is there: does what was clicked before.
+    fn catch_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(what) = self.postponed.take() else {
+            return;
+        };
+        let repository = self.repository.read(cx);
+        let has_remote = !repository.remotes().is_empty();
+        repository
+            .activity()
+            .clone()
+            .update(cx, |activity, cx| activity.end(activity::End::Quiet, cx));
+        match what {
+            Postponed::Push { force, tags } => self.push_as(force, tags, window, cx),
+            _ if !has_remote => {
+                let note = "This repository has no server yet. Push adds one.";
+                window.push_notification(Notification::info(note), cx);
+            }
+            Postponed::Fetch => self.perform(&Perform(Operation::Fetch), window, cx),
+            Postponed::Pull => self.pull(&Pull, window, cx),
+        }
+    }
+
     pub fn pull(&mut self, _: &Pull, window: &mut Window, cx: &mut Context<Self>) {
+        if self.postpone(Postponed::Pull, cx) {
+            return;
+        }
         if let Some(branch) = self.moved_branch(cx) {
             let note = format!(
                 "The commits of {branch} have moved, and the server has the old ones. Send the \
@@ -3127,10 +3186,13 @@ impl Project {
         let repository = self.repository.read(cx);
         let is_busy = repository.busy().is_some();
         let is_paused = repository.progress().is_some();
-        let has_remote = !repository.remotes().is_empty();
+        // Nobody knows yet: what is clicked now is done as soon as that is known.
+        let is_opening = repository.opening().is_some();
+        let has_remote = is_opening || !repository.remotes().is_empty();
         let head = match repository.refs().map(|refs| &refs.head) {
             Some(Head::Detached { id }) => format!("at {}", id.to_hex_with_len(7)),
             Some(head) => head.branch().unwrap_or_default().to_owned(),
+            None if is_opening => "Opening…".into(),
             None => String::new(),
         };
         let has_shift = controls::has_shift(window);
@@ -3267,7 +3329,12 @@ impl Project {
             )
             .child(
                 tool("stash", "Stash".into(), IconName::Archive)
-                    .disabled(is_busy || is_paused || repository.status().is_clean())
+                    .disabled(
+                        is_busy
+                            || is_paused
+                            || (repository.status().is_clean()
+                                && repository.awaits_status().is_none()),
+                    )
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(StashAll), cx)),
             )
             .child(self.render_undo(window, cx))
@@ -3493,9 +3560,7 @@ impl Render for Project {
             // The branches stay where they are, whatever is beside them.
             controls::columns("columns", cx)
                 .child(
-                    resizable_panel()
-                        .size(controls::size("columns", theme::SIDEBAR_WIDTH, cx))
-                        .size_range(theme::SIDEBAR_RANGE)
+                    controls::panel("columns", cx)
                         .visible(session::settings(cx).look.shows_sidebar)
                         .child(self.sidebar.clone()),
                 )
@@ -3588,14 +3653,11 @@ impl Render for Project {
                     controls::rows("terminal", cx)
                         .child(resizable_panel().child(above))
                         .child(
-                            resizable_panel()
-                                .size(controls::size("terminal", theme::TERMINAL_HEIGHT, cx))
-                                .size_range(theme::TERMINAL_RANGE)
-                                .child(
-                                    self.terminal_entrance
-                                        .page(div().size_full())
-                                        .child(self.terminal.clone()),
-                                ),
+                            controls::panel("terminal", cx).child(
+                                self.terminal_entrance
+                                    .page(div().size_full())
+                                    .child(self.terminal.clone()),
+                            ),
                         ),
                 ),
             ),
@@ -3615,12 +3677,7 @@ impl Project {
             self.diff.clone().into_any_element()
         };
         controls::columns("changes", cx)
-            .child(
-                resizable_panel()
-                    .size(controls::size("changes", theme::FILES_WIDTH, cx))
-                    .size_range(theme::FILES_RANGE)
-                    .child(self.files.clone()),
-            )
+            .child(controls::panel("changes", cx).child(self.files.clone()))
             .child(
                 resizable_panel().child(
                     v_flex()
@@ -3642,22 +3699,11 @@ impl Project {
                     .child(self.stack.clone()),
             )
             .child(
-                resizable_panel()
-                    .size(controls::size("stack", theme::ADDED_WIDTH, cx))
-                    .size_range(theme::ADDED_RANGE)
-                    .child(
-                        controls::rows("stack files", cx)
-                            .child(
-                                resizable_panel()
-                                    .size(controls::size(
-                                        "stack files",
-                                        theme::ADDED_FILES_HEIGHT,
-                                        cx,
-                                    ))
-                                    .child(self.files.clone()),
-                            )
-                            .child(resizable_panel().child(self.diff.clone())),
-                    ),
+                controls::panel("stack", cx).child(
+                    controls::rows("stack files", cx)
+                        .child(controls::panel("stack files", cx).child(self.files.clone()))
+                        .child(resizable_panel().child(self.diff.clone())),
+                ),
             )
             .into_any_element()
     }
@@ -3670,43 +3716,29 @@ impl Project {
         };
         if self.is_wide(cx) {
             return controls::columns("merging", cx)
-                .child(
-                    resizable_panel()
-                        .size(controls::size("merging", theme::FILES_WIDTH, cx))
-                        .size_range(theme::FILES_RANGE)
-                        .child(self.files.clone()),
-                )
+                .child(controls::panel("merging", cx).child(self.files.clone()))
                 .child(resizable_panel().child(file))
                 .into_any_element();
         }
         controls::rows("rows", cx)
             .child(
-                resizable_panel()
-                    .size(controls::size("rows", theme::HISTORY_HEIGHT, cx))
-                    .child(
-                        controls::columns("above", cx)
-                            .child(resizable_panel().child(self.history.clone()))
-                            .child(
-                                resizable_panel()
-                                    .size(controls::size("above", theme::STAGE_WIDTH, cx))
-                                    .size_range(theme::STAGE_RANGE)
-                                    .visible(
-                                        session::settings(cx).look.shows_layers
-                                            && window.viewport_size().width >= theme::LAYERS_FROM,
-                                    )
-                                    .child(self.stage.clone()),
-                            ),
-                    ),
+                controls::panel("rows", cx).child(
+                    controls::columns("above", cx)
+                        .child(resizable_panel().child(self.history.clone()))
+                        .child(
+                            controls::panel("above", cx)
+                                .visible(
+                                    session::settings(cx).look.shows_layers
+                                        && window.viewport_size().width >= theme::LAYERS_FROM,
+                                )
+                                .child(self.stage.clone()),
+                        ),
+                ),
             )
             .child(
                 resizable_panel().child(
                     controls::columns("below", cx)
-                        .child(
-                            resizable_panel()
-                                .size(controls::size("below", theme::FILES_WIDTH, cx))
-                                .size_range(theme::FILES_RANGE)
-                                .child(self.files.clone()),
-                        )
+                        .child(controls::panel("below", cx).child(self.files.clone()))
                         .child(resizable_panel().child(file)),
                 ),
             )

@@ -41,10 +41,6 @@ fn main() {
                 }
             };
             let (bounds, display_id) = theme::window_bounds(session::session(cx).window, cx);
-            if display_id.is_none() {
-                // Another window than the last one: its panels would not fit.
-                session::note(cx, |session| session.panels.clear());
-            }
             let options = WindowOptions {
                 window_bounds: Some(bounds),
                 display_id,
@@ -52,7 +48,11 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("RGit");
-                cx.new(|cx| Workspace::new(paths, window, cx))
+                cx.new(|cx| {
+                    let workspace = Workspace::new(paths, window, cx);
+                    workspace.introduce(cx);
+                    workspace
+                })
             })
             .detach_and_log_err(cx);
         });

@@ -550,25 +550,25 @@ impl Repo {
 
     /// Names and addresses of the servers. One with several addresses is known by its first.
     pub fn remotes(&self) -> Result<Vec<(String, String)>> {
-        let command = GitCommand::new(["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
-        let output = match command.run(&self.root()) {
-            Ok(output) => output,
-            // Git reports "nothing found" as a failure without words.
-            Err(Error::Command { said, .. }) if said.is_empty() => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let output = String::from_utf8_lossy(&output);
+        let mut repo = self.gix();
+        // Somebody may have added one since it was opened.
+        repo.reload().map_err(read)?;
+        let config = repo.config_snapshot();
         let mut remotes: Vec<(String, String)> = Vec::new();
-        for record in output.split('\0') {
-            let Some((key, url)) = record.split_once('\n') else {
+        for section in config
+            .plumbing()
+            .sections_by_name("remote")
+            .into_iter()
+            .flatten()
+        {
+            let name = section.header().subsection_name();
+            let url = section.values("url").into_iter().next();
+            let (Some(name), Some(url)) = (name, url) else {
                 continue;
             };
-            let name = key.strip_prefix("remote.");
-            let Some(name) = name.and_then(|name| name.strip_suffix(".url")) else {
-                continue;
-            };
-            if remotes.iter().all(|(known, _)| known != name) {
-                remotes.push((name.to_owned(), url.to_owned()));
+            let name = name.to_string();
+            if remotes.iter().all(|(known, _)| *known != name) {
+                remotes.push((name, url.to_string()));
             }
         }
         Ok(remotes)

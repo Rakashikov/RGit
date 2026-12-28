@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use async_channel::{Receiver, Sender};
@@ -44,6 +45,8 @@ const TRIED_TOGETHER: usize = 20;
 const KEPT: (usize, usize) = (600, 64 * 1024 * 1024);
 /// Work that is done sooner is not shown as running.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Opening a repository that takes longer is shown.
+const OPENING: std::time::Duration = std::time::Duration::from_millis(120);
 
 type Known = Option<(Arc<Refs>, Scope)>;
 
@@ -111,6 +114,11 @@ pub struct Repository {
     others: Others,
     /// Whether what stands beside the history is known.
     has_side: bool,
+    has_status: bool,
+    /// When it was read for the first time. `None` while nobody has asked for it.
+    began: Option<Instant>,
+    /// Everything was read once, or could not be.
+    is_open: bool,
     foresight: Foresight,
 }
 
@@ -258,6 +266,8 @@ struct Side {
 /// Things that happen once, as opposed to state that can be read at any time.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RepositoryEvent {
+    /// Everything was read for the first time, as far as it can be read.
+    Opened,
     /// Rows have moved: the names in the repository have changed.
     HistoryReplaced,
     /// The working tree was looked at. Files can differ even when the list of them does not.
@@ -423,7 +433,14 @@ enum Update {
 
 impl Repository {
     pub fn new(path: PathBuf, scope: Scope, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
+        let mut this = Self::asleep(path, scope, cx);
+        this.refresh(cx);
+        this
+    }
+
+    /// Reads nothing before [`Repository::refresh`]: another one is on the screen and comes first.
+    pub fn asleep(path: PathBuf, scope: Scope, cx: &mut Context<Self>) -> Self {
+        let this = Self {
             path,
             refs: None,
             scope,
@@ -464,6 +481,9 @@ impl Repository {
             names: Names::default(),
             outlook: Outlook::default(),
             has_side: false,
+            has_status: false,
+            began: None,
+            is_open: false,
             foresight: Foresight::default(),
             others: Others::default(),
         };
@@ -477,8 +497,76 @@ impl Repository {
             }
         })
         .detach();
-        this.refresh(cx);
         this
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.began.is_none()
+    }
+
+    /// Since when it is read for the first time. `None` as soon as everything is there.
+    pub fn opening(&self) -> Option<Instant> {
+        self.began.filter(|_| !self.is_open)
+    }
+
+    /// Like [`Repository::opening`], until the names and where they point are known.
+    pub fn awaits_history(&self) -> Option<Instant> {
+        self.opening()
+            .filter(|_| self.history.is_empty() && !self.history.is_complete)
+    }
+
+    /// Like [`Repository::opening`], until the state of the files is known.
+    pub fn awaits_status(&self) -> Option<Instant> {
+        self.opening().filter(|_| !self.has_status)
+    }
+
+    fn begin_opening(&mut self, cx: &mut Context<Self>) {
+        self.began = Some(Instant::now());
+        let doing = Doing {
+            kind: Kind::Open,
+            words: format!("Opening {}", self.name()).into(),
+            watch: Watch::default(),
+            asks_server: false,
+            waits: false,
+            is_shown: false,
+        };
+        self.activity
+            .update(cx, |activity, cx| activity.begin(doing, cx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OPENING).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.opening().is_some() {
+                    this.activity.update(cx, |activity, cx| {
+                        if activity.is_opening() {
+                            activity.show(cx);
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn opened(&mut self, cx: &mut Context<Self>) {
+        if !self.is_open {
+            self.is_open = true;
+            self.activity.update(cx, Activity::opened);
+            cx.emit(RepositoryEvent::Opened);
+        }
+    }
+
+    /// The user wants this as soon as the repository is there.
+    pub fn promise(&self, kind: Kind, words: SharedString, cx: &mut Context<Self>) {
+        let doing = Doing {
+            kind,
+            words,
+            watch: Watch::default(),
+            asks_server: false,
+            waits: true,
+            is_shown: true,
+        };
+        self.activity
+            .update(cx, |activity, cx| activity.begin(doing, cx));
     }
 
     /// Whether this is the repository in `folder`. One folder can be written in several ways: with
@@ -1071,6 +1159,9 @@ impl Repository {
 
     /// Reads what is on disk now. An unfinished reading is dropped.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_asleep() {
+            self.begin_opening(cx);
+        }
         // The same names mean the same graph, but only when all of it was read.
         let known = self.shown.clone().filter(|_| self.history.is_complete);
         let scope = self.scope.clone();
@@ -1098,6 +1189,7 @@ impl Repository {
                 if !this.is_troubled {
                     this.reported = None;
                 }
+                this.opened(cx);
                 cx.notify();
             });
         }));
@@ -1128,6 +1220,7 @@ impl Repository {
                 }
                 Update::Status(status) => {
                     self.status = status;
+                    self.has_status = true;
                     if self.running.is_none() {
                         self.pending.clear();
                     }
@@ -1170,6 +1263,9 @@ impl Repository {
                     }
                 }
             }
+        }
+        if self.refs.is_some() && self.has_status && self.has_side {
+            self.opened(cx);
         }
         cx.notify();
     }

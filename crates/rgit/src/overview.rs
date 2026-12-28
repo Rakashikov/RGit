@@ -122,15 +122,6 @@ impl Overview {
         }
     }
 
-    /// Starts as the picture and folds into the list at once: how a repository appears.
-    pub fn folding(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::new(repository, None, ListPlace::default(), cx);
-        this.opened = 1.;
-        this.is_placed = true;
-        this.is_open = false;
-        this
-    }
-
     pub fn is_open(&self) -> bool {
         self.is_open
     }

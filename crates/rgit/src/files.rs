@@ -49,6 +49,7 @@ use crate::{
     diff::{FileView, Target},
     discussion::Discussion,
     doubts::Doubts,
+    loading::{self, Shape},
     motion,
     repository::{CONTEXT_LINES, Repository, RepositoryEvent},
     session,
@@ -1619,6 +1620,8 @@ impl FilePanel {
         };
         let note: SharedString = if conflicts > 0 {
             format!("{conflicts} in conflict").into()
+        } else if self.repository.read(cx).awaits_status().is_some() {
+            "Looking for changes…".into()
         } else if count == 0 {
             "Nothing to commit".into()
         } else {
@@ -1915,13 +1918,16 @@ impl FilePanel {
                     ),
                 }),
         };
-        let author = authors::chip(
-            repository.identity(),
-            repository.remotes(),
-            repository.path(),
-            is_busy,
-            cx,
-        );
+        // Until it is known who that is, nobody is missing.
+        let author = repository.opening().is_none().then(|| {
+            authors::chip(
+                repository.identity(),
+                repository.remotes(),
+                repository.path(),
+                is_busy,
+                cx,
+            )
+        });
         let branch = repository.refs().and_then(|refs| refs.head.branch());
         let help = wording::menu(&self.fields(), &self.offers, cx);
         let split = controls::tool("split changes")
@@ -1963,7 +1969,7 @@ impl FilePanel {
                         h_flex()
                             .gap_2()
                             .child(h_flex().flex_1().gap_2().children(amend).child(extras))
-                            .child(author)
+                            .children(author)
                             .child(buttons.gap_2()),
                     )
                 } else {
@@ -1974,7 +1980,7 @@ impl FilePanel {
                                 .justify_between()
                                 .children(amend.map(|amend| div().flex_none().child(amend)))
                                 .child(extras)
-                                .child(div().min_w_0().overflow_hidden().child(author)),
+                                .child(div().min_w_0().overflow_hidden().children(author)),
                         )
                         .child(buttons.gap_2())
                 }
@@ -2416,7 +2422,9 @@ impl Render for FilePanel {
             _ => self.opening = None,
         }
         let is_working = self.showing == Showing::Working;
-        let is_clean = is_working && self.rows.is_empty();
+        let awaits = self.repository.read(cx).awaits_status();
+        let awaits = awaits.filter(|_| is_working && self.rows.is_empty());
+        let is_clean = is_working && self.rows.is_empty() && awaits.is_none();
         let is_parted = self.is_parted(cx);
         let is_paused = self.repository.read(cx).progress().is_some();
         v_flex()
@@ -2463,16 +2471,24 @@ impl Render for FilePanel {
                                     window,
                                     cx,
                                 )))
-                                .child(
-                                    resizable_panel()
-                                        .size(controls::size("parts", theme::STAGED_HEIGHT, cx))
-                                        .size_range(theme::STAGED_RANGE)
-                                        .child(self.render_part(Part::Staged, window, cx)),
-                                ),
+                                .child(controls::panel("parts", cx).child(self.render_part(
+                                    Part::Staged,
+                                    window,
+                                    cx,
+                                ))),
                         ),
                     )
                 } else {
-                    panel.child(self.render_list(is_clean && !is_paused, cx))
+                    panel.child(match awaits {
+                        Some(since) => div()
+                            .relative()
+                            .flex_1()
+                            .child(loading::rows(Shape::Names, since, window, cx))
+                            .into_any_element(),
+                        None => self
+                            .render_list(is_clean && !is_paused, cx)
+                            .into_any_element(),
+                    })
                 }
             })
             .when(

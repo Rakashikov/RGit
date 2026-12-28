@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use gpui_kit::WindowBounds;
+use gpui_kit::{App, Window, WindowBounds};
 use rgit_core::{Choice, Seen};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
@@ -18,6 +18,22 @@ pub struct WindowPlace {
     pub width: f32,
     pub height: f32,
     pub is_maximized: bool,
+}
+
+impl WindowPlace {
+    /// Where the window is seen. The system tells of a window at the edge of the screen where it was
+    /// before. `None` when it is minimized, which is no place to come back to.
+    pub fn of(window: &Window, cx: &App) -> Option<Self> {
+        let bounds = match window.window_bounds() {
+            WindowBounds::Windowed(_) => window.bounds(),
+            other => return Some(other.into()),
+        };
+        let is_seen = cx
+            .displays()
+            .iter()
+            .any(|display| display.bounds().contains(&bounds.center()));
+        (is_seen && !bounds.is_empty()).then(|| WindowBounds::Windowed(bounds).into())
+    }
 }
 
 impl From<WindowBounds> for WindowPlace {

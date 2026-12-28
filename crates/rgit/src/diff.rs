@@ -1820,6 +1820,9 @@ impl DiffView {
                 .size_full()
                 .into_any_element()
             }
+            Content::Empty if self.repository.read(cx).awaits_status().is_some() => {
+                note(SharedString::default())
+            }
             Content::Empty => note("Select a file to see its changes".into()),
             Content::Diff(prepared) if prepared.diff.large().is_some() => {
                 let bytes = explorer::bytes;

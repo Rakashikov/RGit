@@ -1,6 +1,6 @@
 //! The few controls everything is built from, in the sizes of the design.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ElementId, Entity, Global, IntoElement, ParentElement as _,
@@ -9,7 +9,10 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, StyledExt as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
-        resizable::{ResizablePanelGroup, ResizableState, h_resizable, v_resizable},
+        resizable::{
+            ResizablePanel, ResizablePanelEvent, ResizablePanelGroup, ResizableState, h_resizable,
+            resizable_panel, v_resizable,
+        },
     },
     div, fill,
     prelude::FluentBuilder as _,
@@ -17,51 +20,177 @@ use gpui_kit::{
 
 use crate::{motion::Slider, session, theme};
 
-/// How the room is divided between panels, by the name of the group.
+/// How the room is divided between two panels. One of them has a size, the other one takes the rest.
+struct Division {
+    name: &'static str,
+    /// Which of the two has the size.
+    ix: usize,
+    usual: Pixels,
+    range: Range<Pixels>,
+    /// What the other one needs. In a small window the size gives way.
+    rest: Pixels,
+    /// The room `usual` is meant for, when the size is a share of the window and grows with it.
+    share_of: Option<Pixels>,
+}
+
+const fn division(name: &'static str, ix: usize, usual: Pixels, range: Range<Pixels>) -> Division {
+    Division {
+        name,
+        ix,
+        usual,
+        range,
+        rest: theme::PANEL_REST,
+        share_of: None,
+    }
+}
+
+const ANY: Range<Pixels> = theme::PANEL_LEAST..Pixels::MAX;
+
+const DIVISIONS: [Division; 14] = [
+    division("columns", 0, theme::SIDEBAR_WIDTH, theme::SIDEBAR_RANGE),
+    division("changes", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    division("merging", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    Division {
+        share_of: Some(theme::HISTORY_ROOM),
+        ..division("rows", 0, theme::HISTORY_HEIGHT, ANY)
+    },
+    division("above", 1, theme::STAGE_WIDTH, theme::STAGE_RANGE),
+    division("below", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    division("parts", 1, theme::STAGED_HEIGHT, theme::STAGED_RANGE),
+    division("terminal", 1, theme::TERMINAL_HEIGHT, theme::TERMINAL_RANGE),
+    division("explorer", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    division("runs", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    division("jobs", 0, theme::FILES_WIDTH, theme::FILES_RANGE),
+    Division {
+        rest: theme::STACK_WIDTH.start,
+        ..division("stack", 1, theme::ADDED_WIDTH, theme::ADDED_RANGE)
+    },
+    division("stack files", 0, theme::ADDED_FILES_HEIGHT, ANY),
+    division(
+        "split",
+        1,
+        theme::SPLIT_PREVIEW_HEIGHT,
+        theme::TERMINAL_RANGE,
+    ),
+];
+
+impl Division {
+    fn of(name: &str) -> Option<&'static Self> {
+        DIVISIONS.iter().find(|division| division.name == name)
+    }
+
+    /// The name under which is kept how much room there was when a share was chosen.
+    fn room_name(&self) -> String {
+        format!("{} of", self.name)
+    }
+
+    /// How big the panel is in this much room. Without a room nothing was drawn yet.
+    fn size(&self, room: Pixels, cx: &App) -> Pixels {
+        let panels = &session::session(cx).panels;
+        let chosen = panels.get(self.name).map(|size| Pixels::from(*size));
+        let mut size = chosen.unwrap_or(self.usual);
+        if room > Pixels::ZERO {
+            if let Some(usual) = self.share_of {
+                let known = panels
+                    .get(&self.room_name())
+                    .map(|size| Pixels::from(*size));
+                let of = if chosen.is_some() { known } else { Some(usual) };
+                size = of.map_or(size, |of| room * (size / of));
+            }
+            size = size.min(room - self.rest);
+        }
+        size.min(self.range.end).max(self.range.start)
+    }
+}
+
+/// All repositories share the sizes: another tab finds every panel where the last one had it.
 struct Divisions(HashMap<&'static str, Entity<ResizableState>>);
 
 impl Global for Divisions {}
 
-/// The groups, and which of their two panels has a size. The other one takes what is left.
-const GROUPS: [(&str, usize); 14] = [
-    ("columns", 0),
-    ("changes", 0),
-    ("merging", 0),
-    ("rows", 0),
-    ("above", 1),
-    ("below", 0),
-    ("parts", 1),
-    ("terminal", 1),
-    ("explorer", 0),
-    ("runs", 0),
-    ("jobs", 0),
-    ("stack", 1),
-    ("stack files", 0),
-    ("split", 1),
-];
-
-/// All repositories share the sizes: another tab finds every panel where the last one had it.
 pub fn init(cx: &mut App) {
-    let divisions = GROUPS.map(|(name, _)| (name, cx.new(|_| ResizableState::default())));
-    cx.set_global(Divisions(divisions.into()));
-}
-
-/// The sizes to remember. A panel that is not on the screen has none.
-pub fn sizes(cx: &App) -> BTreeMap<String, f32> {
-    let Some(divisions) = cx.try_global::<Divisions>() else {
-        return BTreeMap::new();
-    };
-    let sizes = GROUPS.iter().filter_map(|(name, ix)| {
-        let size = divisions.0.get(name)?.read(cx).sizes().get(*ix)?.as_f32();
-        (size > 0.).then(|| ((*name).to_owned(), size))
+    let states = DIVISIONS.iter().map(|division| {
+        let state = cx.new(|_| ResizableState::default());
+        // Only what somebody has chosen is kept, never what a window has made of it.
+        cx.subscribe(&state, |state, _: &ResizablePanelEvent, cx| {
+            let state = state.read(cx);
+            let (size, room) = (
+                state.sizes().get(division.ix).copied(),
+                state.container_size(),
+            );
+            session::note(cx, |session| {
+                let panels = &mut session.panels;
+                if let Some(size) = size.filter(|size| *size > Pixels::ZERO) {
+                    panels.insert(division.name.to_owned(), size.as_f32());
+                    if division.share_of.is_some() {
+                        panels.insert(division.room_name(), room.as_f32());
+                    }
+                }
+            });
+        })
+        .detach();
+        let fitted = Rc::new(Cell::new(None));
+        cx.observe(&state, move |state, cx| {
+            // A size that was chosen just now is noted first.
+            let fitted = fitted.clone();
+            cx.defer(move |cx| fit(division, &state, &fitted, cx));
+        })
+        .detach();
+        (division.name, state)
     });
-    sizes.collect()
+    let states = states.collect();
+    cx.set_global(Divisions(states));
 }
 
-/// How big the panel of a group begins: as it was the last time.
-pub fn size(name: &str, usual: Pixels, cx: &App) -> Pixels {
-    let known = session::session(cx).panels.get(name);
-    known.map_or(usual, |size| Pixels::from(*size))
+/// The window has another size: the panel gets what it should have there.
+fn fit(
+    division: &Division,
+    state: &Entity<ResizableState>,
+    fitted: &Cell<Option<(Pixels, Pixels)>>,
+    cx: &mut App,
+) {
+    let (room, is_resizing) = {
+        let state = state.read(cx);
+        (state.container_size(), state.is_resizing())
+    };
+    let size = state.read(cx).sizes().get(division.ix).copied();
+    // Nothing for a panel that is hidden.
+    let Some(size) = size.filter(|size| *size > Pixels::ZERO && room > Pixels::ZERO) else {
+        return;
+    };
+    let wanted = division.size(room, cx);
+    // Once for every room: what the layout does not allow cannot be had by asking again.
+    if is_resizing
+        || (size - wanted).abs() < theme::HAIRLINE
+        || fitted.get() == Some((room, wanted))
+    {
+        return;
+    }
+    fitted.set(Some((room, wanted)));
+    state.update(cx, |state, cx| {
+        // The panels are measured again, beginning with the size they are given.
+        state.clear();
+        cx.notify();
+    });
+}
+
+/// The panel of a group that has a size.
+pub fn panel(name: &'static str, cx: &App) -> ResizablePanel {
+    let Some(division) = Division::of(name) else {
+        return resizable_panel();
+    };
+    let state = cx
+        .try_global::<Divisions>()
+        .and_then(|states| states.0.get(name));
+    let room = state.map_or(Pixels::ZERO, |state| state.read(cx).container_size());
+    let panel = resizable_panel()
+        .size(division.size(room, cx))
+        .size_range(division.range.clone());
+    if division.share_of.is_some() {
+        panel
+    } else {
+        panel.fixed()
+    }
 }
 
 fn divided(group: ResizablePanelGroup, name: &str, cx: &App) -> ResizablePanelGroup {

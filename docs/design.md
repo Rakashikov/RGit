@@ -92,6 +92,19 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - What was pushed is on the server, where others see it. The question has three answers: cancel, leave the server, change
   the server.
 
+## Loading
+
+- "Not read yet" never looks like "nothing there". Rows without words stand where commits, branches and files will be, and a light runs
+  down them. No number and no sentence claims what nobody knows yet.
+- A repository that opens within 120 ms shows none of it.
+- Fetch, Pull and Push work from the first moment. A click before the repository is there waits, says so, and is done afterwards.
+
+## The start
+
+- Branches from below merge and draw the sign, a wave opens the window from the middle, and the sign flies to its place in the title bar.
+- It takes a second until the window can be used. Everything is read meanwhile, and a click or a key ends it at once.
+- Only accent and its shades. With Subtle the window fades in, with Off it is there.
+
 ## Nothing jumps
 
 - Pointing at something changes colour, never size, weight or place.
@@ -99,6 +112,8 @@ Use both. Numbers of what waits are, too. Everything else is grey.
 - Work done within 250 ms is not shown as running, so buttons do not flicker. What talks to a server is shown at once.
 - In the overview a name, a chip and a point are the same target.
 - Another tab is there at once and in its place, and the panels have the same sizes in all of them.
+- A panel has the size somebody gave it, whatever happens to the window. Where there is no room it gives way, and comes back with the
+  room. Only the history is a share of the height.
 - Another commit appears in one step, once its text and files have been read. Until then the old one stays.
 - Text that changes the height of a panel opens smoothly, so what is below it glides.
 

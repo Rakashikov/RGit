@@ -21,13 +21,13 @@ pub enum Screen {
     Git,
     /// All files of a commit.
     Files,
-    Summary,
     /// What the service has built and tested.
     Runs,
+    Summary,
 }
 
 impl Screen {
-    const ALL: [Self; 4] = [Self::Git, Self::Files, Self::Summary, Self::Runs];
+    const ALL: [Self; 4] = [Self::Git, Self::Files, Self::Runs, Self::Summary];
 
     fn look(self) -> (&'static str, IconName, Box<dyn Action>) {
         match self {

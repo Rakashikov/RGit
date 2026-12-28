@@ -36,6 +36,8 @@ pub enum Kind {
     Fetch,
     Pull,
     Push,
+    /// The repository is read for the first time.
+    Open,
     Other,
 }
 
@@ -153,6 +155,19 @@ impl Activity {
             doing.is_shown = true;
             cx.notify();
         }
+    }
+
+    /// The repository is there. Whatever has begun meanwhile goes on.
+    pub fn opened(&mut self, cx: &mut Context<Self>) {
+        if self.is_opening() {
+            self.end(End::Quiet, cx);
+        }
+    }
+
+    pub fn is_opening(&self) -> bool {
+        self.doing
+            .as_ref()
+            .is_some_and(|doing| doing.kind == Kind::Open)
     }
 
     pub fn end(&mut self, end: End, cx: &mut Context<Self>) {

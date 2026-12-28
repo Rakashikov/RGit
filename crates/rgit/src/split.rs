@@ -1318,12 +1318,7 @@ impl Render for SplitView {
             div().flex_1().min_h_0().child(
                 controls::rows("split", cx)
                     .child(resizable_panel().child(self.render_commits(cx)))
-                    .child(
-                        resizable_panel()
-                            .size(controls::size("split", theme::SPLIT_PREVIEW_HEIGHT, cx))
-                            .size_range(theme::TERMINAL_RANGE)
-                            .child(self.render_preview(cx)),
-                    ),
+                    .child(controls::panel("split", cx).child(self.render_preview(cx))),
             ),
         )
     }

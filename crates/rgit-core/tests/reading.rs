@@ -205,3 +205,65 @@ fn a_deleted_file_still_tells_who_wrote_it() {
     std::fs::remove_file(f.path().join("gone")).unwrap();
     assert_eq!(f.repo().blame("gone", None).unwrap().len(), 1);
 }
+
+/// Clocks go wrong. A parent can be newer than its children, and still each commit of the server
+/// is known as such, in the row it has already as well as below.
+#[test]
+fn published_commits_are_known_with_wrong_clocks() {
+    let f = Fixture::new();
+    // With names of files as messages nothing has to be merged.
+    let commit = |name: &str, time: u32| {
+        f.write(name, name);
+        f.git(["add", "."]);
+        let date = format!("@{time} +0000");
+        let done = std::process::Command::new("git")
+            .args(["commit", "--quiet", "-m", name])
+            .env("GIT_COMMITTER_DATE", date)
+            .current_dir(f.path())
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    commit("first", 1_000);
+    commit("early", 9_000);
+    f.git(["branch", "there"]);
+    commit("mine", 8_000);
+    f.git(["switch", "there"]);
+    // The walk comes to "mine" first, and from there to "early", long before this one.
+    commit("theirs", 2_000);
+    let there = f.id("HEAD").to_string();
+    f.git(["remote", "add", "origin", "nowhere"]);
+    f.git(["update-ref", "refs/remotes/origin/there", &there]);
+    f.git(["switch", "main"]);
+    let mut unsent: Vec<_> = f
+        .history()
+        .iter()
+        .filter(|commit| !commit.is_published)
+        .map(|commit| commit.id.to_string())
+        .collect();
+    unsent.sort_unstable();
+    let said = f.git(["rev-list", "--branches", "--not", "--remotes"]);
+    assert_eq!(unsent.join("\n"), said);
+}
+
+#[test]
+fn servers_are_read_from_the_settings() {
+    let f = Fixture::new();
+    f.git(["remote", "add", "origin", "https://example.com/a.git"]);
+    f.git(["remote", "add", "fork.of/ada", "../other place"]);
+    f.git([
+        "remote",
+        "set-url",
+        "--add",
+        "origin",
+        "https://example.com/b.git",
+    ]);
+    let repo = f.repo();
+    let remote = |name: &str, url: &str| (name.to_owned(), url.to_owned());
+    let origin = remote("origin", "https://example.com/a.git");
+    let fork = remote("fork.of/ada", "../other place");
+    assert_eq!(repo.remotes().unwrap(), [origin.clone(), fork]);
+    // The same repository sees what has changed since.
+    f.git(["remote", "remove", "fork.of/ada"]);
+    assert_eq!(repo.remotes().unwrap(), [origin]);
+}

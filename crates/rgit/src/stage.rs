@@ -566,12 +566,17 @@ impl Render for Stage {
         self.animate(window, cx);
         let place = self.bounds.clone();
         let count = self.rows.len();
-        let layers = if count == 1 { "layer" } else { "layers" };
+        let layers = match count {
+            // Nobody has counted them yet.
+            0 if self.repository.read(cx).awaits_status().is_some() => "Layers".into(),
+            1 => "1 layer".into(),
+            count => format!("{count} layers"),
+        };
         v_flex()
             .size_full()
             .child(
                 header(cx)
-                    .child(div().font_semibold().child(format!("{count} {layers}")))
+                    .child(div().font_semibold().child(layers))
                     .child(render_counts(total(&*self.rows), cx)),
             )
             .child(

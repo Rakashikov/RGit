@@ -2361,12 +2361,7 @@ impl Render for RunsView {
                             .child(self.render_log(cx)),
                     );
                 controls::columns("runs", cx)
-                    .child(
-                        resizable_panel()
-                            .size(controls::size("runs", theme::FILES_WIDTH, cx))
-                            .size_range(theme::FILES_RANGE)
-                            .child(self.render_list(&project, cx)),
-                    )
+                    .child(controls::panel("runs", cx).child(self.render_list(&project, cx)))
                     .child(
                         resizable_panel().child(
                             v_flex()
@@ -2377,16 +2372,7 @@ impl Render for RunsView {
                                 .child(
                                     div().flex_1().min_h_0().child(
                                         controls::columns("jobs", cx)
-                                            .child(
-                                                resizable_panel()
-                                                    .size(controls::size(
-                                                        "jobs",
-                                                        theme::FILES_WIDTH,
-                                                        cx,
-                                                    ))
-                                                    .size_range(theme::FILES_RANGE)
-                                                    .child(jobs),
-                                            )
+                                            .child(controls::panel("jobs", cx).child(jobs))
                                             .child(resizable_panel().child(log)),
                                     ),
                                 ),

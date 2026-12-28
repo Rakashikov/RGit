@@ -1400,6 +1400,82 @@ async fn another_tab_is_there_at_once_and_has_the_same_panels(cx: &mut TestAppCo
     assert_eq!(widths[0], widths[1]);
 }
 
+/// Drags the border at the right of the branches, left of the code, and below the history.
+fn drag_borders(window: &mut Window, cx: &mut App) {
+    window.render_frame(cx);
+    let at = window.find("branches").bounds();
+    let from = point(at.right(), at.center().y);
+    window.drag(from, point(from.x + px(60.), from.y), cx);
+    window.render_frame(cx);
+    let at = window.find("code").bounds();
+    let from = point(at.left(), at.center().y);
+    window.drag(from, point(from.x + px(50.), from.y), cx);
+    window.render_frame(cx);
+    // The header of the files begins at the border.
+    let at = window.find("folders").bounds().center();
+    let from = point(at.x, at.y - theme::HEADER_HEIGHT / 2.);
+    window.drag(from, point(from.x, from.y - px(40.)), cx);
+}
+
+#[gpui_kit::test]
+async fn panels_keep_the_size_they_were_given(cx: &mut TestAppContext) {
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("session.json");
+    let f = Fixture::open_saving(repository(), Some(file.clone()), cx).await;
+    let sizes = |f: &Fixture, cx: &mut TestAppContext| {
+        // The new room is known after one picture, and used in the next.
+        for _ in 0..4 {
+            f.in_window(cx, |_, _| {});
+        }
+        let mut sizes = Vec::new();
+        f.in_window(cx, |window, _| {
+            let branches = window.find("branches").bounds();
+            let code = window.find("code").bounds();
+            sizes = vec![
+                branches.size.width,
+                code.left() - branches.right(),
+                code.top(),
+            ];
+        });
+        sizes
+    };
+    let mut room = gpui_kit::Size::default();
+    f.in_window(cx, |window, _| room = window.viewport_size());
+    let before = sizes(&f, cx);
+    f.in_window(cx, drag_borders);
+    let chosen = sizes(&f, cx);
+    assert!(chosen[0] > before[0] + px(40.), "{before:?} {chosen:?}");
+    assert!(chosen[1] > before[1] + px(30.), "{before:?} {chosen:?}");
+    assert!(chosen[2] < before[2] - px(20.), "{before:?} {chosen:?}");
+
+    // A bigger window, and one that is too small, change nothing about it.
+    for (width, height) in [(2400., 1500.), (560., 420.)] {
+        cx.simulate_window_resize(f.window, gpui_kit::size(px(width), px(height)));
+        let now = sizes(&f, cx);
+        if width > 2000. {
+            assert_eq!(now[..2], chosen[..2]);
+        } else {
+            assert!(now[0] + now[1] < px(width), "the code has no room: {now:?}");
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+    }
+    cx.simulate_window_resize(f.window, room);
+    let near = |now: &[gpui_kit::Pixels]| {
+        now.iter()
+            .zip(&chosen)
+            .all(|(now, chosen)| (*now - *chosen).abs() < px(1.5))
+    };
+    let now = sizes(&f, cx);
+    assert!(near(&now), "{now:?} instead of {chosen:?}");
+
+    let f = f.restart(&file, cx).await;
+    cx.simulate_window_resize(f.window, room);
+    let now = sizes(&f, cx);
+    assert!(near(&now), "{now:?} instead of {chosen:?}");
+}
+
 #[gpui_kit::test]
 async fn a_closed_tab_comes_back_as_it_was(cx: &mut TestAppContext) {
     let f = Fixture::open(repository(), cx).await;
@@ -4437,4 +4513,104 @@ async fn a_review_is_written_as_a_draft(cx: &mut TestAppContext) {
     });
     assert_eq!(left.remarks, draft.remarks);
     assert_eq!(left.summary(), draft.summary());
+}
+
+/// Opens a window and stops before anything was read.
+async fn just_opened(paths: Vec<PathBuf>, cx: &mut TestAppContext) -> Entity<Workspace> {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::init(cx);
+        actions::init(cx);
+        session::init(None, cx);
+    });
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let workspace = Workspace::new(paths, window, cx);
+                let project = workspace.project().unwrap().read(cx);
+                assert!(project.repository().read(cx).opening().is_some());
+                // Nobody can say yet that there is nothing.
+                assert!(project.repository().read(cx).awaits_history().is_some());
+                assert!(project.repository().read(cx).awaits_status().is_some());
+                let project = workspace.project().unwrap().clone();
+                project.update(cx, |project, cx| {
+                    project.perform(&Perform(Operation::Fetch), window, cx);
+                });
+                workspace
+            })
+        })
+    });
+    opened.await.unwrap().1
+}
+
+#[gpui_kit::test]
+async fn what_is_clicked_while_a_repository_opens_is_done_afterwards(cx: &mut TestAppContext) {
+    let server = repository();
+    let dir = repository();
+    let address = server.path().to_str().unwrap();
+    git(dir.path(), ["remote", "add", "origin", address]);
+    let view = just_opened(vec![dir.path().to_owned()], cx).await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let project = view.read(cx).project().unwrap().read(cx);
+        let repository = project.repository().read(cx);
+        assert!(repository.opening().is_none());
+        assert!(repository.fetched().is_some());
+        assert!(!repository.refs().unwrap().remotes.is_empty());
+    });
+}
+
+/// A repository without a server says so, and nothing goes on for ever.
+#[gpui_kit::test]
+async fn an_early_click_that_cannot_be_done_ends(cx: &mut TestAppContext) {
+    let dir = repository();
+    let view = just_opened(vec![dir.path().to_owned()], cx).await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let project = view.read(cx).project().unwrap().read(cx);
+        let repository = project.repository().read(cx);
+        assert!(repository.fetched().is_none());
+        assert_eq!(repository.activity().read(cx).line(), None);
+    });
+}
+
+#[gpui_kit::test]
+async fn hidden_tabs_are_read_after_the_one_on_the_screen(cx: &mut TestAppContext) {
+    let dirs = [repository(), repository(), repository()];
+    let paths = dirs.iter().map(|dir| dir.path().to_owned()).collect();
+    let view = just_opened(paths, cx).await;
+    let asleep = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let projects = view.read(cx).projects();
+            let asleep = projects.map(|one| one.read(cx).repository().read(cx).is_asleep());
+            asleep.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(asleep(cx), [true, true, false]);
+    cx.run_until_parked();
+    assert_eq!(asleep(cx), [false; 3]);
+    cx.update(|cx| {
+        for project in view.read(cx).projects() {
+            let repository = project.read(cx).repository().read(cx);
+            assert!(repository.history().is_complete());
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn the_start_animation_gives_way_to_a_click(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    let intro = cx.update(|cx| f.view.read(cx).intro().clone());
+    assert!(cx.update(|cx| intro.read(cx).is_over()));
+
+    cx.update(|cx| f.view.update(cx, |view, cx| view.introduce(cx)));
+    f.in_window(cx, |window, cx| {
+        // It covers the button, so this only ends the animation.
+        window.click("Files", cx);
+    });
+    let screen = |cx: &mut TestAppContext| cx.update(|cx| f.project(cx).screen());
+    assert_eq!(screen(cx), rgit::rail::Screen::Git);
+    f.in_window(cx, |window, cx| window.click("Files", cx));
+    assert_eq!(screen(cx), rgit::rail::Screen::Files);
 }

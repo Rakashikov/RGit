@@ -44,6 +44,7 @@ use crate::{
     graph::{self, Drift, Look, Uncommitted},
     hosting,
     hunt::{self, Hunt},
+    loading::{self, Shape},
     motion::{self, Charge, Motion, Wave},
     panorama::{self, ListPlace},
     repository::{Label, LabelKind, Repository, RepositoryEvent},
@@ -1050,6 +1051,7 @@ impl HistoryList {
         let title: SharedString = match repository.progress() {
             Some(progress) => format!("{} in progress", progress.title()).into(),
             None if has_changes => "Uncommitted changes".into(),
+            None if repository.awaits_status().is_some() => "Looking for changes…".into(),
             None => "Nothing to commit".into(),
         };
         self.render_row("uncommitted".into(), ix, Selection::Uncommitted, cx)
@@ -1676,6 +1678,9 @@ impl Render for HistoryList {
         let count = self.len(cx);
         let repository = self.repository.read(cx);
         let is_empty = self.matches.as_ref().is_some_and(Vec::is_empty);
+        let awaits = repository.awaits_history();
+        // The row of the uncommitted changes alone would look like an empty repository.
+        let count = if awaits.is_some() { 0 } else { count };
         let is_filtered = self.matches.is_some();
         let pages = repository.history().pages().to_vec();
         let selected = self.selected_ix(cx);
@@ -1775,6 +1780,10 @@ impl Render for HistoryList {
                                 let top = graph::first_visible(&this.scroll, theme::row_height());
                                 this.read_ahead(top + AROUND / 2, cx);
                             }))
+                            .children(
+                                awaits
+                                    .map(|since| loading::rows(Shape::Commits, since, window, cx)),
+                            )
                             .child(motion::lights(waves, charge))
                             .when(is_empty, |list| {
                                 list.child(

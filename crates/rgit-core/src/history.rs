@@ -83,7 +83,7 @@ impl Repo {
     ) -> Result<()> {
         let mut repo = self.gix();
         repo.object_cache_size_if_unset(16 * 1024 * 1024);
-        let unpublished = self.unpublished(refs)?;
+        let mut published = self.published(refs, &tips)?;
         let mut stashes = HashSet::new();
         let mut hidden = HashSet::new();
         for stash in &refs.stashes {
@@ -139,6 +139,7 @@ impl Repo {
                     .or_insert_with(|| name.to_string().into())
                     .clone(),
             };
+            let is_published = !is_stash && published.reach(&repo, &info, &mut page);
             let shown = if is_stash { 1 } else { usize::MAX };
             let parents: Box<[_]> = info.parent_ids.iter().copied().take(shown).collect();
             let lanes: Vec<_> = parents.iter().copied().map(short).collect();
@@ -157,7 +158,7 @@ impl Repo {
                 summary: summary.into(),
                 author,
                 time: info.commit_time(),
-                is_published: !is_stash && !unpublished.contains(info.id),
+                is_published,
                 is_current,
                 is_stash,
             });
@@ -201,9 +202,17 @@ impl Repo {
         Ok(output.lines().filter_map(|id| id.parse().ok()).collect())
     }
 
-    fn unpublished(&self, refs: &Refs) -> Result<Unpublished> {
+    fn published(&self, refs: &Refs, tips: &[ObjectId]) -> Result<Published> {
         if refs.remotes.is_empty() {
-            return Ok(Unpublished::All);
+            return Ok(Published::Nothing);
+        }
+        let tips: HashSet<_> = tips.iter().collect();
+        if refs.remotes.iter().all(|branch| tips.contains(&branch.id)) {
+            // The walk comes along everything the servers have.
+            return Ok(Published::Below {
+                next: refs.remotes.iter().map(|branch| branch.id).collect(),
+                missed: HashSet::new(),
+            });
         }
         let local = refs
             .head
@@ -211,7 +220,7 @@ impl Repo {
             .into_iter()
             .chain(refs.branches.iter().map(|branch| branch.id));
         let remote = refs.remotes.iter().map(|branch| branch.id);
-        Ok(Unpublished::Some(
+        Ok(Published::AllBut(
             self.reachable(local, remote)?.into_iter().collect(),
         ))
     }
@@ -251,18 +260,47 @@ fn children_first(infos: VecDeque<Info<'_>>) -> VecDeque<Info<'_>> {
     sorted
 }
 
-enum Unpublished {
+/// What the servers have.
+enum Published {
     /// Without a remote nothing is published. Listing every commit would say the same, slowly.
-    All,
-    Some(HashSet<ObjectId>),
+    Nothing,
+    AllBut(HashSet<ObjectId>),
+    /// Found out on the way down, from the branches of the servers.
+    Below {
+        /// Published commits that were not reached yet.
+        next: HashSet<ObjectId>,
+        /// Those that were shown as not published.
+        missed: HashSet<ObjectId>,
+    },
 }
 
-impl Unpublished {
-    fn contains(&self, id: ObjectId) -> bool {
-        match self {
-            Self::All => true,
-            Self::Some(ids) => ids.contains(&id),
+impl Published {
+    /// Whether the servers have this commit, the next one on the way down.
+    fn reach(&mut self, repo: &gix::Repository, info: &Info<'_>, page: &mut Page) -> bool {
+        let (next, missed) = match self {
+            Self::Nothing => return false,
+            Self::AllBut(ids) => return !ids.contains(&info.id),
+            Self::Below { next, missed } => (next, missed),
+        };
+        if !next.remove(&info.id) {
+            missed.insert(info.id);
+            return false;
         }
+        let mut below: Vec<_> = info.parent_ids.to_vec();
+        while let Some(id) = below.pop() {
+            if !missed.remove(&id) {
+                next.insert(id);
+                continue;
+            }
+            // By a wrong clock it is newer than its child, and was there first.
+            if let Some(commit) = page.commits.iter_mut().find(|commit| commit.id == id) {
+                commit.is_published = true;
+            }
+            if let Ok(commit) = repo.find_commit(id) {
+                below.extend(commit.parent_ids().map(gix::Id::detach));
+            }
+        }
+        true
     }
 }
 

@@ -22,6 +22,9 @@ pub const FONT_MONO: &str = "Geist Mono";
 
 pub const LANE_WIDTH: Pixels = px(20.);
 pub const NODE_RADIUS: Pixels = px(4.);
+/// Where words will stand as soon as they were read.
+pub const LOADING_BAR: Pixels = px(8.);
+pub const LOADING_WIDTH: Pixels = px(520.);
 pub const LINE_WIDTH: Pixels = px(2.);
 pub const DASHES: [Pixels; 2] = [px(3.), px(3.)];
 pub const LAYER_WIDTH: Pixels = px(160.);
@@ -90,6 +93,10 @@ pub const SERVICE_ICON: Pixels = px(20.);
 pub const SMALL_SIGN: Pixels = px(14.);
 pub const PREVIEW_HEIGHT: Pixels = px(116.);
 pub const LOGO_SIZE: Pixels = px(18.);
+/// The sign while the window opens, the light of the wave, and the tip of a branch.
+pub const INTRO_LOGO: Pixels = px(150.);
+pub const INTRO_LIGHT: Pixels = px(130.);
+pub const INTRO_TIP: Pixels = px(2.5);
 pub const BIG_LOGO_SIZE: Pixels = px(104.);
 pub const ABOUT_STAGE: Pixels = px(168.);
 pub const ABOUT_WIDTH: Pixels = px(440.);
@@ -287,6 +294,11 @@ pub const BLAME_WIDTH: Pixels = px(300.);
 pub const STAGE_WIDTH: Pixels = px(316.);
 pub const STAGE_RANGE: Range<Pixels> = px(200.)..px(520.);
 pub const HISTORY_HEIGHT: Pixels = px(360.);
+/// The room it has that height in.
+pub const HISTORY_ROOM: Pixels = px(690.);
+/// What a panel without a size of its own keeps in a small window, and the least of any panel.
+pub const PANEL_REST: Pixels = px(180.);
+pub const PANEL_LEAST: Pixels = px(100.);
 /// The list of staged files on the page with the uncommitted changes.
 pub const STAGED_HEIGHT: Pixels = px(250.);
 pub const STAGED_RANGE: Range<Pixels> = px(100.)..px(700.);
