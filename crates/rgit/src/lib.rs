@@ -47,6 +47,7 @@ mod patch;
 pub mod project;
 mod push;
 pub mod rail;
+pub mod reports;
 pub mod repository;
 pub mod runs;
 pub mod search;

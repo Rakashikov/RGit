@@ -142,7 +142,17 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `` Ctrl+` `` | Terminal |
 | `F1` | All shortcuts |
 
+## When something goes wrong
+
+"Report a Problem" in the menu Help collects the versions and the last lines of the log. After a crash RGit offers that by itself at
+the next start, with the place where it broke. You see all of the text, can change it, and copy it into an issue. RGit sends nothing.
+
+The files lie beside the settings, in `%APPDATA%\RGit`: `session-log.txt` of this run, `session-log-before.txt` of the last one, and
+`session-crash-told.txt`. Passwords in addresses and the name of your home folder are taken out before they are written.
+
 ## Known limits
+
+- A crash inside a graphics driver or of Windows itself leaves a log, but no report.
 
 - The terminal runs Git, not a shell: no pipes, and no commands that ask while they run, like `add -p`.
 - Sign-in and pull requests, with their comments, are written for GitHub, GitLab, Bitbucket, Azure DevOps, Gitea and

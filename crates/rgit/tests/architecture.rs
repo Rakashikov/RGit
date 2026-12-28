@@ -65,7 +65,11 @@ fn the_interface_reaches_git_only_through_the_engine() {
     assert_eq!(offenders("rgit/src", &[], &["process::Command"]), [""; 0]);
     // Neither is a part of a repository: they are the window's own memory.
     assert_eq!(
-        offenders("rgit/src", &["session.rs", "commands.rs"], &["std::fs"]),
+        offenders(
+            "rgit/src",
+            &["session.rs", "commands.rs", "reports.rs"],
+            &["std::fs"]
+        ),
         [""; 0]
     );
 }

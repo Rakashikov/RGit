@@ -260,6 +260,11 @@ news, and a commit is told once. More than three at a time become one that leads
 The name stands beside the message, quiet when it is the usual one and yellow when it is not. The question before the commit shows both
 addresses, and the main button takes the usual one. Nothing is asked where no author was set for the project.
 
+## Reporting a problem
+
+After a crash a note at the next start says so once and stays until it is closed. The report is shown as it is, in a field that can be
+changed. The words above it say that it goes nowhere by itself and that issues are public.
+
 ## Before a commit
 
 Only what was added is looked at. No findings, no window. "Back" has the focus, and a secret is never shown in full.

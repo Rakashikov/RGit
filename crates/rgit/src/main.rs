@@ -3,18 +3,12 @@
 use std::path::PathBuf;
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, component::TitleBar};
-use rgit::{actions, inbox, session, theme, update, workspace::Workspace};
+use rgit::{actions, inbox, reports, session, theme, update, workspace::Workspace};
 use rgit_update::Updater;
-use tracing_subscriber::EnvFilter;
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            // Only what is ours. GPUI looks for a font that does not exist on purpose, and
-            // for graphics debugging tools, and complains about both at every start.
-            EnvFilter::new("off,rgit=info,rgit_core=info,gpui=error,gpui_component=warn")
-        }))
-        .init();
+    let file = session::default_file();
+    reports::begin(file.as_deref());
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
     gpui_kit::application()
@@ -24,7 +18,7 @@ fn main() {
             inbox::introduce(cx);
             theme::init(cx);
             actions::init(cx);
-            session::init(session::default_file(), cx);
+            session::init(file.clone(), cx);
             update::init(Updater::of_this_program(), cx);
             // A repository named on the command line, or the tabs of the last time.
             let paths = match path {
@@ -46,8 +40,11 @@ fn main() {
                 display_id,
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("RGit");
+                if let Some(file) = &file {
+                    reports::tell(reports::Files::beside(file), window, cx);
+                }
                 cx.new(|cx| {
                     let workspace = Workspace::new(paths, window, cx);
                     workspace.introduce(cx);

@@ -7063,6 +7063,7 @@ name = "rgit"
 version = "0.1.9"
 dependencies = [
  "async-channel",
+ "backtrace",
  "embed-resource",
  "gpui-kit",
  "rgit-core",

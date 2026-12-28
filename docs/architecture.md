@@ -312,6 +312,7 @@ Decisions of a file wait while another one is on the screen, for as long as the 
 | A service such as GitHub | `rgit-hosting`, in a file of its own when it speaks its own language, like `azure.rs`. Its card is in `connect.rs`, its sign in `services.rs`. It must not be needed to open a repository |
 | Motion | The curves and clocks in `rgit/src/motion.rs`. A view stops asking for frames when nothing moves |
 | A light for something that was done | A `Cue` in `rgit/src/effects.rs`, played where the event arrives |
+| Something for the log or a report | `tracing`, and `rgit/src/reports.rs`. It takes out passwords and the home folder; do not log what is in files |
 | A button, a field, a tab | `rgit/src/controls.rs`, so that sizes agree everywhere |
 
 Split a crate off when a part has its own state and lifecycle, not because a file is long.

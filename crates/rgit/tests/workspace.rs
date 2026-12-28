@@ -25,7 +25,7 @@ use rgit::{
     actions::{
         self, Browse, CheckForUpdates, FindInHistory, GoBack, GoToChanges, Highlight,
         HighlightAuthor, NextOfAuthor, OpenSelected, Perform, PushWithTags, Redo, RedoSteps,
-        SelectNext, SelectPrevious, ShowLog, ShowRuns, ToggleExplorer, ToggleFile,
+        ReportProblem, SelectNext, SelectPrevious, ShowLog, ShowRuns, ToggleExplorer, ToggleFile,
         ToggleSeparateChanges, ToggleSummary, ToggleTerminal, Undo, UndoSteps,
     },
     activity::{Kind, Mark},
@@ -37,6 +37,7 @@ use rgit::{
     motion::Motion,
     project::Project,
     rail::Screen,
+    reports::{self, Files},
     repository::{LabelKind, Repository, RepositoryEvent},
     runs::log::Log,
     search::Mode,
@@ -4613,4 +4614,45 @@ async fn the_start_animation_gives_way_to_a_click(cx: &mut TestAppContext) {
     assert_eq!(screen(cx), rgit::rail::Screen::Git);
     f.in_window(cx, |window, cx| window.click("Files", cx));
     assert_eq!(screen(cx), rgit::rail::Screen::Files);
+}
+
+#[gpui_kit::test]
+async fn a_problem_is_reported_by_hand(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    // From "About", which makes room for it.
+    f.dispatch(actions::ShowAbout, cx);
+    let wait = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            f.in_window(cx, |window, cx| window.render_frame(cx));
+        }
+    };
+    wait(cx);
+    f.in_window(cx, |window, cx| window.click("report a problem", cx));
+    wait(cx);
+    f.in_window(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.click("copy report", cx);
+    });
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    let copied = copied.unwrap();
+    assert!(copied.contains(concat!("RGit ", env!("CARGO_PKG_VERSION"))));
+    assert!(copied.contains("Git 2.") && !copied.contains("The crash"));
+    f.in_window(cx, |window, cx| window.press("escape", cx));
+    wait(cx);
+
+    // A crash of the last time is told, once, and is part of the report.
+    let folder = tempfile::tempdir().unwrap();
+    let files = Files::beside(&folder.path().join("session.json"));
+    std::fs::write(&files.crash, "it broke here").unwrap();
+    f.in_window(cx, |window, cx| reports::tell(files.clone(), window, cx));
+    wait(cx);
+    f.in_window(cx, |window, cx| window.click("report the crash", cx));
+    wait(cx);
+    f.in_window(cx, |window, cx| window.click("copy report", cx));
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert!(copied.unwrap().contains("The crash\n```\nit broke here"));
+    assert!(!files.crash.exists());
+    f.dispatch(ReportProblem, cx);
 }

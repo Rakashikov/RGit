@@ -51,6 +51,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/rgit.exe dist/rgit-x64.exe
+          Compress-Archive target/release/rgit.pdb dist/rgit-x64-symbols.zip
 
       - name: Installer
         run: |
@@ -74,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $files = 'dist/RGit-Setup-x64.exe', 'dist/rgit-x64.exe', 'dist/update.signed'
+          $files = 'dist/RGit-Setup-x64.exe', 'dist/rgit-x64.exe', 'dist/update.signed', 'dist/rgit-x64-symbols.zip'
           gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft --generate-notes --title "RGit $env:VERSION"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gh release edit $env:GITHUB_REF_NAME --draft=false --latest

@@ -351,7 +351,7 @@ fn shortened(mut text: String, most: usize) -> String {
 }
 
 /// An address can carry a password or a token. Neither belongs into a file or on the screen.
-fn without_secrets(text: &str) -> String {
+pub fn without_secrets(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {

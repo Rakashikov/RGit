@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+backtrace.workspace = true
 rgit-core.workspace = true
 rgit-graph.workspace = true
 rgit-hosting.workspace = true

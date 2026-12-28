@@ -738,6 +738,7 @@ impl Project {
                     .id::<Refused>()
             }
             RepositoryEvent::Failed { title, said } => {
+                tracing::warn!(%title, %said, "failed");
                 effects::play(Cue::Failed, cx);
                 self.is_publishing = false;
                 self.sending = None;

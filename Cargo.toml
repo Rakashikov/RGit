@@ -18,6 +18,9 @@ rgit-symbols = { path = "crates/rgit-symbols" }
 rgit-update = { path = "crates/rgit-update" }
 
 async-channel = "2.5"
+# The way to a crash as plain addresses: the standard library shows none without a file of symbols. In
+# the tree already, through GPUI.
+backtrace = "0.3"
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "revision", "max-performance"] }
 gpui-kit = "1.1.0"
 # The session file. Both are in the tree already, through GPUI.
@@ -70,7 +73,9 @@ debug = false
 [profile.release]
 codegen-units = 1
 lto = "thin"
-strip = "symbols"
+# On Windows they are in a file of their own, which finds the place of a crash: `tools/where.ps1`.
+debug = "line-tables-only"
+strip = "none"
 
 # `just profile`: release speed with symbols for a profiler.
 [profile.profiling]

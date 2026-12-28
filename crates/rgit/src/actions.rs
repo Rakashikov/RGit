@@ -416,6 +416,8 @@ gpui_kit::actions!(
         ShowSettings,
         ShowShortcuts,
         ShowAbout,
+        /// Everything somebody needs to know about a problem, to look at and to copy.
+        ReportProblem,
         CheckForUpdates,
         /// Puts the new version in place and starts it.
         RestartToUpdate,
@@ -818,6 +820,7 @@ fn menus() -> [Menu; 7] {
         Menu::new("Help").items([
             MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
             MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action("Report a Problem…", ReportProblem),
             line(),
             MenuItem::action("About RGit", ShowAbout),
         ]),

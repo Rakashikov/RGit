@@ -3,11 +3,20 @@
 1. Set `version` in `Cargo.toml` and run `cargo check`, so that `Cargo.lock` follows.
 2. Commit, then `git tag v0.2.0` and push the commit and the tag.
 
-The workflow `release.yml` tests, builds and signs, and publishes three files: the installer, the
-program, and `update.signed`. Every installed RGit finds them within six hours, or at its next start.
+The workflow `release.yml` tests, builds and signs, and publishes four files: the installer, the
+program, `update.signed`, and `rgit-x64-symbols.zip` with the names of the functions, for reports about crashes. Every installed RGit finds them within six hours, or at its next start.
 
 A broken release is replaced by one with a higher number. Deleting it does not bring anybody back:
 RGit never goes to an older version.
+
+## Reading a crash
+
+A report has the message, the place, and addresses. With the program and the unpacked symbols of the
+release it names, the addresses become functions, files and lines:
+
+```powershell
+tools\where.ps1 -Program rgit-x64.exe -Symbols rgit.pdb -Report crash.txt
+```
 
 ## The key
 

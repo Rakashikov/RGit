@@ -1,0 +1,76 @@
+# Every push and every proposal is checked, so that a release does not find out first.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the check of the last one useless.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-deny
+      - name: Format
+        run: cargo fmt --all --check
+      # Without the tests, too: they switch on functions of the library that the program does not have.
+      - name: Lint the program
+        run: cargo clippy --workspace --locked -- -D warnings
+      - name: Lint everything
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Licences and known vulnerabilities
+        run: cargo deny check
+
+  test:
+    name: test ${{ matrix.part }} of 3
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # All parts build the same.
+          shared-key: test
+          save-if: ${{ matrix.part == 1 }}
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - name: Test
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo nextest run --workspace --locked --profile ci --partition slice:${{ matrix.part }}/3 2>&1 | Tee-Object -Variable said
+          if ($LASTEXITCODE) {
+            # The log needs an account. These lines are on the page of the run for everybody.
+            $failed = $said | Select-String '^\s+(FAIL|TIMEOUT) ' -CaseSensitive | ForEach-Object { $_.Line.Trim() } | Select-Object -Unique
+            "::error::" + ((@("$(@($failed).Count) failed") + $failed) -join '%0A')
+            $said | Select-String ' panicked at |^error' -CaseSensitive -Context 0, 3 | Select-Object -First 8 |
+              ForEach-Object { "::error::" + ((@($_.Line) + $_.Context.PostContext) -join '%0A') }
+            exit 1
+          }

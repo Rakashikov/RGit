@@ -100,6 +100,7 @@ pub const INTRO_TIP: Pixels = px(2.5);
 pub const BIG_LOGO_SIZE: Pixels = px(104.);
 pub const ABOUT_STAGE: Pixels = px(168.);
 pub const ABOUT_WIDTH: Pixels = px(440.);
+pub const REPORT_HEIGHT: Pixels = px(340.);
 pub const CODE_SIZE_WIDTH: Pixels = px(48.);
 pub const AUTHOR_CHIP_WIDTH: Pixels = px(180.);
 pub const WIDE_DIALOG_WIDTH: Pixels = px(760.);

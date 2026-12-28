@@ -2,3 +2,7 @@
 fail-fast = false
 # Tests with long chains of Git commands are slow on a busy machine. One that hangs still ends.
 slow-timeout = { period = "20s", terminate-after = 9 }
+
+# The computers of GitHub have few cores and a slow disk.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 10 }

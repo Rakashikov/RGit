@@ -37,12 +37,12 @@ use crate::{
         Highlight, HighlightAuthor, NewBranchHere, NewRepository, NewTagHere, NextChange,
         NextOfAuthor, NextTab, OnRequest, OpenOnline, OpenPage, OpenPath, OpenRepository, OpenUrl,
         Page, Perform, PreviousChange, PreviousOfAuthor, PreviousTab, Pull, Push, PushOptions,
-        PushWithTags, Question, Redo, RedoSteps, Refresh, ReopenTab, RestartToUpdate, ShowAbout,
-        ShowBlame, ShowContent, ShowDiff, ShowFiles, ShowGit, ShowHistory, ShowLog, ShowMine,
-        ShowOnly, ShowPalette, ShowRuns, ShowRunsOf, ShowSettings, ShowShortcuts, ShowStart,
-        ShowSummary, StashAll, ToggleExplorer, ToggleFolders, ToggleLayers, ToggleOverview,
-        ToggleSeparateChanges, ToggleSidebar, ToggleSpaces, ToggleSplit, ToggleSummary,
-        ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
+        PushWithTags, Question, Redo, RedoSteps, Refresh, ReopenTab, ReportProblem,
+        RestartToUpdate, ShowAbout, ShowBlame, ShowContent, ShowDiff, ShowFiles, ShowGit,
+        ShowHistory, ShowLog, ShowMine, ShowOnly, ShowPalette, ShowRuns, ShowRunsOf, ShowSettings,
+        ShowShortcuts, ShowStart, ShowSummary, StashAll, ToggleExplorer, ToggleFolders,
+        ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSpaces,
+        ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
     },
     command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
@@ -57,6 +57,7 @@ use crate::{
     motion, palette,
     project::{Project, open_page},
     rail::Screen,
+    reports,
     repository::{self, Repository, RepositoryEvent, folder_name},
     runs::watch::WatchEvent,
     search::Mode,
@@ -828,6 +829,10 @@ impl Workspace {
         });
     }
 
+    fn report_problem(&mut self, _: &ReportProblem, window: &mut Window, cx: &mut Context<Self>) {
+        reports::open(window, cx);
+    }
+
     fn show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
         if !window.has_active_dialog(cx) {
             about::open(window, cx);
@@ -1286,6 +1291,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(Self::report_problem))
             .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::restart_to_update))
             .on_action(cx.listener(|this, OpenPath(path): &OpenPath, window, cx| {

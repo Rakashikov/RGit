@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use rgit_core::GitCommand;
 
-use crate::{controls, graph, logo::logo, motion, theme, update};
+use crate::{controls, graph, logo::logo, motion, reports, theme, update};
 
 /// How long the sign draws itself.
 const DRAWING: Duration = Duration::from_millis(1100);
@@ -132,11 +132,11 @@ impl Render for About {
                 h_flex()
                     .gap_2()
                     .child(link("source code", "Source code", SOURCE.into()))
-                    .child(link(
-                        "report a problem",
-                        "Report a problem",
-                        format!("{SOURCE}/issues/new"),
-                    ))
+                    .child(
+                        controls::action("report a problem")
+                            .label("Report a problem")
+                            .on_click(|_, window, cx| reports::open(window, cx)),
+                    )
                     .child(div().flex_1())
                     .child(
                         controls::icon("copy versions")
