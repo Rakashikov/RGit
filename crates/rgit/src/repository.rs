@@ -88,6 +88,8 @@ pub struct Repository {
     patience: Option<Task<()>>,
     /// The command that runs, or ran last, in the command history.
     logged: Option<u64>,
+    /// The assistant that waits for the end of what runs.
+    guest: Option<Guest>,
     /// The next one is a fetch nobody has asked for.
     starts_routine: bool,
     fetched: Option<i64>,
@@ -300,6 +302,11 @@ pub enum RepositoryEvent {
 
 impl EventEmitter<RepositoryEvent> for Repository {}
 
+struct Guest {
+    who: SharedString,
+    end: Sender<Result<String, String>>,
+}
+
 /// How commands from the terminal are called in the command history.
 pub const TYPED: &str = "Terminal";
 
@@ -469,6 +476,7 @@ impl Repository {
             is_slow: false,
             patience: None,
             logged: None,
+            guest: None,
             starts_routine: false,
             failure: None,
             distrusted: None,
@@ -1354,6 +1362,8 @@ impl Repository {
                     let undoable = step.is_some();
                     if let Some(step) = step {
                         this.record([*step], cx);
+                    } else if operation != Operation::Fetch {
+                        this.tell_guest(Ok("nothing is different now"));
                     }
                     cx.emit(RepositoryEvent::Performed {
                         operation: Box::new(operation),
@@ -1365,6 +1375,7 @@ impl Repository {
                     this.end_activity(activity::End::Failed, cx);
                     this.record([*step], cx);
                     let said = error.to_string();
+                    this.tell_guest(Err(&format!("It was only done in part. {said}")));
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Failed, &said, cx);
                     }
@@ -1377,6 +1388,10 @@ impl Repository {
                 Outcome::Paused { said, step } => {
                     this.end_activity(activity::End::Quiet, cx);
                     this.record(step.map(|step| *step), cx);
+                    this.tell_guest(Err(&format!(
+                        "Git has stopped in the middle, usually because of conflicts. The user \
+                         has to settle them in RGit, or can abort there. {said}"
+                    )));
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Paused, &said, cx);
                     }
@@ -1392,6 +1407,48 @@ impl Repository {
         if !self.is_routine {
             self.is_slow = asks_server;
             self.tell(&told, false, cx);
+        }
+    }
+
+    /// Makes a change that an assistant has asked for, and tells it the end. `None` when something
+    /// else runs: a wish from outside never waits in the line of the user.
+    pub fn perform_for(
+        &mut self,
+        who: SharedString,
+        operation: Operation,
+        cx: &mut Context<Self>,
+    ) -> Option<Receiver<Result<String, String>>> {
+        let end = self.let_in(who)?;
+        self.perform(operation, cx);
+        Some(end)
+    }
+
+    /// Takes back the last step for an assistant, also on servers. Ask before.
+    pub fn undo_for(
+        &mut self,
+        who: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<Receiver<Result<String, String>>> {
+        self.journal.next_undo()?;
+        let end = self.let_in(who)?;
+        self.undo(1, false, cx);
+        Some(end)
+    }
+
+    fn let_in(&mut self, who: SharedString) -> Option<Receiver<Result<String, String>>> {
+        if self.running.is_some() || !self.queue.is_empty() {
+            return None;
+        }
+        let (end, receiver) = async_channel::bounded(1);
+        self.guest = Some(Guest { who, end });
+        Some(receiver)
+    }
+
+    /// Only the first word counts: the more precise one comes first.
+    fn tell_guest(&mut self, end: Result<&str, &str>) {
+        if let Some(guest) = self.guest.take() {
+            let end = end.map(str::to_owned).map_err(str::to_owned);
+            let _ = guest.end.try_send(end);
         }
     }
 
@@ -1581,6 +1638,7 @@ impl Repository {
                 this.keep_journal(cx);
                 if let (Some(error), Some(failed)) = (error, all.get(done)) {
                     let said = format!("{}: {error}", failed.title());
+                    this.tell_guest(Err(&said));
                     if let Some(logged) = this.logged {
                         commands::finish(logged, End::Failed, &said, cx);
                     }
@@ -1654,7 +1712,11 @@ impl Repository {
     }
 
     fn log(&mut self, title: &str, command: &str, cx: &mut App) {
-        self.logged = Some(commands::begin(&self.path, title, command, cx));
+        let title = match &self.guest {
+            Some(guest) => format!("{title} (asked by {})", guest.who),
+            None => title.to_owned(),
+        };
+        self.logged = Some(commands::begin(&self.path, &title, command, cx));
     }
 
     /// The one place where the repository is changed, so two changes never overlap.
@@ -1705,6 +1767,10 @@ impl Repository {
                 this.patience = None;
                 this.is_staging = false;
                 let is_done = result.is_ok();
+                let problem = result.as_ref().err().map(|error| match error {
+                    rgit_core::Error::Stopped => "The user has stopped it.".to_owned(),
+                    error => error.to_string(),
+                });
                 let end = match &result {
                     Ok(_) => activity::End::Done,
                     Err(rgit_core::Error::Stopped) => activity::End::Quiet,
@@ -1738,6 +1804,7 @@ impl Repository {
                         }
                     }
                 }
+                this.tell_guest(problem.as_deref().map_or(Ok("done"), Err));
                 // What nobody has asked for may fail without taking anything else along.
                 if !this.is_routine {
                     if !is_done {

@@ -14,6 +14,7 @@ rgit-symbols Symbols, Outline                      what a name in the code stand
 
 rgit-hosting Service, Client, Review               GitHub, GitLab and others; only rgit uses it
 rgit-update  Updater, Note, Ready                  new versions of RGit itself; only rgit uses it
+rgit-mcp     House, Access, Plan, Door             AI assistants; uses rgit-core and rgit-hosting
 ```
 
 Dependencies point down only. `rgit-core` runs without a window, `rgit-graph` and `rgit-symbols` without Git.
@@ -271,6 +272,26 @@ repository. Changing it is `Operation::SetAuthor`, which writes only to the conf
 - `Operation::Split` makes all commits or none. Every piece says what it was when the user saw it, so a file that has changed since then
   is refused instead of committed half. It is one step of the undo.
 - `rgit/src/split.rs` is the page. Pieces are known by their content, so the plan survives when the files are read again.
+
+## An assistant, from its question to the undo
+
+```text
+Claude Code, Cursor ...
+        |  JSON, one message on a line
+    rgit --mcp                             no window; reads session.json for every call
+        |            \
+     reading          a Wish through the Door      127.0.0.1, with a key beside the session
+        |                    |
+      Repo             assistants.rs in the window
+                             |  plan -> question -> plan again
+                       Repository::perform_for     like every other change
+```
+
+- `access.rs` says what is open. `read.rs` and `logs.rs` answer, `tools.rs` describes the tools, and every answer goes
+  through `hide_secrets`.
+- `plan` makes an `Operation` out of a `Wish`, or says why not. It runs twice when the user was asked: a yes counts only
+  for what was shown.
+- `Answer::begin` is the last moment to turn back. The assistant is never told that nothing was done while something is.
 
 ## Copies of uncommitted files
 

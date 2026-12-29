@@ -50,6 +50,8 @@ fn dependencies(name: &str) -> String {
 fn the_engine_does_not_know_the_interface() {
     assert!(!dependencies("rgit-core").contains("gpui"));
     assert!(!dependencies("rgit-update").contains("gpui"));
+    assert!(!dependencies("rgit-mcp").contains("gpui"));
+    assert!(!dependencies("rgit-core").contains("rgit-mcp"));
 }
 
 #[test]
@@ -72,6 +74,19 @@ fn the_interface_reaches_git_only_through_the_engine() {
         ),
         [""; 0]
     );
+}
+
+/// An assistant that reads must not find a way around the window, where the user is asked.
+#[test]
+fn assistants_change_nothing_by_themselves() {
+    let ways = [
+        "repo.perform",
+        "repo.revert(",
+        "repo.type_in(",
+        "GitCommand",
+        "process::",
+    ];
+    assert_eq!(offenders("rgit-mcp/src", &[], &ways), [""; 0]);
 }
 
 #[test]

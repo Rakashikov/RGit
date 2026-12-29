@@ -7069,6 +7069,7 @@ dependencies = [
  "rgit-core",
  "rgit-graph",
  "rgit-hosting",
+ "rgit-mcp",
  "rgit-update",
  "serde",
  "serde_json",
@@ -7105,6 +7106,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "ureq",
+]
+
+[[package]]
+name = "rgit-mcp"
+version = "0.2.0"
+dependencies = [
+ "rgit-core",
+ "rgit-hosting",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

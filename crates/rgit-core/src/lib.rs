@@ -9,6 +9,7 @@
 //! The reasoning is in `docs/architecture.md`.
 
 mod aligned;
+mod asked;
 mod bisect;
 mod command;
 mod conflict;
@@ -58,6 +59,7 @@ pub fn local_offset() -> i32 {
 }
 
 pub use aligned::{Aligned, Numbered};
+pub use asked::{LogEntry, LogFilter, hide_secrets, is_private};
 pub use bisect::{Bisect, Verdict};
 pub use command::{GitCommand, Stop};
 pub use conflict::{Choice, Conflicts, Part, Seen, Side, shown};

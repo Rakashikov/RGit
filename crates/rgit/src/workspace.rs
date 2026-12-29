@@ -28,6 +28,8 @@ use gpui_kit::{
     size,
 };
 
+use rgit_mcp::door::Door;
+
 use crate::{
     about,
     actions::{
@@ -44,7 +46,7 @@ use crate::{
         ToggleLayers, ToggleOverview, ToggleSeparateChanges, ToggleSidebar, ToggleSpaces,
         ToggleSplit, ToggleSummary, ToggleTerminal, ToggleTimeline, TrustFolder, Undo, UndoSteps,
     },
-    command_history, commands, connect, controls,
+    assistants, command_history, commands, connect, controls,
     dialogs::{self, Field, Questions},
     diff::FileView,
     effects::{self, Effects},
@@ -103,6 +105,9 @@ pub struct Workspace {
     place: WindowPlace,
     _fetching: Task<()>,
     _asking: Task<()>,
+    /// Where assistants come in, while the user lets them.
+    pub(crate) door: Option<Door>,
+    _assistants: [Task<()>; 2],
     _remembering: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -162,6 +167,7 @@ impl Workspace {
             cx.on_release(|this, cx| this.remember(cx)),
             cx.on_app_quit(|this, cx| {
                 this.remember(cx);
+                this.door = None;
                 session::flush(cx);
                 async {}
             }),
@@ -210,6 +216,9 @@ impl Workspace {
         cx.on_system_notification_response(move |response, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
+                if response.tag == assistants::TAG {
+                    return;
+                }
                 let _ = view.update(cx, |this, cx| match this.told.remove(&response.tag) {
                     Some(Some(target)) => this.go_to(target, window, cx),
                     _ => this.show_mine(window, cx),
@@ -235,6 +244,8 @@ impl Workspace {
             place: window.window_bounds().into(),
             _fetching: fetching,
             _asking: asking,
+            door: None,
+            _assistants: assistants::listen(window, cx),
             _remembering: remembering,
             _subscriptions: subscriptions,
             inbox,

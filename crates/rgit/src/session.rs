@@ -13,6 +13,7 @@ use std::sync::{
 use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
 use rgit_core::{Editor, Rules};
 use rgit_hosting::Service;
+use rgit_mcp::Assistants;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -41,6 +42,9 @@ pub struct Session {
     pub version: Option<String>,
     /// Connected accounts. Their tokens stay with Git's credential helper.
     pub accounts: Vec<Account>,
+    /// What AI assistants may look at and change. `rgit --mcp` reads it from the file.
+    #[serde(deserialize_with = "state::lenient")]
+    pub assistants: Assistants,
     /// Names to commit under.
     #[serde(deserialize_with = "state::lenient_list")]
     pub people: Vec<Person>,
@@ -229,6 +233,13 @@ pub fn default_file() -> Option<PathBuf> {
         from("XDG_CONFIG_HOME").or_else(|| from("HOME").map(|home| home.join(".config")))
     };
     dir.map(|dir| dir.join("RGit").join("session.json"))
+}
+
+impl Session {
+    /// Where it is saved.
+    pub fn file(&self) -> Option<&PathBuf> {
+        self.file.as_ref()
+    }
 }
 
 pub fn session(cx: &App) -> &Session {

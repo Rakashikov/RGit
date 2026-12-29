@@ -228,7 +228,7 @@ fn look<'a>(
             });
         }
     };
-    if rules.secrets && is_new && is_private(name) {
+    if rules.secrets && is_new && is_private_file(name) {
         let text = "Settings of one computer, often with passwords".to_owned();
         add(None, Trouble::PrivateFile, text);
     }
@@ -273,7 +273,7 @@ fn is_marker(text: &str) -> bool {
 }
 
 /// `.env` and its relatives, but not the example that everybody copies.
-fn is_private(name: &str) -> bool {
+pub(crate) fn is_private_file(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(".env") else {
         return false;
     };
@@ -389,7 +389,7 @@ fn is_upper(letter: char) -> bool {
 }
 
 /// The line with its secrets made unreadable, when it has any.
-fn secret(line: &str) -> Option<String> {
+pub(crate) fn secret(line: &str) -> Option<String> {
     if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY") {
         return Some("A private key".to_owned());
     }
@@ -573,10 +573,10 @@ mod tests {
     #[test]
     fn examples_of_private_files_are_not_private() {
         for name in [".env", ".env.local", ".env.production"] {
-            assert!(is_private(name), "{name}");
+            assert!(is_private_file(name), "{name}");
         }
         for name in [".env.example", ".env.dist", ".envrc", "env", ".environment"] {
-            assert!(!is_private(name), "{name}");
+            assert!(!is_private_file(name), "{name}");
         }
     }
 

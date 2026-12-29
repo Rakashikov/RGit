@@ -9,6 +9,7 @@ pub mod actions;
 pub mod activity;
 mod additions;
 mod ansi;
+pub mod assistants;
 pub mod authors;
 mod chart;
 pub mod choices;

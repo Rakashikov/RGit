@@ -265,6 +265,11 @@ addresses, and the main button takes the usual one. Nothing is asked where no au
 After a crash a note at the next start says so once and stays until it is closed. The report is shown as it is, in a field that can be
 changed. The words above it say that it goes nowhere by itself and that issues are public.
 
+## Assistants
+
+A question of an assistant names who asks, the project, what would be done and what may be lost. It can come while somebody is typing, so
+the Enter key never says yes to it. Closing it is a no. A push and an undo are always asked for.
+
 ## Before a commit
 
 Only what was added is looked at. No findings, no window. "Back" has the focus, and a secret is never shown in full.

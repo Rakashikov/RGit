@@ -56,6 +56,10 @@ use rgit_hosting::{
     Checks, Job, Matter, Place, Remark, Request, Review, Role, Run, RunState, Service, Thread,
     Verdict,
 };
+use rgit_mcp::{
+    Allowed, Assistants, Edits,
+    door::{self, Wish},
+};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -4655,4 +4659,179 @@ async fn a_problem_is_reported_by_hand(cx: &mut TestAppContext) {
     assert!(copied.unwrap().contains("The crash\n```\nit broke here"));
     assert!(!files.crash.exists());
     f.dispatch(ReportProblem, cx);
+}
+
+/// An assistant on the other side of the door, and what it hears in the end.
+struct Assistant {
+    session: PathBuf,
+    project: PathBuf,
+}
+
+impl Assistant {
+    async fn meet(
+        dir: tempfile::TempDir,
+        edits: Edits,
+        cx: &mut TestAppContext,
+    ) -> (Fixture, Self) {
+        let session = dir.path().join(".git").join("session.json");
+        let project = dir.path().to_owned();
+        let f = Fixture::open_saving(dir, Some(session.clone()), cx).await;
+        cx.update(|cx| {
+            session::update(cx, |session| {
+                session.assistants = Assistants {
+                    is_on: true,
+                    projects: vec![Allowed {
+                        path: project.clone(),
+                        edits,
+                    }],
+                };
+            });
+        });
+        let this = Self { session, project };
+        let door = this.session.with_file_name("session-door.json");
+        this.wait(cx, |_| door.exists());
+        (f, this)
+    }
+
+    /// Time goes on until it is so.
+    fn wait(&self, cx: &mut TestAppContext, mut is_so: impl FnMut(&mut TestAppContext) -> bool) {
+        for _ in 0..1_000 {
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            if is_so(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it never came");
+    }
+
+    fn ask(&self, wish: Wish) -> std::thread::JoinHandle<Result<String, String>> {
+        let (session, project) = (self.session.clone(), self.project.clone());
+        std::thread::spawn(move || door::knock(&session, &project, "Claude".into(), wish))
+    }
+
+    /// For a wish that needs no question, or gets a no from RGit itself.
+    fn hear(&self, wish: Wish, f: &Fixture, cx: &mut TestAppContext) -> Result<String, String> {
+        let asked = self.ask(wish);
+        self.wait(cx, |_| asked.is_finished());
+        assert!(!f.has_question(cx));
+        asked.join().unwrap()
+    }
+
+    /// The user presses this button when the question comes.
+    fn hear_after(
+        &self,
+        wish: Wish,
+        press: &'static str,
+        f: &Fixture,
+        cx: &mut TestAppContext,
+    ) -> Result<String, String> {
+        let asked = self.ask(wish);
+        self.wait(cx, |cx| f.has_question(cx));
+        f.in_window(cx, |window, cx| window.click(press, cx));
+        self.wait(cx, |_| asked.is_finished());
+        asked.join().unwrap()
+    }
+}
+
+impl Fixture {
+    fn has_question(&self, cx: &mut TestAppContext) -> bool {
+        cx.update_window(self.window, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+}
+
+fn wish_to_commit(message: &str, path: &str) -> Wish {
+    Wish::Commit {
+        message: message.into(),
+        paths: vec![path.into()],
+    }
+}
+
+#[gpui_kit::test]
+async fn an_assistant_asks_before_it_changes_something(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("new"), "text\n").unwrap();
+    let (f, claude) = Assistant::meet(dir, Edits::AskAlways, cx).await;
+    let before = f.git(["rev-parse", "HEAD"]);
+
+    let said = claude.hear_after(wish_to_commit("Work", "new"), "refuse", &f, cx);
+    assert_eq!(said.unwrap_err(), "The user said no.");
+    assert_eq!(f.git(["rev-parse", "HEAD"]), before);
+
+    let said = claude.hear_after(wish_to_commit("Work", "new"), "allow", &f, cx);
+    assert!(said.unwrap().contains("done"));
+    assert_eq!(f.git(["log", "-1", "--format=%s"]), "Work");
+    // It stands in the history like everything else, and says who it was.
+    cx.update(|cx| {
+        let title = f
+            .repository(cx)
+            .journal()
+            .next_undo()
+            .map(|step| step.title().to_owned());
+        assert!(title.is_some());
+    });
+
+    // Taking it back is always a question.
+    let said = claude.hear_after(Wish::Undo {}, "allow", &f, cx);
+    said.unwrap();
+    assert_eq!(f.git(["rev-parse", "HEAD"]), before);
+
+    // While the user is asked the files change: the yes was for something else.
+    let asked = claude.ask(wish_to_commit("Work", "new"));
+    claude.wait(cx, |cx| f.has_question(cx));
+    std::fs::write(
+        claude.project.join("new"),
+        "<<<<<<< a\n=======\n>>>>>>> b\n",
+    )
+    .unwrap();
+    f.in_window(cx, |window, cx| window.click("allow", cx));
+    claude.wait(cx, |_| asked.is_finished());
+    asked.join().unwrap().unwrap_err();
+    assert_eq!(f.git(["rev-parse", "HEAD"]), before);
+}
+
+#[gpui_kit::test]
+async fn an_assistant_stays_within_its_limits(cx: &mut TestAppContext) {
+    let dir = repository();
+    std::fs::write(dir.path().join("new"), "text\n").unwrap();
+    let (f, claude) = Assistant::meet(dir, Edits::AskWhenRisky, cx).await;
+    let before = f.git(["rev-parse", "HEAD"]);
+    // Nothing is lost by a commit.
+    let said = claude.hear(wish_to_commit("Work", "new"), &f, cx);
+    assert!(said.unwrap().contains("Work"));
+    assert_ne!(f.git(["rev-parse", "HEAD"]), before);
+    // What is wrong comes back, without a question.
+    assert!(claude.hear(wish_to_commit("Work", "new"), &f, cx).is_err());
+
+    // The user is in the middle of something.
+    f.dispatch(rgit::actions::ShowSettings, cx);
+    assert!(f.has_question(cx));
+    let asked = claude.ask(Wish::Fetch {});
+    claude.wait(cx, |_| asked.is_finished());
+    assert!(asked.join().unwrap().unwrap_err().contains("dialog"));
+    f.in_window(cx, |window, cx| window.close_dialog(cx));
+    claude.wait(cx, |cx| !f.has_question(cx));
+
+    // The user changes their mind.
+    cx.update(|cx| rgit::assistants::set_edits(&claude.project, Edits::Never, cx));
+    let stash = Wish::Stash {
+        message: String::new(),
+    };
+    assert!(
+        claude
+            .hear(stash, &f, cx)
+            .unwrap_err()
+            .contains("does not let you")
+    );
+    cx.update(|cx| session::update(cx, |session| session.assistants.is_on = false));
+    let door = claude.session.with_file_name("session-door.json");
+    claude.wait(cx, |_| !door.exists());
+    assert!(
+        claude
+            .hear(Wish::Undo {}, &f, cx)
+            .unwrap_err()
+            .contains("not open")
+    );
 }

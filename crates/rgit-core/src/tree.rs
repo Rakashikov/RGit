@@ -294,7 +294,12 @@ impl Repo {
     }
 
     /// What is in a file. Of what stands for a file in Git LFS, that file.
-    fn content_of(&self, mut data: Vec<u8>, kind: NodeKind, is_picture: bool) -> FileContent {
+    pub(crate) fn content_of(
+        &self,
+        mut data: Vec<u8>,
+        kind: NodeKind,
+        is_picture: bool,
+    ) -> FileContent {
         let size = data.len() as u64;
         let pointer = Pointer::may_be(size)
             .then(|| Pointer::parse(&data))

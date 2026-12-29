@@ -79,6 +79,8 @@ installed when you close RGit. You can switch this off in the settings.
 - **Local changes your way.** Below the graph, or on a page of their own with unstaged and staged
   files, the diff in full height and the message below it. Switch in the settings.
 - **Your look.** Accent, background, text and code size, compact rows, and which panels are shown.
+- **AI assistants, on your terms.** Claude Code, Cursor and others that speak MCP can ask RGit about the projects you choose: history,
+  conflicts ahead, who uses a name, why a pipeline failed. Changes go through the window, where you are asked and can undo them.
 - **Submodules, Git LFS and `.gitignore`.** See which submodule is at another commit, update it, load large files, and ignore
   a file from its menu.
 - **Your own Git.** Changes run through the `git` you have installed, so hooks, signing and
@@ -142,6 +144,21 @@ Without a path RGit opens the tabs of the last time, or the start screen.
 | `` Ctrl+` `` | Terminal |
 | `F1` | All shortcuts |
 
+## AI assistants
+
+Turn them on in the settings, under AI Assistants, and add the projects they may see. Then connect the assistant. For Claude Code:
+
+```sh
+claude mcp add --scope user rgit -- "C:\path\to\rgit.exe" --mcp
+```
+
+The settings copy this line with the right path, and the same for programs with an `mcpServers` file. For each project you choose whether
+an assistant may only read, has to ask before every change, or only before risky ones. A push and an undo are always a question.
+RGit has to be open for changes, not for reading. There is no tool to force a push, to reset or to delete.
+
+**What an assistant reads goes to the company behind it.** RGit leaves out ignored files and files such as `.env`, and hides what looks
+like a password or a token. It cannot know every secret.
+
 ## When something goes wrong
 
 "Report a Problem" in the menu Help collects the versions and the last lines of the log. After a crash RGit offers that by itself at
@@ -167,6 +184,7 @@ The files lie beside the settings, in `%APPDATA%\RGit`: `session-log.txt` of thi
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.
 - Bitbucket Data Center and Azure DevOps Server only open their pages in the browser. One account for each server, so
   one organisation on Azure DevOps at a time.
+- The server for AI assistants follows the protocol and was tried with a small client of our own, not yet with every assistant.
 - macOS and Linux are untested.
 
 ## Working on RGit
@@ -186,6 +204,7 @@ just test    # only the tests
 | `crates/rgit-graph` | Turns commits into lanes and lines |
 | `crates/rgit-symbols` | Finds what a name in the code stands for |
 | `crates/rgit-hosting` | GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo |
+| `crates/rgit-mcp` | Answers AI assistants, and brings their wishes to the window |
 | `crates/rgit-update` | Finds, checks and installs new versions |
 
 Start with [the architecture](docs/architecture.md). [Releasing](docs/releasing.md) tells how a version

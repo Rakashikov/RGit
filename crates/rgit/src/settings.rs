@@ -19,9 +19,11 @@ use gpui_kit::{
 };
 use rgit_core::{Commit, Editor, ObjectId, Page};
 use rgit_graph::Layout;
+use rgit_mcp::Edits;
 
 use crate::{
     actions::ConnectAccount,
+    assistants,
     authors::{self, Person},
     controls::{self, OnPick},
     dialogs::{self, Field, Questions},
@@ -29,6 +31,7 @@ use crate::{
     graph::{self, Drift, Uncommitted},
     inbox::Pipelines,
     motion::{self, Motion},
+    repository::folder_name,
     services,
     session::{self, EditorChoice, Settings},
     syntax::Token,
@@ -52,6 +55,9 @@ const CODE_FONTS: [&str; 12] = [
     "Ubuntu Mono",
 ];
 
+/// Projects in the menu to choose one from.
+const PROJECTS_OFFERED: usize = 15;
+
 /// The program that the system has for a kind of file.
 const SYSTEM: &str = "The system's program";
 
@@ -64,10 +70,11 @@ enum Section {
     Git,
     Authors,
     Accounts,
+    Assistants,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
@@ -75,6 +82,7 @@ impl Section {
         Self::Git,
         Self::Authors,
         Self::Accounts,
+        Self::Assistants,
     ];
 
     fn name(self) -> &'static str {
@@ -86,6 +94,7 @@ impl Section {
             Self::Git => "Git",
             Self::Authors => "Authors",
             Self::Accounts => "Accounts",
+            Self::Assistants => "AI Assistants",
         }
     }
 
@@ -98,6 +107,7 @@ impl Section {
             Self::Git => IconName::GitBranch,
             Self::Authors => IconName::UserPen,
             Self::Accounts => IconName::CircleUser,
+            Self::Assistants => IconName::Bot,
         }
     }
 }
@@ -914,6 +924,141 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// What AI assistants may see and change.
+    fn assistants(cx: &App) -> Vec<AnyElement> {
+        let session = session::session(cx);
+        let colors = cx.theme();
+        let is_on = session.assistants.is_on;
+        let switch = Switch::new("assistants")
+            .accessibility_label("Let AI assistants in")
+            .checked(is_on)
+            .on_click(|checked, _, cx| {
+                let is_on = *checked;
+                session::update(cx, |session| session.assistants.is_on = is_on);
+            });
+        let mut rows = vec![setting(
+            "Let AI assistants in",
+            "Claude Code, Cursor and others can ask RGit about the projects below. What they \
+             read goes to the company behind them. RGit hides ignored files and the usual kinds \
+             of passwords, but cannot know every secret.",
+            switch,
+            cx,
+        )];
+        if !is_on {
+            return rows;
+        }
+        let copy = h_flex()
+            .gap_1()
+            .child(
+                controls::text("copy command", true, cx)
+                    .label("For Claude Code")
+                    .on_click(|_, window, cx| {
+                        assistants::copy_command(cx);
+                        window.push_notification("Copied. Paste it into a terminal", cx);
+                    }),
+            )
+            .child(
+                controls::text("copy settings", true, cx)
+                    .label("For others")
+                    .on_click(|_, window, cx| {
+                        assistants::copy_settings(cx);
+                        window.push_notification("Copied. Put it into the MCP settings", cx);
+                    }),
+            );
+        rows.push(setting(
+            "Connect an assistant",
+            "Copies what it needs to find RGit. Changes only work while RGit is open.",
+            copy,
+            cx,
+        ));
+        let projects = &session.assistants.projects;
+        rows.extend(projects.iter().map(|project| {
+            let path = project.path.clone();
+            let edits = [
+                ("Only read", Edits::Never),
+                ("Ask me", Edits::AskAlways),
+                ("Ask if risky", Edits::AskWhenRisky),
+            ];
+            let edits = edits.map(|(label, edits)| {
+                let path = path.clone();
+                let pick: OnPick =
+                    Box::new(move |_, _, cx| assistants::set_edits(&path, edits, cx));
+                (label.into(), project.edits == edits, pick)
+            });
+            let id = SharedString::from(path.display().to_string());
+            h_flex()
+                // The same choices stand in every row.
+                .id(id.clone())
+                .flex_none()
+                .min_h(theme::SETTING_HEIGHT)
+                .py_1p5()
+                .gap_4()
+                .text_sm()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_medium().truncate().child(folder_name(&path)))
+                        .child(
+                            div()
+                                .text_size(theme::SMALL_TEXT)
+                                .text_color(colors.muted_foreground)
+                                .truncate()
+                                .child(id),
+                        ),
+                )
+                .child(controls::segments(edits, cx))
+                .child(
+                    controls::text("forbid", true, cx)
+                        .label("Remove")
+                        .on_click(move |_, _, cx| assistants::forbid(&path, cx)),
+                )
+                .into_any_element()
+        }));
+        let is_new = |path: &PathBuf| !projects.iter().any(|one| one.path == *path);
+        let recent = session.recent.iter().map(|recent| recent.path.clone());
+        let known: Vec<_> = recent.filter(is_new).take(PROJECTS_OFFERED).collect();
+        let is_empty = known.is_empty();
+        let add = controls::action("add project")
+            .icon(IconName::Plus)
+            .label("Add a project")
+            .disabled(is_empty)
+            .dropdown_menu(move |mut menu, _, _| {
+                for path in &known {
+                    let label = format!("{}   {}", folder_name(path), path.display());
+                    let path = path.clone();
+                    let item = PopupMenuItem::new(label);
+                    menu = menu
+                        .item(item.on_click(move |_, _, cx| assistants::allow(path.clone(), cx)));
+                }
+                menu
+            });
+        let hint = if projects.is_empty() {
+            "No project is open to them yet."
+        } else {
+            "You are always asked before a push and an undo."
+        };
+        rows.push(
+            h_flex()
+                .flex_none()
+                .py_3()
+                .gap_3()
+                .child(add)
+                .child(
+                    div()
+                        .text_size(theme::SMALL_TEXT)
+                        .text_color(colors.muted_foreground)
+                        .child(hint),
+                )
+                .into_any_element(),
+        );
+        rows
+    }
+}
+
 /// Asks for a program RGit has not found.
 fn ask_editor(now: Option<Editor>, window: &mut Window, cx: &mut App) {
     let (program, arguments) = now.map_or_else(Default::default, |editor| {
@@ -1067,6 +1212,7 @@ impl Render for SettingsView {
             Section::Git => Self::git(&settings, cx),
             Section::Authors => Self::authors(cx),
             Section::Accounts => Self::accounts(cx),
+            Section::Assistants => Self::assistants(cx),
         };
         // One setting after another.
         let rows = rows.into_iter().enumerate().map(|(ix, row)| {

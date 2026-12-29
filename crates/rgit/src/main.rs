@@ -8,6 +8,14 @@ use rgit_update::Updater;
 
 fn main() {
     let file = session::default_file();
+    // An assistant has started it: no window, and the log belongs to the one that is open.
+    if std::env::args_os().nth(1).is_some_and(|one| one == "--mcp") {
+        if let Some(file) = file {
+            // It has gone, or cannot be talked to. There is nobody to tell.
+            let _ = rgit_mcp::run(file);
+        }
+        return;
+    }
     reports::begin(file.as_deref());
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
