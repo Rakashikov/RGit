@@ -1,7 +1,7 @@
 # Making a release
 
 1. Set `version` in `Cargo.toml` and run `cargo check`, so that `Cargo.lock` follows.
-2. Commit, then `git tag v0.2.0` and push the commit and the tag.
+2. Commit, then `git tag v1.0.0` and push the commit and the tag.
 
 The workflow `release.yml` tests, builds and signs, and publishes four files: the installer, the
 program, `update.signed`, and `rgit-x64-symbols.zip` with the names of the functions, for reports about crashes. Every installed RGit finds them within six hours, or at its next start.
