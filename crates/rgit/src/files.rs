@@ -79,6 +79,8 @@ pub struct FilePanel {
     /// What the user has asked for. It is read first and then shown in one go, so that nothing
     /// appears in parts.
     wanted: Showing,
+    /// Since when what belongs on the page is awaited. The page has turned already.
+    awaited: Option<Instant>,
     details: Option<Details>,
     /// In the order in which they are shown.
     rows: Rc<Vec<Row>>,
@@ -336,6 +338,7 @@ impl FilePanel {
             repository,
             showing: Showing::Working,
             wanted: Showing::Working,
+            awaited: None,
             details: None,
             rows: Rc::default(),
             lines: Default::default(),
@@ -442,6 +445,7 @@ impl FilePanel {
         self.restored.take_if(|(list, _)| *list != showing);
         self.wanted = showing.clone();
         self.reading = None;
+        self.awaited = None;
         if showing == Showing::Working {
             if self.showing == showing {
                 return;
@@ -464,6 +468,10 @@ impl FilePanel {
             let details = Some(content.details.clone());
             return self.fill(showing, details, content.changes.clone(), cx);
         }
+        // Another page answers the click at once. In a list the last commit stays until then.
+        if self.showing == Showing::Working && session::settings(cx).separate_changes {
+            self.fill_later(showing.clone(), cx);
+        }
         // It comes with the commits around it, see `content_read`.
         if !matches!(comparison, Comparison::Commit(id) if self.repository.read(cx).is_content_coming(id))
         {
@@ -476,7 +484,7 @@ impl FilePanel {
         let Showing::Commit(id) = self.wanted else {
             return;
         };
-        if self.showing == self.wanted || self.reading.is_some() {
+        if (self.showing == self.wanted && self.awaited.is_none()) || self.reading.is_some() {
             return;
         }
         let repository = self.repository.read(cx);
@@ -520,6 +528,19 @@ impl FilePanel {
         }));
     }
 
+    /// Shows an empty list in place of the uncommitted files, until the right one is there.
+    fn fill_later(&mut self, showing: Showing, cx: &mut Context<Self>) {
+        self.showing = showing;
+        self.awaited = Some(Instant::now());
+        self.details = None;
+        self.rows = Rc::default();
+        self.lay_out();
+        self.selected = None;
+        self.marked.clear();
+        self.anchor = None;
+        self.announce(cx);
+    }
+
     fn fill(
         &mut self,
         showing: Showing,
@@ -528,6 +549,7 @@ impl FilePanel {
         cx: &mut Context<Self>,
     ) {
         self.showing = showing;
+        self.awaited = None;
         self.details = details;
         // Another commit has other folders. Those of the uncommitted files stay as they are.
         self.closed.retain(|(list, _)| *list != List::Commit);
@@ -1524,6 +1546,11 @@ impl FilePanel {
                 "Staged files go into the commit",
             ),
         };
+        let nothing = if self.repository.read(cx).awaits_status().is_some() {
+            "Looking for changes…"
+        } else {
+            nothing
+        };
         // The button is for the selected files. With Shift, or without a selection here, for all.
         let chosen = if self.current_part(cx) == Some(part) && !controls::has_shift(window) {
             self.batch(Some(part), cx)
@@ -1823,7 +1850,10 @@ impl FilePanel {
             )
             .child(
                 header(cx)
-                    .child(div().font_semibold().child(files(self.rows.len())))
+                    .child(div().font_semibold().child(match self.awaited {
+                        Some(_) => "Files".to_owned(),
+                        None => files(self.rows.len()),
+                    }))
                     .child(render_counts(total, cx))
                     .child(div().flex_1())
                     .child(self.render_switch()),
@@ -2423,7 +2453,9 @@ impl Render for FilePanel {
         }
         let is_working = self.showing == Showing::Working;
         let awaits = self.repository.read(cx).awaits_status();
-        let awaits = awaits.filter(|_| is_working && self.rows.is_empty());
+        let awaits = self
+            .awaited
+            .or(awaits.filter(|_| is_working && self.rows.is_empty()));
         let is_clean = is_working && self.rows.is_empty() && awaits.is_none();
         let is_parted = self.is_parted(cx);
         let is_paused = self.repository.read(cx).progress().is_some();

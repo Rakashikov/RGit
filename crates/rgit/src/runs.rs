@@ -42,6 +42,7 @@ use crate::{
         ConnectAccount, CopySelection, Dismiss, FindInHistory, FoldItem, NextChange, OpenSelected,
         PreviousChange, Refresh, SelectNext, SelectPrevious, UnfoldItem,
     },
+    activity::{self, Mark},
     controls::{self, OnPick},
     dialogs,
     files::{header, selected},
@@ -58,12 +59,14 @@ mod map;
 pub mod watch;
 
 use log::{Kind, Line, Link, Log};
-use watch::{LATER, SOON, Watch};
+use watch::{SOON, Watch};
 
 /// Its keys work here, but not while something is typed.
 pub const KEYS: &str = "Runs";
 /// Whoever leafs through the runs does not need to know what is in each of them.
 const PATIENCE: Duration = Duration::from_millis(140);
+/// So long the button that reads again turns at least.
+const SEEN: Duration = Duration::from_millis(450);
 /// So many finished runs are remembered with their jobs.
 const REMEMBERED: usize = 30;
 /// So many bars show how the last runs went.
@@ -140,6 +143,9 @@ pub struct RunsView {
     said: Option<(u64, Said)>,
     logged_at: i64,
     logging: Option<Task<()>>,
+    /// How the button that reads again looks, and what puts it back.
+    refreshed: Mark,
+    refreshing: Option<Task<()>>,
     /// The files of the commit, to know which words of the log are one of them.
     tree: Option<(ObjectId, Arc<Tree>)>,
     visible: Vec<usize>,
@@ -206,6 +212,8 @@ impl RunsView {
             said: None,
             logged_at: 0,
             logging: None,
+            refreshed: Mark::Usual,
+            refreshing: None,
             tree: None,
             visible: Vec::new(),
             rows: Vec::new(),
@@ -284,7 +292,7 @@ impl RunsView {
         self.is_open = is_open;
         if is_open {
             let watch = self.watch.clone();
-            watch.update(cx, |watch, cx| watch.tick(true, cx));
+            watch.update(cx, |watch, cx| watch.tick(SOON, cx));
             self.list_changed(cx);
         }
         cx.notify();
@@ -315,11 +323,8 @@ impl RunsView {
         let now = time::now();
         let is_hurried = self.watch.read(cx).is_hurried();
         let is_going = |state: RunState| state.is_going() || is_hurried;
-        if self.which != Runs::All {
-            let goes = self.list(cx).iter().any(|run| is_going(run.state));
-            if now - self.listed_at >= if goes { SOON } else { LATER } {
-                self.read_list(cx);
-            }
+        if self.which != Runs::All && now - self.listed_at >= SOON {
+            self.read_list(cx);
         }
         let goes = self
             .details
@@ -387,6 +392,54 @@ impl RunsView {
                 }
             });
         }));
+    }
+
+    /// Reads everything on the page once more, and the button says how that went.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing.is_some() {
+            return;
+        }
+        self.watch.update(cx, Watch::refresh);
+        if self.which != Runs::All {
+            self.read_list(cx);
+        }
+        self.read_details(false, cx);
+        if self.chosen_job().map(|job| job.state) == Some(RunState::Running) {
+            self.read_log(cx);
+        }
+        self.refreshed = Mark::Running;
+        self.refreshing = Some(cx.spawn(async move |this, cx| {
+            // A quick answer must be seen, too.
+            cx.background_executor().timer(SEEN).await;
+            while let Ok(true) = this.read_with(cx, |this, cx| {
+                this.watch.read(cx).is_reading()
+                    || this.listing.is_some()
+                    || this.detailing.is_some()
+            }) {
+                cx.background_executor().timer(PATIENCE).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let is_refused = this.watch.read(cx).problem().is_some();
+                this.refreshed = if is_refused { Mark::Failed } else { Mark::Done };
+                cx.notify();
+            });
+            cx.background_executor().timer(SEEN * 3).await;
+            let _ = this.update(cx, |this, cx| {
+                this.refreshed = Mark::Usual;
+                this.refreshing = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn render_refresh(&self, cx: &Context<Self>) -> Button {
+        let button = controls::icon("refresh runs")
+            .flex_none()
+            .accessibility_label("Refresh")
+            .tooltip_with_action("Read again", &Refresh, None)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+        activity::dressed(button, IconName::RefreshCw, self.refreshed, cx)
     }
 
     fn failed(&mut self, problem: Problem, cx: &mut Context<Self>) {
@@ -956,6 +1009,8 @@ impl RunsView {
                     .tooltip("Show all again")
                     .on_click(cx.listener(|this, _, _, cx| this.show(Runs::All, cx)))
             }))
+            .child(div().flex_1())
+            .child(self.render_refresh(cx))
     }
 
     /// How long the runs before this one took, the middle one of them.
@@ -2095,7 +2150,12 @@ impl RunsView {
         if let Some(problem) = watch.problem() {
             return Some(
                 page.child(div().max_w_1_2().text_center().child(problem.clone()))
-                    .child(online)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.render_refresh(cx))
+                            .child(online),
+                    )
                     .into_any_element(),
             );
         }
@@ -2104,7 +2164,8 @@ impl RunsView {
         } else {
             format!("Reading the {}s…", project.service.run())
         };
-        Some(page.child(text).into_any_element())
+        let again = watch.is_read().then(|| self.render_refresh(cx));
+        Some(page.child(text).children(again).into_any_element())
     }
 
     fn render_list(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -2405,9 +2466,7 @@ impl Render for RunsView {
                 this.search.read(cx).focus_handle(cx).focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
-                this.watch.update(cx, Watch::refresh);
-                this.read_list(cx);
-                this.read_details(false, cx);
+                this.refresh(cx);
                 cx.propagate();
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {

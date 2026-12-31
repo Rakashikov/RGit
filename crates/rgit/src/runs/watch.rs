@@ -13,9 +13,10 @@ use crate::{
     time,
 };
 
-/// Seconds between two looks, while something runs on the open page, and otherwise.
+/// Seconds between two looks: at the open page, at the repository on the screen, and at the others.
 pub const SOON: i64 = 10;
-pub const LATER: i64 = 120;
+pub const NEAR: i64 = 30;
+pub const LATER: i64 = 60;
 /// What was just started needs a moment until the service lists it.
 const STARTING: i64 = 60;
 
@@ -142,16 +143,17 @@ impl Watch {
         }
     }
 
-    /// Called every few seconds, while the window can be seen.
-    pub fn tick(&mut self, is_open: bool, cx: &mut Context<Self>) {
+    /// Called every few seconds. Asks again when the list is `age` seconds old.
+    pub fn tick(&mut self, age: i64, cx: &mut Context<Self>) {
         self.follow(cx);
-        let now = time::now();
-        let is_going = self.list.iter().any(|run| run.state.is_going());
-        let often = is_open && (is_going || now < self.hurries_until);
-        let age = now - self.read_at;
-        if age >= if often { SOON } else { LATER } {
+        let age = if self.is_hurried() { SOON } else { age };
+        if time::now() - self.read_at >= age {
             self.refresh(cx);
         }
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
     }
 
     pub fn may_ask(&self) -> bool {

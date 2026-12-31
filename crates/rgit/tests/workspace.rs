@@ -14,7 +14,7 @@ use std::{
 };
 
 use gpui_kit::{
-    Action, AnyWindowHandle, App, AppContext as _, Capslock, Entity, Modifiers,
+    Action, AnyWindowHandle, App, AppContext as _, Capslock, Entity, Focusable as _, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput, ScrollDelta,
     SharedString, TestAppContext, Window, WindowOptions,
     component::WindowExt as _,
@@ -4834,4 +4834,104 @@ async fn an_assistant_stays_within_its_limits(cx: &mut TestAppContext) {
             .unwrap_err()
             .contains("not open")
     );
+}
+
+#[gpui_kit::test]
+async fn a_button_on_a_page_with_a_question_works_wherever_the_focus_is(cx: &mut TestAppContext) {
+    // Not a repository yet, so there is nothing to show but the reason.
+    let f = Fixture::open(tempfile::tempdir().unwrap(), cx).await;
+    f.in_window(cx, |window, cx| {
+        assert!(f.repository(cx).failure().is_some());
+        assert!(f.project(cx).focus_handle(cx).is_focused(window));
+    });
+    git(f.dir.path(), ["init", "-b", "main"]);
+    // A list that is not on the screen takes the focus, as it does when a page is restored.
+    f.in_window(cx, |window, cx| {
+        let list = f.project(cx).history().focus_handle(cx);
+        list.focus(window, cx);
+        window.render_frame(cx);
+        window.click("retry", cx);
+    });
+    f.in_window(cx, |_, cx| assert!(f.repository(cx).failure().is_none()));
+}
+
+#[gpui_kit::test]
+async fn all_commits_opens_before_anything_is_read(cx: &mut TestAppContext) {
+    let f = Fixture::open(repository(), cx).await;
+    cx.update(|cx| session::update(cx, |session| session.settings.separate_changes = true));
+    let head = ObjectId::from_hex(git(f.dir.path(), ["rev-parse", "HEAD"]).as_bytes()).unwrap();
+    f.in_window(cx, |window, cx| {
+        let path = f.dir.path().to_owned();
+        // Like a tab right after the start: nothing of the repository is known.
+        let project = cx.new(|cx| Project::new(path, true, window, cx));
+        let (history, files) = {
+            let project = project.read(cx);
+            (project.history().clone(), project.files().clone())
+        };
+        history.update(cx, |history, cx| history.go_to_changes(cx));
+        assert!(project.read(cx).is_on_changes(cx));
+        history.update(cx, |history, cx| {
+            assert!(history.go_to_commits(window, cx));
+        });
+        assert!(
+            !project.read(cx).is_on_changes(cx),
+            "the page turns at once"
+        );
+
+        // The same when the commit is known, but not what is in it.
+        history.update(cx, |history, cx| history.go_to_changes(cx));
+        files.update(cx, |files, cx| files.show(Showing::Commit(head), cx));
+        assert!(!project.read(cx).is_on_changes(cx));
+        files.update(cx, |files, cx| files.show(Showing::Working, cx));
+        assert!(project.read(cx).is_on_changes(cx), "and back");
+    });
+}
+
+#[gpui_kit::test]
+async fn pipelines_are_read_again_by_a_button(cx: &mut TestAppContext) {
+    let dir = repository();
+    let host = hangs_up();
+    let address = format!("https://{host}/ada/engine.git");
+    git(dir.path(), ["remote", "add", "origin", &address]);
+    let head = git(dir.path(), ["rev-parse", "HEAD"]);
+    let f = Fixture::open(dir, cx).await;
+    cx.update(|cx| {
+        session::update(cx, |session| {
+            session.settings.animations = Motion::Off;
+            session.accounts.push(Account { host, ..nowhere() });
+        });
+    });
+    cx.run_until_parked();
+    f.dispatch(ShowRuns, cx);
+    f.in_window(cx, |window, cx| {
+        let watch = f.project(cx).watch().clone();
+        let list = vec![run(1, &head, RunState::Passed)];
+        watch.update(cx, |watch, cx| watch.arrived(list, cx));
+        assert!(watch.read(cx).problem().is_none());
+        window.render_frame(cx);
+        window.click("refresh runs", cx);
+        assert!(
+            watch.read(cx).is_reading(),
+            "it asks now, however new the list is"
+        );
+    });
+    let mut problem = None;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        problem = cx.update(|cx| f.project(cx).watch().read(cx).problem().cloned());
+        if problem.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(problem.is_some(), "the service has refused");
+    // What was read before is still there, and the button can be used again.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    f.in_window(cx, |window, cx| {
+        let watch = f.project(cx).watch().clone();
+        assert_eq!(watch.read(cx).list().len(), 1);
+        window.render_frame(cx);
+        window.click("refresh runs", cx);
+        assert!(watch.read(cx).is_reading());
+    });
 }

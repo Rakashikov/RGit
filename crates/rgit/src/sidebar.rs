@@ -291,7 +291,8 @@ impl Sidebar {
         let colors = cx.theme();
         let repository = self.repository.read(cx);
         let changes = repository.status().files.len();
-        let has_commits = !repository.history().is_empty();
+        // Before they are read, the page can be opened already.
+        let has_commits = !repository.history().is_empty() || repository.awaits_history().is_some();
         let page = |id: &'static str, label: &'static str, icon, is_shown, is_enabled: bool| {
             h_flex()
                 .id(id)

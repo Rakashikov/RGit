@@ -27,6 +27,8 @@ const DRAWN: f32 = 900.;
 /// The wave leaves the letter. From here on the window can be used.
 const OPENS: f32 = 980.;
 const OVER: f32 = 1560.;
+/// The window opens after this time, however slowly it is drawn: people want to begin.
+const PATIENCE: Duration = Duration::from_millis(1200);
 /// With few animations it only gets visible.
 const FADE: f32 = 260.;
 /// A window that is still being built draws slowly. That must not cost the beginning.
@@ -39,6 +41,7 @@ const PIECES: u8 = 9;
 pub struct Intro {
     /// Milliseconds. `None` when it is over, or was never there.
     passed: Option<f32>,
+    began: Option<Instant>,
     drawn: Option<Instant>,
     /// Where the sign stands in the title bar.
     home: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -48,6 +51,7 @@ impl Intro {
     pub fn new() -> Self {
         Self {
             passed: None,
+            began: None,
             drawn: None,
             home: Rc::default(),
         }
@@ -55,7 +59,7 @@ impl Intro {
 
     pub fn begin(&mut self, cx: &mut Context<Self>) {
         self.passed = motion::is_on(cx).then_some(0.);
-        self.drawn = None;
+        (self.began, self.drawn) = (None, None);
         cx.notify();
     }
 
@@ -87,7 +91,10 @@ impl Intro {
             .drawn
             .replace(now)
             .map_or(Duration::ZERO, |drawn| now - drawn);
-        let passed = self.passed? + since.min(LONGEST_STEP).as_secs_f32() * 1000.;
+        let mut passed = self.passed? + since.min(LONGEST_STEP).as_secs_f32() * 1000.;
+        if self.began.get_or_insert(now).elapsed() > PATIENCE {
+            passed = passed.max(OPENS);
+        }
         self.passed = (passed < end).then_some(passed);
         self.passed
     }

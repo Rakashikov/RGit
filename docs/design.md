@@ -241,6 +241,8 @@ beside it. Without a look before, or without anything new, there is no switch. A
   goes on is how far it should be, going by the ones before. It never reaches the end by itself.
 - The map draws itself once, a light in front. A light runs to a job that runs, and through it. A job whose state changes sends out
   its outline once. Steps, new lines of a log and opened parts come in one after another, and the line somebody was led to glows.
+- The list is never old: new pipelines come by themselves. The button beside the filter reads everything again, turns meanwhile, and
+  then says with a tick or a cross how it went.
 - A failed job opens at its first error. What is guessed from the text of a log is tinted, never hidden.
 - Stopping and starting name the project, the branch and the job, and ask first: they happen for everybody.
 

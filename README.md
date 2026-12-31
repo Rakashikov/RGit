@@ -178,7 +178,7 @@ The files lie beside the settings, in `%APPDATA%\RGit`: `session-log.txt` of thi
 - Pipelines are shown for GitHub and GitLab, the newest 50 of them, and not yet tested with real accounts either. Elsewhere they open
   in the browser. GitHub hands out a log only when its job has ended. Reruns and stops happen on the server, so Undo cannot take them back.
 - The page "Mine" and the notifications know GitHub, GitLab, Gitea and Forgejo, and are not yet tested with real accounts. Bitbucket and
-  Azure DevOps are missing there. Notifications come while RGit runs, also minimised, and accounts are asked about every two minutes.
+  Azure DevOps are missing there. Notifications come while RGit runs, also minimised, and accounts are asked about every two minutes, pipelines every minute.
   On Gitea and Forgejo only your own requests and those you are asked to review are listed. Pipelines are told for open projects and your own requests.
 - Updates of submodules and downloads of large files cannot be undone.
 - GitLab needs an access token with the right `api`: the sign-in of Git opens repositories only.

@@ -726,8 +726,21 @@ impl HistoryList {
             .or_else(|| history.commit(0).map(|commit| commit.id));
         if let Some(id) = id {
             self.reveal(id, window, cx);
+            return true;
         }
-        id.is_some()
+        if history.is_complete() {
+            return false;
+        }
+        // The page turns now, and the commit is chosen as soon as it is there.
+        self.selected = None;
+        self.wanted = self.last.map(|id| Selection::Commit { id, row: 0 });
+        cx.notify();
+        true
+    }
+
+    /// The commits are asked for, but not read yet.
+    pub fn awaits_commit(&self) -> bool {
+        self.selected.is_none() && self.wanted != Some(Selection::Uncommitted)
     }
 
     /// The item to begin with. `None` while it has not been read.

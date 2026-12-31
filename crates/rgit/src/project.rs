@@ -54,7 +54,10 @@ use crate::{
     push,
     rail::{Screen, rail},
     repository::{CONTEXT_LINES, Repository, RepositoryEvent},
-    runs::{RunsEvent, RunsView, watch::Watch},
+    runs::{
+        RunsEvent, RunsView,
+        watch::{self, Watch},
+    },
     search::{self, Mode, Search},
     services,
     session::{self, EditorChoice},
@@ -120,6 +123,8 @@ pub struct Project {
     awaited_remark: Option<u64>,
     /// A repository was created on a service. The branch follows as soon as its remote is there.
     is_publishing: bool,
+    /// For the page that stands in for the panels, when Git cannot work here.
+    aside: FocusHandle,
     /// The filter gets the focus as soon as the history is on the screen.
     finds: bool,
     /// The page with the changes, or the one with the stack.
@@ -298,6 +303,8 @@ impl Project {
                     this.history.update(cx, |history, cx| {
                         history.go_to_commits(window, cx);
                     });
+                    this.page_turned(window, cx);
+                    cx.notify();
                 }
                 SidebarEvent::ShowStash(id) => {
                     let history = this.repository.read(cx).history();
@@ -391,8 +398,12 @@ impl Project {
                     this.copy_changes(cx);
                     // Somebody may watch a run while they work in another window.
                     if window.is_visible() && this.is_on_screen {
-                        let is_open = this.shows_runs;
-                        this.watch.update(cx, |watch, cx| watch.tick(is_open, cx));
+                        let age = if this.shows_runs {
+                            watch::SOON
+                        } else {
+                            watch::NEAR
+                        };
+                        this.watch.update(cx, |watch, cx| watch.tick(age, cx));
                         this.runs.update(cx, RunsView::tick);
                     }
                 });
@@ -403,6 +414,7 @@ impl Project {
         });
         history.focus_handle(cx).focus(window, cx);
         let mut this = Self {
+            aside: cx.focus_handle(),
             repository,
             history,
             sidebar,
@@ -509,7 +521,9 @@ impl Project {
 
     /// Whether the uncommitted changes have the screen for themselves.
     pub fn is_on_changes(&self, cx: &App) -> bool {
-        session::settings(cx).separate_changes && *self.files.read(cx).showing() == Showing::Working
+        session::settings(cx).separate_changes
+            && *self.files.read(cx).showing() == Showing::Working
+            && !self.history.read(cx).awaits_commit()
     }
 
     /// Whether the files have the place of the history: two versions side by side need all the room
@@ -549,6 +563,7 @@ impl Project {
             self.finds = self
                 .history
                 .update(cx, |history, cx| history.go_to_commits(window, cx));
+            self.page_turned(window, cx);
         } else {
             self.focus_filter(window, cx);
         }
@@ -646,6 +661,17 @@ impl Project {
             } => {
                 self.history
                     .update(cx, |history, cx| history.performed(operation, cx));
+                match &**operation {
+                    // This starts pipelines, and the service needs a moment to list them.
+                    Operation::Push { .. } | Operation::SendStack { .. } => {
+                        self.watch.update(cx, Watch::hurry);
+                    }
+                    Operation::Fetch | Operation::Pull { .. } => {
+                        self.watch
+                            .update(cx, |watch, cx| watch.tick(watch::SOON, cx));
+                    }
+                    _ => {}
+                }
                 if matches!(**operation, Operation::AddRemote { .. })
                     && std::mem::take(&mut self.is_publishing)
                 {
@@ -3487,6 +3513,10 @@ fn done(operation: &Operation) -> Option<String> {
 
 impl Focusable for Project {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        let repository = self.repository.read(cx);
+        if repository.distrusted().is_some() || repository.failure().is_some() {
+            return self.aside.clone();
+        }
         if let Some(summary) = self.summary.as_ref().filter(|_| self.shows_summary) {
             return summary.focus_handle(cx);
         }

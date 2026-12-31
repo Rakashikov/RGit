@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui_kit::{
-    Action, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem,
-    Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
+    Action, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Task,
     TestSupportExt as _, Window,
     assets::IconName,
@@ -61,7 +61,7 @@ use crate::{
     rail::Screen,
     reports,
     repository::{self, Repository, RepositoryEvent, folder_name},
-    runs::watch::WatchEvent,
+    runs::watch::{self, WatchEvent},
     search::Mode,
     session, settings, snapshots,
     start::{Start, commits},
@@ -156,6 +156,10 @@ impl Workspace {
                 if window.is_window_active() {
                     motion::touch(cx);
                     this.look_around(cx);
+                    if let Some(project) = this.project() {
+                        let watch = project.read(cx).watch().clone();
+                        watch.update(cx, |watch, cx| watch.tick(watch::SOON, cx));
+                    }
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
@@ -335,7 +339,7 @@ impl Workspace {
         if news.is_on && news.pipelines != Pipelines::None {
             for tab in &self.tabs {
                 let watch = tab.project.read(cx).watch().clone();
-                watch.update(cx, |watch, cx| watch.tick(false, cx));
+                watch.update(cx, |watch, cx| watch.tick(watch::LATER, cx));
             }
         }
     }
@@ -1142,13 +1146,20 @@ impl Workspace {
             return;
         }
         self.shows_panels = shows_panels;
-        match self.project().filter(|_| shows_panels) {
+        match self.project() {
             Some(project) => project.focus_handle(cx).focus(window, cx),
             None => self.focus.focus(window, cx),
         }
     }
 
-    fn render_trust(command: String, cx: &Context<Self>) -> AnyElement {
+    /// For buttons on a page that stands in for the panels: the action begins here, wherever the
+    /// focus is. A panel that is not on the screen may have it, and there the action would be lost.
+    fn act<A: Action>(&self, action: A) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<A> {
+        let focus = self.focus.clone();
+        move |_, window, cx| focus.dispatch_action(&action, window, cx)
+    }
+
+    fn render_trust(&self, command: String, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme();
         v_flex()
             .size_full()
@@ -1184,15 +1195,13 @@ impl Workspace {
                             .child(
                                 controls::main_action("trust")
                                     .label("Trust this folder")
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(TrustFolder), cx);
-                                    }),
+                                    .on_click(self.act(TrustFolder)),
                             )
-                            .child(controls::action("leave").label("Close tab").on_click(
-                                |_, window, cx| {
-                                    window.dispatch_action(Box::new(CloseTab), cx);
-                                },
-                            )),
+                            .child(
+                                controls::action("leave")
+                                    .label("Close tab")
+                                    .on_click(self.act(CloseTab)),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1206,13 +1215,18 @@ impl Workspace {
             return self.start.clone().into_any_element();
         };
         if let Some(command) = project.read(cx).repository().read(cx).trust_command() {
-            return Self::render_trust(command, cx);
+            return div()
+                .size_full()
+                .track_focus(&project.focus_handle(cx))
+                .child(self.render_trust(command, cx))
+                .into_any_element();
         }
         let Some(failure) = project.read(cx).repository().read(cx).failure().cloned() else {
             return project.clone().into_any_element();
         };
         v_flex()
             .size_full()
+            .track_focus(&project.focus_handle(cx))
             .items_center()
             .justify_center()
             .gap_3()
@@ -1228,15 +1242,13 @@ impl Workspace {
                     .child(
                         controls::action("retry")
                             .label("Try again")
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(Refresh), cx)
-                            }),
+                            .on_click(self.act(Refresh)),
                     )
-                    .child(controls::action("open").label("Open repository").on_click(
-                        |_, window, cx| {
-                            window.dispatch_action(Box::new(OpenRepository), cx);
-                        },
-                    )),
+                    .child(
+                        controls::action("open")
+                            .label("Open repository")
+                            .on_click(self.act(OpenRepository)),
+                    ),
             )
             .into_any_element()
     }

@@ -239,8 +239,8 @@ named in it, and it may come from anybody.
 the service leads to another server for a log.
 
 - `Watch` (`runs/watch.rs`) asks for the newest runs once for the whole project: marks in the graph, in the sidebar and the list
-  live on that one answer. Every 10 seconds while something runs and the screen is open, else every 2 minutes, and never when the window
-  is hidden. When the service has had enough, it waits as long as it is told, and what was read before stays.
+  live on that one answer. Every 10 seconds while the screen is open, every 30 for the repository in front, every minute for the other
+  tabs if they may tell news, and at once after a push. A hidden window asks only for news. When the service has had enough, it waits as long as it is told, and what was read before stays.
 - `Connection` (`hosting.rs`) keeps the signed-in client for some minutes, so that not every question asks for the token.
 - `runs/log.rs` reads what was printed, off the UI thread: colours, parts to fold, errors, and words that are files of the commit.
 - `runs/map.rs` puts the jobs into columns (`plan`, pure) and paints the lines between them.
